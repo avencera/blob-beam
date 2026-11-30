@@ -1,0 +1,338 @@
+# blob-fetch
+
+A resumable, parallel blob downloader, as a Rust library and the `blob-fetch` CLI. Sources:
+
+- AWS S3 (`s3://`)
+- S3-compatible stores: Cloudflare R2, Backblaze B2, MinIO, Wasabi, Tigris and GCS S3 interop
+- CloudFront signed URLs, including cloudlease BLAKE3 staging runs
+- GCS (`gs://`)
+- Plain or presigned HTTPS
+
+It has no AWS SDK: SigV4 and CloudFront RSA signing are pure Rust (`ring`, `sha2`). It runs on
+Unix (Linux and macOS).
+
+## Install
+
+```sh
+cargo install --git https://github.com/avencera/blob-fetch           # the blob-fetch binary
+cargo install --git https://github.com/avencera/blob-fetch --features http2   # only if you need --http2
+```
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `cli` | on | `blob_fetch::cli` and the `blob-fetch` binary (clap, color-eyre) |
+| `http2` | off | `--http2` / `FetchConfig::http2`, through reqwest's `http2` |
+
+`http2` is opt-in because turning on reqwest's `http2` unifies into every crate of a downstream
+workspace, whose HTTPS clients would then negotiate h2 through ALPN.
+
+## Library
+
+```toml
+[dependencies]
+blob-fetch = { git = "https://github.com/avencera/blob-fetch", rev = "<sha>", default-features = false }
+```
+
+`default-features = false` leaves out clap and color-eyre.
+
+```rust
+use std::path::PathBuf;
+
+use blob_fetch::{
+    DownloadJob, ExpectedDigest, FetchConfig, Fetcher, ObjectSource, SourceResolver,
+    Verification,
+};
+
+let fetcher = Fetcher::new(FetchConfig::default(), blob_fetch::engine::silent())?;
+let source: ObjectSource = "s3://my-bucket/data/x.bin".parse()?;
+let job = DownloadJob {
+    object: SourceResolver::default().resolve(&source)?,
+    dest: PathBuf::from("/data/x.bin"),
+    verification: Verification::Digest(ExpectedDigest::Blake3("<64 hex>".parse()?)),
+    size: None,
+    force: false,
+};
+let report = fetcher.download(&job).await?;
+```
+
+| Module | Use |
+|---|---|
+| `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
+| `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
+| `sigv4` | `S3Signer` and `load_credentials` (environment, then `~/.aws/credentials`) |
+| `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
+| `bulk` | `run_bulk`: many files under one connection budget, then part joins |
+| `manifest` | `Manifest::load` / `Manifest::plan`: a JSON file list into a `BulkPlan` |
+| `sync` | `list_objects` (ListObjectsV2) or `read_keys_file`, then `plan_sync` |
+| `stage` | `pull_stage`: a sealed `BLAKE3SUMS` + `ASSEMBLE` staging run through CloudFront |
+| `cli` | `run`, `run_as`, `run_from` and `Cli` (feature `cli`) |
+
+A wrapper binary that ships the same CLI under its own name is three lines:
+
+```rust
+fn main() -> blob_fetch::cli::Result<()> {
+    blob_fetch::cli::run_as("my-fetch")
+}
+```
+
+## How a download runs
+
+1. **Probe.** `HEAD` first. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject`
+   URL does not cover `HEAD`), it sends `GET Range: bytes=0-0` instead:
+   - `206` gives the size.
+   - `416 bytes */0` is an empty file.
+   - `200` means the server ignores ranges, and that same body is streamed straight to the part
+     file.
+2. **Lock.** `<dest>.blob-fetch.part` is opened without following a symlink and locked with a
+   non-blocking exclusive `flock` before the resume state is read or the file resized. A second
+   download of the same destination, in this process or another, fails at once with "locked".
+   The lock lasts until the file is renamed into place or the download gives up, and any write
+   still in flight lands first.
+3. **Plan.** Ranges are used only when bytes from separate requests can be checked against each
+   other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
+   digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
+   on any failure, and is never resumed across runs. Otherwise, files at or below
+   `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB).
+   A file smaller than `concurrency × chunk` uses smaller chunks
+   (`max(2 MiB, size / concurrency)`) so it still parallelizes.
+4. **Fetch.** `--concurrency` workers (16) pull chunks from a shared queue, each over its own
+   HTTP/1.1 connection; `--http2` turns that off.
+   - Every request holds a permit from the global `--connections` budget, which defaults to
+     `max(concurrency, 32)` and is shared across all files.
+   - Every range response must be a `206` with the exact `Content-Range` and byte count. It
+     must also keep the probe's `ETag`, which is sent as `If-Match` when strong. A `412` or a
+     changed `ETag` fails the download, so bytes of two versions are never mixed.
+   - Transient failures are retried with exponential backoff and jitter, up to
+     `--max-retries` (8) without progress: `408`, `429`, `5xx`, resets, short bodies, and
+     reads stalled past `--stall-timeout` (45 s). `Retry-After` is honored up to 30 s.
+   - A retry resumes mid-chunk, after the last byte received. If every byte of a chunk arrived
+     but the body still failed, the whole chunk is fetched again.
+   - There is no whole-request timeout, and decompression is off, so lengths are exact.
+5. **Write.** Bytes are coalesced into 2 MiB buffers and written with `pwrite` on the
+   blocking pool. A shared semaphore bounds the buffers in flight, so memory stays at about
+   `connections × 2 × 2 MiB` plus one buffer per worker.
+6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
+   rewrites `<dest>.blob-fetch.state.json`. The state records:
+   - the redacted source, for people reading the file
+   - a fingerprint of the source: the BLAKE3 of scheme, host, port, path and the sorted query
+     parameters, leaving out per-signing ones (`Policy`, `Signature`, `Key-Pair-Id`,
+     `Hash-Algorithm`, `Expires`, `AWSAccessKeyId`, `GoogleAccessId`, `sig`, `token`,
+     `X-Amz-*`, `X-Goog-*`, in any case)
+   - size and chunk size
+   - `ETag` and `Last-Modified`
+   - completed chunks, as runs of indices
+
+   A later run resumes only unfinished chunks when the fingerprint, size and
+   `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
+   continues a download of `?id=1`. Otherwise it starts over and says why.
+7. **Finish.** If a digest was given, the part file is hashed:
+   - `--sha256` is read sequentially in 4 MiB blocks.
+   - `--blake3` is mmapped and hashed on every core.
+
+   On a mismatch the part file and its state are deleted, and the destination is never
+   created. Otherwise the part file is renamed onto the destination and the state is deleted.
+8. **Page cache.** On Linux, with `--drop-page-cache` (default `true`), `posix_fadvise(DONTNEED)`
+   drops bytes once nothing reads them back:
+   - each finished chunk, when no hash will be read
+   - the whole file after hashing, or after the final sync
+
+   So a large pull does not evict hot indexes.
+
+An existing destination is skipped when it matches its digest. Without a digest (`get` without
+`--sha256`/`--blake3`, `manifest` entries without one, every `sync` file, and `--no-verify`),
+it is skipped when it exists with the expected or remote size, since there is no per-file
+completion record beside it that would keep the output directory from being clean. `--force`
+downloads it again.
+
+The working files beside a destination are `<dest>.blob-fetch.part`,
+`<dest>.blob-fetch.state.json` (with its `.tmp`), and `<dest>.blob-fetch.partial` for joins
+and `BLAKE3SUMS`. The long suffixes mean an object really named `data.part` downloads next to
+`data` without a clash.
+
+Every URL in errors, events, progress lines, JSON output and the state file is a
+`RedactedUrl`, `scheme://host[:port]/path?<redacted>`, so signatures and tokens never reach
+logs. The URL sent on the wire is the original, byte for byte. A URL whose query would be
+re-encoded is refused rather than sent with a broken signature.
+
+Redirects are followed by hand, up to 10:
+
+- A hop to another origin gets no `Authorization`, `x-amz-date`, `x-amz-security-token` or
+  `x-amz-content-sha256` header.
+- A redirect from `https` to `http` is refused.
+- When the original request carried credentials (a signed query or auth headers), a redirect
+  to another origin whose URL carries signature parameters (`Signature`, `X-Amz-Signature`,
+  `Policy`, `X-Goog-Signature`, `AWSAccessKeyId`) is refused, so a still-valid signature is
+  never handed to a third party.
+
+S3 and GCS error bodies contribute only their `<Code>`, and only when it is
+`[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature
+(no `://`, `?`, `Signature=`, `X-Amz-` or `X-Goog-`). The CLI takes source URLs and signed
+queries as plain strings and parses them itself, so a malformed one is never echoed back.
+
+## Single files
+
+```sh
+# public S3 object, unsigned (the default when no AWS credentials exist)
+blob-fetch get s3://pmc-oa-opendata/README.txt ./README.txt --no-sign-request
+
+# signed S3: env keys, or ~/.aws/credentials (AWS_PROFILE / --profile, AWS_SHARED_CREDENTIALS_FILE)
+AWS_REGION=us-west-2 blob-fetch get s3://my-bucket/data/x.parquet /data/ --sha256 <hex>
+
+# Cloudflare R2 (virtual-hosted), MinIO (path-style automatically for IP/localhost endpoints)
+blob-fetch get s3://bucket/key out --endpoint-url https://<account>.r2.cloudflarestorage.com --region auto
+blob-fetch get s3://bucket/key out --endpoint-url http://127.0.0.1:9000
+# Backblaze B2 / Wasabi / Tigris / GCS interop: same, with that provider's endpoint and region
+
+# presigned or CloudFront signed URL, BLAKE3-checked on every core
+blob-fetch get 'https://d111.cloudfront.net/a.bin?Policy=...&Signature=...&Key-Pair-Id=...' a.bin --blake3 <hex>
+
+# GCS over HTTPS, optionally with an OAuth token (GOOGLE_OAUTH_ACCESS_TOKEN)
+blob-fetch get gs://gcp-public-data-landsat/index.csv.gz ./
+```
+
+`gs://` requests send `Accept-Encoding: gzip`, and nothing is ever decompressed. GCS then sends
+an object stored with `Content-Encoding: gzip` exactly as stored. Without that header, GCS
+decompresses it on the fly, which ignores `Range` and yields bytes that no longer match the
+stored hash.
+
+S3 settings come from flags first, then the environment:
+
+| Setting | Flag | Environment, in order | Default |
+|---|---|---|---|
+| Endpoint | `--endpoint-url` | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | AWS |
+| Region | `--region` | `AWS_REGION`, `AWS_DEFAULT_REGION` | `us-east-1` |
+| Path-style | `--path-style` | `AWS_S3_FORCE_PATH_STYLE` | automatic for dotted or non-DNS bucket names and IP/`localhost` endpoints |
+
+Requests are signed with `x-amz-content-sha256: UNSIGNED-PAYLOAD`. When S3 answers with
+`x-amz-bucket-region`, the error suggests `--region`.
+
+`get` prints bytes, elapsed time, MB/s, chunks, resumed chunks and retries. `--json` prints the
+same report as JSON. Progress lines go to stderr every 10 s; `-q` silences them.
+
+## cloudlease staging runs: `pull-stage`
+
+This pulls a run sealed by cloudlease's `infra/aws-staging/stage.sh` through CloudFront.
+
+```sh
+export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
+export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
+export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
+blob-fetch pull-stage "$RUN" /data/pmc-pack
+```
+
+- **Signing.** It signs the custom policy `pull.sh` signs: `Resource
+  https://<domain>/<prefix><run>/*`, expiring in `STAGE_URL_HOURS` (default 6, from 1 to 168).
+  The signature is RSA PKCS#1 v1.5 over SHA-256 with `Hash-Algorithm=SHA256`, which CloudFront
+  accepts alongside its SHA-1 default. SHA-1 is not offered, because `ring` signs only with
+  SHA-256 or stronger. The key is a PEM file, PKCS#8 (`PRIVATE KEY`) or PKCS#1
+  (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches `pull.sh sign`
+  byte for byte; a golden test pins this.
+- **Ready-made query.** Instead of signing, `--signed-query` (`STAGE_SIGNED_QUERY`) or
+  `--signed-query-file` takes `pull.sh sign <run>` or `blob-fetch stage-sign <run>` output.
+  The private key then stays on another host.
+- **Other origin.** `STAGE_ORIGIN` (`--origin`) sends requests somewhere else, such as a local
+  mirror, while the signature still names `STAGE_DOMAIN`.
+- **Prefix and concurrency.** `STAGE_PREFIX` (`--prefix`, default `staging/`) goes directly
+  before the run, as in `pull.sh`'s `$prefix$run/`. So `cache-` puts run `r1` at `cache-r1/`;
+  `<prefix><run>` must be safe path segments. `STAGE_JOBS` (`--file-concurrency`, default 8)
+  sets how many files download at once.
+- **The seal.** It fetches `BLAKE3SUMS` and checks it against `STAGE_SUMS_BLAKE3` when that is
+  set. Every line must be `<64 lowercase hex>  <name>`, and every name must be `/`-separated
+  `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing outside those names is ever fetched or
+  written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
+  another's working file (`.blob-fetch.part`, `.blob-fetch.partial`, ...) or uses one as a
+  directory, or if any existing component under the output directory is a symlink. The output
+  directory itself may be a symlink.
+- **Downloads.** Every file is downloaded with the engine above and checked with BLAKE3.
+  `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
+  first.
+- **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-fetch.partial`
+  while BLAKE3 hashes in the same pass. The result is checked and renamed to `<base>`. Parts are
+  removed unless `--keep-parts`, and only after every join has succeeded. A part is skipped only
+  when every joined file that reads it is already in place and checked.
+- **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
+  of partly downloaded files.
+- **`--no-verify`.** This skips the BLAKE3 hashing of files and joins for speed-critical boots.
+  `BLAKE3SUMS`/`ASSEMBLE` parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
+  atomic renames still apply.
+
+`blob-fetch stage-sign <run>` prints the signed query, as `pull.sh sign <run>` does.
+
+## Manifests
+
+```json
+{
+  "version": 1,
+  "files": [
+    { "source": "s3://bucket/a.bin", "rel_path": "a.bin", "blake3": "<hex>", "size": 123 },
+    { "source": "https://host/b.bin?sig=...", "rel_path": "dir/b.bin", "sha256": "<hex>" },
+    { "source": "gs://bucket/w.0", "rel_path": "w.bin.part-0000" },
+    { "source": "gs://bucket/w.1", "rel_path": "w.bin.part-0001" }
+  ],
+  "assemble": [
+    { "rel_path": "w.bin", "parts": ["w.bin.part-0000", "w.bin.part-0001"], "blake3": "<hex>" }
+  ]
+}
+```
+
+```sh
+blob-fetch manifest files.json /data/out --file-concurrency 8 [--no-verify] [--keep-parts]
+```
+
+Unknown fields are rejected. Each entry takes at most one of `sha256` and `blake3`. The rules
+for `rel_path`, collisions and symlinks are the same as for `pull-stage`, and so are the join
+rules: a part shared by several joins is fetched while any of them still needs building, and
+removed only once all of them have succeeded. A joined file's directory is created if needed.
+A given `size` must match the remote size.
+
+## S3 prefixes: `sync`
+
+```sh
+blob-fetch sync s3://pmc-oa-opendata/ /data/pmc --no-sign-request --suffix .xml --max-files 1000 --file-concurrency 16
+blob-fetch sync s3://bucket/run7/ /data/run7 --endpoint-url https://<acct>.r2.cloudflarestorage.com --region auto
+blob-fetch sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one per line, '#' comments
+```
+
+- **Listing.** It lists with `ListObjectsV2`, following continuation tokens, or reads
+  `--keys-file` instead. A prefix is treated as a directory (`run7` means `run7/`).
+  - Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, so
+    a cut-off body never passes for the last page.
+  - A continuation token seen before fails the listing instead of looping.
+  - With `--max-files`, listing stops once that many keys passing `--suffix` are in. Listings
+    come in key order, the same order `--max-files` picks from.
+- **What is skipped.** Directory markers (keys ending in `/`) are never fetched. An existing
+  file is skipped by size (see above) unless `--force`.
+- **Unsafe keys.** A key that is not a safe relative path below the prefix fails the run.
+- **Concurrency.** Files download `--file-concurrency` (4) at a time over one shared connection
+  pool. Small files are latency-bound, so raise it: 300 PMC `.xml` objects (44 MB) took
+  3.7 s at 16.
+
+## Development
+
+```sh
+just check   # fmt, clippy and tests for default, --no-default-features and --all-features
+```
+
+The tests are unit tests plus an in-process HTTP/1.1 server suite (`tests/e2e/`). The suite
+covers:
+
+- parallel work-stealing ranges with exact bytes and digests
+- interrupted runs resuming only unfinished chunks, stale-`ETag` restarts, and source
+  fingerprints (re-signed URLs resume, other objects never do)
+- one whole-body `GET` without a strong `ETag` or digest
+- mid-chunk TCP drops, stalls, `503`/`429` with `Retry-After`, and a chunk whose body broke
+  after its last byte
+- the part-file lock, and symlinked part files and output paths
+- SHA-256 and BLAKE3 mismatches failing closed
+- signed queries sent verbatim and redacted everywhere, including CLI output and the state file
+- the `HEAD 403`, `200`-to-range and zero-byte probe paths
+- SigV4 recomputed from the wire, and AWS's official test vectors in `src/sigv4.rs`
+- auth stripped on cross-origin redirects, and signatures never redirected to another origin
+- `Accept-Encoding: gzip` for stored-coding (`gs://`) objects only
+- the global connection budget
+- `pull-stage` round trips, reruns, and refusals: bad signature, traversal, digest mismatches
+- `manifest` (including joins sharing a part, and `data` next to `data.part`), and paginated
+  `sync`, looping continuation tokens, early stop and `--keys-file`
+
+`tests/fixtures/` holds a test-only RSA key and the query `pull.sh`'s openssl pipeline signs
+with it.

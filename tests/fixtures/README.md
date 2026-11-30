@@ -1,0 +1,1 @@
+# test-only RSA key pair for CloudFront signing tests; cf-golden-query.txt is pull.sh's sign output for domain d111111abcdef8.cloudfront.net, prefix staging/, run run-1, expires 1767225600, key pair K2JCJMDEHXQW5F, made with the openssl pipeline in pull.sh

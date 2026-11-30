@@ -1,0 +1,696 @@
+//! The command line: `get`, `pull-stage`, `stage-sign`, `manifest` and `sync`
+//!
+//! [`run`] is the whole `blob-fetch` binary. A wrapper binary that wants its own name in help,
+//! version and progress lines calls [`run_as`] instead:
+//!
+//! ```no_run
+//! fn main() -> blob_fetch::cli::Result<()> {
+//!     blob_fetch::cli::run_as("my-fetch")
+//! }
+//! ```
+
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use eyre::{WrapErr, bail, eyre};
+
+use crate::bulk::{BulkOptions, BulkReport, run_bulk};
+use crate::cloudfront::{CloudFrontSigner, KeyPairId, SignedQuery};
+use crate::engine::{
+    DownloadJob, DownloadOutcome, DownloadReport, EventSink, FetchConfig, Fetcher, Verification,
+};
+use crate::manifest::Manifest;
+use crate::retry::RetryPolicy;
+use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
+use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
+use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
+use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
+/// The result every command returns; errors print as `color-eyre` reports
+pub use eyre::Result;
+
+/// The name [`run`] uses in help, version and progress lines
+pub const DEFAULT_NAME: &str = "blob-fetch";
+
+/// Parsed command-line arguments
+#[derive(Parser)]
+#[command(
+    name = DEFAULT_NAME,
+    version,
+    about = "Fast resumable downloads from S3, S3-compatible stores, CloudFront, GCS and HTTPS"
+)]
+pub struct Cli {
+    /// The program name that prefixes progress lines on stderr
+    #[arg(skip = DEFAULT_NAME)]
+    program: &'static str,
+    #[command(flatten)]
+    engine: EngineArgs,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct EngineArgs {
+    /// Range workers per file
+    #[arg(long, global = true, default_value = "16")]
+    concurrency: NonZeroUsize,
+    /// Requests in flight across all files [default: max(concurrency, 32)]
+    #[arg(long, global = true)]
+    connections: Option<NonZeroUsize>,
+    /// Largest range per request (e.g. 16MiB)
+    #[arg(long, global = true, default_value = "16MiB")]
+    chunk_size: ByteSize,
+    /// Files up to this size download as one stream
+    #[arg(long, global = true, default_value = "4MiB")]
+    min_parallel_size: ByteSize,
+    /// Retries per chunk without progress (and per request)
+    #[arg(long, global = true, default_value_t = 8)]
+    max_retries: u32,
+    /// Longest wait for response headers or any single body read (e.g. 45s)
+    #[arg(long, global = true, default_value = "45s")]
+    stall_timeout: DurationArg,
+    /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
+    #[arg(long, global = true)]
+    http2: bool,
+    /// Drop downloaded bytes from the page cache once nothing reads them back
+    #[arg(long, global = true, default_value_t = true, action = ArgAction::Set)]
+    drop_page_cache: bool,
+    /// Print only errors and the final summary
+    #[arg(long, short, global = true)]
+    quiet: bool,
+    /// Print the final summary as JSON
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct S3Args {
+    /// S3-compatible endpoint (R2, B2, MinIO, ...) [env: AWS_ENDPOINT_URL_S3, AWS_ENDPOINT_URL]
+    #[arg(long)]
+    endpoint_url: Option<String>,
+    /// Signing region [env: AWS_REGION, AWS_DEFAULT_REGION] [default: us-east-1]
+    #[arg(long)]
+    region: Option<String>,
+    /// Always address buckets path-style (automatic for IP/localhost endpoints and dotted buckets)
+    #[arg(long, env = "AWS_S3_FORCE_PATH_STYLE")]
+    path_style: bool,
+    /// Send unsigned requests even when AWS credentials exist
+    #[arg(long)]
+    no_sign_request: bool,
+    /// Shared-credentials profile [env: AWS_PROFILE]
+    #[arg(long)]
+    profile: Option<String>,
+    /// OAuth bearer token for gs:// sources
+    #[arg(long, env = "GOOGLE_OAUTH_ACCESS_TOKEN", hide_env_values = true)]
+    bearer_token: Option<String>,
+}
+
+#[derive(Args)]
+struct DigestArgs {
+    /// Expected SHA-256 (64 lowercase hex)
+    #[arg(long, conflicts_with = "blake3")]
+    sha256: Option<Sha256Hex>,
+    /// Expected BLAKE3 (64 lowercase hex), hashed on every core
+    #[arg(long)]
+    blake3: Option<Blake3Hex>,
+}
+
+#[derive(Args)]
+struct BulkArgs {
+    /// Files downloaded at once
+    #[arg(long, default_value = "4")]
+    file_concurrency: NonZeroUsize,
+    /// Download even files that already look complete
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Download one object (https://, s3://, gs://) to OUT (a file, or a directory to put it in)
+    Get {
+        /// An https://, s3:// or gs:// URL
+        // parsed after clap, whose errors would print a bad signed URL whole
+        #[arg(value_name = "SOURCE")]
+        source: String,
+        out: PathBuf,
+        #[command(flatten)]
+        digest: DigestArgs,
+        /// Download even if OUT already looks complete
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        s3: S3Args,
+    },
+    /// Pull a sealed cloudlease staging run (BLAKE3SUMS, ASSEMBLE) through CloudFront
+    PullStage {
+        run: StageRun,
+        out_dir: PathBuf,
+        #[command(flatten)]
+        stage: StageArgs,
+        /// BLAKE3 of the run's BLAKE3SUMS, as `stage.sh seal` printed it
+        #[arg(long, env = "STAGE_SUMS_BLAKE3")]
+        sums_blake3: Option<Blake3Hex>,
+        /// A ready signed query (`pull.sh sign <run>` output) instead of signing here
+        #[arg(
+            long,
+            env = "STAGE_SIGNED_QUERY",
+            hide_env_values = true,
+            conflicts_with = "signed_query_file"
+        )]
+        // a string, parsed after clap, whose errors would print the signature
+        signed_query: Option<String>,
+        /// Read the signed query from this file
+        #[arg(long)]
+        signed_query_file: Option<PathBuf>,
+        /// Files downloaded at once
+        #[arg(long, env = "STAGE_JOBS", default_value = "8")]
+        file_concurrency: NonZeroUsize,
+        /// Keep `.part-NNNN` files after joining
+        #[arg(long)]
+        keep_parts: bool,
+        /// Skip BLAKE3 checks of files and joins (byte counts, ETags and atomic renames still apply)
+        #[arg(long)]
+        no_verify: bool,
+        /// Download even files that already look complete
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the signed query that opens every object of a run, like `pull.sh sign <run>`
+    StageSign {
+        run: StageRun,
+        #[command(flatten)]
+        stage: StageArgs,
+    },
+    /// Download every file of a JSON manifest (version 1) into OUT_DIR
+    Manifest {
+        manifest: PathBuf,
+        out_dir: PathBuf,
+        #[command(flatten)]
+        bulk: BulkArgs,
+        /// Keep parts after joining `assemble` entries
+        #[arg(long)]
+        keep_parts: bool,
+        /// Skip content hashing (byte counts, ETags and atomic renames still apply)
+        #[arg(long)]
+        no_verify: bool,
+        #[command(flatten)]
+        s3: S3Args,
+    },
+    /// Download everything under an s3://bucket/prefix (ListObjectsV2 or --keys-file)
+    Sync {
+        prefix: S3PrefixUrl,
+        out_dir: PathBuf,
+        /// Full object keys, one per line, instead of listing
+        #[arg(long)]
+        keys_file: Option<PathBuf>,
+        /// Only keys ending with this
+        #[arg(long)]
+        suffix: Option<String>,
+        /// At most this many files, in key order
+        #[arg(long)]
+        max_files: Option<usize>,
+        #[command(flatten)]
+        bulk: BulkArgs,
+        #[command(flatten)]
+        s3: S3Args,
+    },
+}
+
+#[derive(Args)]
+struct StageArgs {
+    /// The distribution's domain
+    #[arg(long, env = "STAGE_DOMAIN")]
+    domain: Option<StageDomain>,
+    /// The CloudFront public key ID
+    #[arg(long, env = "STAGE_KEY_PAIR_ID")]
+    key_pair_id: Option<KeyPairId>,
+    /// The signer's RSA private key (PEM, PKCS#8 or PKCS#1)
+    #[arg(long, env = "STAGE_PRIVATE_KEY")]
+    private_key: Option<PathBuf>,
+    /// Key prefix runs live under
+    #[arg(long, env = "STAGE_PREFIX", default_value = "staging/")]
+    prefix: StagePrefix,
+    /// Hours the signature stays valid
+    #[arg(long, env = "STAGE_URL_HOURS", default_value_t = 6, value_parser = clap::value_parser!(u64).range(1..=168))]
+    url_hours: u64,
+    /// Another origin to fetch from (a local mirror in tests); the signature still names --domain
+    #[arg(long, env = "STAGE_ORIGIN")]
+    origin: Option<String>,
+}
+
+impl StageArgs {
+    fn sign(&self, run: &StageRun) -> Result<SignedQuery> {
+        let domain = self
+            .domain
+            .as_ref()
+            .ok_or_else(|| eyre!("STAGE_DOMAIN (--domain) is required"))?;
+        let key_pair_id = self
+            .key_pair_id
+            .clone()
+            .ok_or_else(|| eyre!("STAGE_KEY_PAIR_ID (--key-pair-id) is required"))?;
+        let key = self
+            .private_key
+            .as_ref()
+            .ok_or_else(|| eyre!("STAGE_PRIVATE_KEY (--private-key) is required"))?;
+        let signer = CloudFrontSigner::from_pem_file(key, key_pair_id)?;
+        signer.sign_for_hours(&run_resource(domain, &self.prefix, run), self.url_hours)
+    }
+
+    fn origin(&self) -> Result<String> {
+        match (&self.origin, &self.domain) {
+            (Some(origin), _) => {
+                let url = url::Url::parse(origin).wrap_err("STAGE_ORIGIN")?;
+                if !matches!(url.scheme(), "http" | "https") || url.query().is_some() {
+                    bail!("STAGE_ORIGIN must be an http(s) URL without a query");
+                }
+                Ok(origin.trim_end_matches('/').to_string())
+            }
+            (None, Some(domain)) => Ok(format!("https://{domain}")),
+            (None, None) => bail!("STAGE_DOMAIN (--domain) or STAGE_ORIGIN (--origin) is required"),
+        }
+    }
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+impl S3Args {
+    fn resolver(&self, program: &str, quiet: bool) -> Result<SourceResolver> {
+        let endpoint = self
+            .endpoint_url
+            .clone()
+            .or_else(|| env_var("AWS_ENDPOINT_URL_S3"))
+            .or_else(|| env_var("AWS_ENDPOINT_URL"));
+        let region = self
+            .region
+            .clone()
+            .or_else(|| env_var("AWS_REGION"))
+            .or_else(|| env_var("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let addressing = if self.path_style {
+            Addressing::PathStyle
+        } else {
+            Addressing::Auto
+        };
+        let s3_endpoint = S3Endpoint::new(endpoint.as_deref(), &region, addressing)?;
+        let s3_auth = if self.no_sign_request {
+            S3Auth::Unsigned
+        } else {
+            match load_credentials(
+                &|name: &str| std::env::var(name).ok(),
+                self.profile.as_deref(),
+            )? {
+                Some((credentials, origin)) => {
+                    if !quiet {
+                        let from = match origin {
+                            CredentialOrigin::Environment => "the environment".to_string(),
+                            CredentialOrigin::SharedFile { path, profile } => {
+                                format!("profile {profile} in {}", path.display())
+                            }
+                        };
+                        eprintln!("{program}: signing S3 requests with credentials from {from}");
+                    }
+                    S3Auth::SigV4(Arc::new(S3Signer::new(credentials, region)))
+                }
+                None => S3Auth::Unsigned,
+            }
+        };
+        Ok(SourceResolver {
+            s3_endpoint,
+            s3_auth,
+            gcs_token: self
+                .bearer_token
+                .as_ref()
+                .map(|token| Arc::new(BearerToken::new(token.clone()))),
+        })
+    }
+}
+
+impl EngineArgs {
+    fn fetcher(&self, program: &'static str) -> Result<Fetcher> {
+        let connections = self.connections.unwrap_or_else(|| {
+            self.concurrency
+                .max(NonZeroUsize::new(32).expect("non-zero"))
+        });
+        let config = FetchConfig {
+            concurrency: self.concurrency,
+            connections,
+            chunk_size: NonZeroU64::new(self.chunk_size.0)
+                .ok_or_else(|| eyre!("--chunk-size must be positive"))?,
+            min_parallel_size: self.min_parallel_size.0,
+            retry: RetryPolicy {
+                max_retries: self.max_retries,
+                ..RetryPolicy::default()
+            },
+            stall_timeout: self.stall_timeout.0,
+            http2: self.http2,
+            drop_page_cache: self.drop_page_cache,
+            ..FetchConfig::default()
+        };
+        let events: EventSink = if self.quiet {
+            crate::engine::silent()
+        } else {
+            Arc::new(move |event| eprintln!("{program}: {event}"))
+        };
+        Fetcher::new(config, events)
+    }
+}
+
+/// Prints received bytes and the rate every 10 seconds until dropped
+struct Ticker(tokio::task::JoinHandle<()>);
+
+impl Ticker {
+    fn start(fetcher: &Fetcher, program: &'static str, quiet: bool) -> Option<Self> {
+        if quiet {
+            return None;
+        }
+        let fetcher = fetcher.clone();
+        Some(Self(tokio::spawn(async move {
+            let started = Instant::now();
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let bytes = fetcher.bytes_received();
+                let secs = started.elapsed().as_secs_f64();
+                eprintln!(
+                    "{program}: {:.1} MB received, {:.1} MB/s",
+                    bytes as f64 / 1e6,
+                    bytes as f64 / 1e6 / secs
+                );
+            }
+        })))
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn print_report(report: &DownloadReport) {
+    let status = match report.outcome {
+        DownloadOutcome::Downloaded => "downloaded",
+        DownloadOutcome::AlreadyPresent => "already present",
+    };
+    let mut line = format!(
+        "{status}: {} ({:.1} MB) from {}",
+        report.dest.display(),
+        report.size as f64 / 1e6,
+        report.source
+    );
+    if report.outcome == DownloadOutcome::Downloaded {
+        line.push_str(&format!(
+            ", {:.1} MB fetched in {:.2}s ({:.1} MB/s), {} chunks ({} resumed), {} retries",
+            report.fetched_bytes as f64 / 1e6,
+            report.elapsed_secs,
+            report.mb_per_sec(),
+            report.chunks_total,
+            report.chunks_resumed,
+            report.retries
+        ));
+    }
+    if let Some(verified) = &report.verified {
+        line.push_str(&format!(", verified {verified}"));
+    }
+    println!("{line}");
+}
+
+fn print_bulk(report: &BulkReport, elapsed: Duration, json: bool, what: &str) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    for file in &report.files {
+        print_report(file);
+    }
+    for (path, built) in &report.joined {
+        println!(
+            "{}: {path}",
+            if *built { "joined" } else { "already joined" }
+        );
+    }
+    let fetched = report.fetched_bytes() as f64 / 1e6;
+    let secs = elapsed.as_secs_f64();
+    println!(
+        "{what}: {} files, {fetched:.1} MB fetched in {secs:.2}s ({:.1} MB/s)",
+        report.files.len(),
+        if secs > 0.0 { fetched / secs } else { 0.0 }
+    );
+    Ok(())
+}
+
+fn get_dest(source: &ObjectSource, out: &Path) -> Result<PathBuf> {
+    let is_dir_hint = out.as_os_str().to_string_lossy().ends_with('/') || out.is_dir();
+    if !is_dir_hint {
+        return Ok(out.to_path_buf());
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| eyre!("{source} has no file name; give OUT as a file path"))?;
+    if name == "." || name == ".." || name.contains('/') {
+        bail!("{source} has no usable file name; give OUT as a file path");
+    }
+    Ok(out.join(name))
+}
+
+/// Runs the `blob-fetch` command line on this process's arguments
+pub fn run() -> Result<()> {
+    run_as(DEFAULT_NAME)
+}
+
+/// Runs the command line on this process's arguments under another program name
+pub fn run_as(program: &'static str) -> Result<()> {
+    run_from(program, std::env::args_os())
+}
+
+/// Runs the command line on `args` (program name first) under `program`
+///
+/// Installs the `color-eyre` report handler and a multi-threaded Tokio runtime, so call it at
+/// most once per process. Invalid arguments, `--help` and `--version` print and exit the process
+/// as clap does
+pub fn run_from<I, T>(program: &'static str, args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::try_parse_as(program, args).unwrap_or_else(|error| error.exit());
+    color_eyre::install()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .wrap_err("starting the Tokio runtime")?
+        .block_on(cli.execute())
+}
+
+impl Cli {
+    /// Parses `args` (program name first) with `program` as the name in help and version output
+    pub fn try_parse_as<I, T>(program: &'static str, args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut command = Self::command().name(program).bin_name(program);
+        let matches = command.try_get_matches_from_mut(args)?;
+        let mut cli =
+            Self::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
+        cli.program = program;
+        Ok(cli)
+    }
+
+    /// Runs the parsed command on the current Tokio runtime
+    pub async fn execute(self) -> Result<()> {
+        let cli = self;
+        let program = cli.program;
+        let engine = &cli.engine;
+        let started = Instant::now();
+        match &cli.command {
+            Command::Get {
+                source,
+                out,
+                digest,
+                force,
+                s3,
+            } => {
+                // parsed here, not by clap, whose errors print the raw argument
+                let source: ObjectSource = source.parse()?;
+                let source = &source;
+                let resolver = s3.resolver(
+                    program,
+                    engine.quiet || !matches!(source, ObjectSource::S3(_)),
+                )?;
+                let expected = ExpectedDigest::from_options(digest.sha256, digest.blake3)?;
+                let fetcher = engine.fetcher(program)?;
+                let _ticker = Ticker::start(&fetcher, program, engine.quiet);
+                let job = DownloadJob {
+                    object: resolver.resolve(source)?,
+                    dest: get_dest(source, out)?,
+                    verification: expected.map_or(Verification::None, Verification::Digest),
+                    size: None,
+                    force: *force,
+                };
+                let report = fetcher.download(&job).await?;
+                if engine.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_report(&report);
+                }
+            }
+            Command::PullStage {
+                run,
+                out_dir,
+                stage,
+                sums_blake3,
+                signed_query,
+                signed_query_file,
+                file_concurrency,
+                keep_parts,
+                no_verify,
+                force,
+            } => {
+                let query = match (signed_query, signed_query_file) {
+                    (Some(query), _) => query.parse::<SignedQuery>()?,
+                    (None, Some(path)) => std::fs::read_to_string(path)
+                        .wrap_err_with(|| format!("reading {}", path.display()))?
+                        .parse()?,
+                    (None, None) => stage.sign(run)?,
+                };
+                let fetcher = engine.fetcher(program)?;
+                let _ticker = Ticker::start(&fetcher, program, engine.quiet);
+                let config = PullStage {
+                    origin: stage.origin()?,
+                    prefix: stage.prefix.clone(),
+                    run: run.clone(),
+                    query,
+                    sums_blake3: *sums_blake3,
+                    verify: !no_verify,
+                    options: BulkOptions {
+                        file_concurrency: *file_concurrency,
+                        keep_parts: *keep_parts,
+                        force: *force,
+                    },
+                };
+                let report = pull_stage(&fetcher, &config, out_dir).await?;
+                print_bulk(
+                    &report,
+                    started.elapsed(),
+                    engine.json,
+                    &format!("run {run} pulled to {}", out_dir.display()),
+                )?;
+            }
+            Command::StageSign { run, stage } => {
+                println!("{}", stage.sign(run)?.expose());
+            }
+            Command::Manifest {
+                manifest,
+                out_dir,
+                bulk,
+                keep_parts,
+                no_verify,
+                s3,
+            } => {
+                let parsed = Manifest::load(manifest)?;
+                let uses_s3 = parsed
+                    .files
+                    .iter()
+                    .any(|file| matches!(file.source, ObjectSource::S3(_)));
+                let plan =
+                    parsed.plan(&s3.resolver(program, engine.quiet || !uses_s3)?, !no_verify)?;
+                let fetcher = engine.fetcher(program)?;
+                let _ticker = Ticker::start(&fetcher, program, engine.quiet);
+                let options = BulkOptions {
+                    file_concurrency: bulk.file_concurrency,
+                    keep_parts: *keep_parts,
+                    force: bulk.force,
+                };
+                let report = run_bulk(&fetcher, plan, out_dir, options).await?;
+                print_bulk(
+                    &report,
+                    started.elapsed(),
+                    engine.json,
+                    &format!("manifest pulled to {}", out_dir.display()),
+                )?;
+            }
+            Command::Sync {
+                prefix,
+                out_dir,
+                keys_file,
+                suffix,
+                max_files,
+                bulk,
+                s3,
+            } => {
+                let resolver = s3.resolver(program, engine.quiet)?;
+                let fetcher = engine.fetcher(program)?;
+                let filter = SyncFilter {
+                    suffix: suffix.clone(),
+                    max_files: *max_files,
+                };
+                let objects = match keys_file {
+                    Some(path) => read_keys_file(path)?,
+                    None => list_objects(&fetcher, &resolver, prefix, &filter).await?,
+                };
+                let plan = plan_sync(&resolver, prefix, objects, &filter)?;
+                if plan.files.is_empty() {
+                    bail!(
+                        "nothing to download under s3://{}/{}",
+                        prefix.bucket,
+                        prefix.prefix.as_str()
+                    );
+                }
+                let _ticker = Ticker::start(&fetcher, program, engine.quiet);
+                let options = BulkOptions {
+                    file_concurrency: bulk.file_concurrency,
+                    keep_parts: false,
+                    force: bulk.force,
+                };
+                let report = run_bulk(&fetcher, plan, out_dir, options).await?;
+                print_bulk(
+                    &report,
+                    started.elapsed(),
+                    engine.json,
+                    &format!("synced to {}", out_dir.display()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn wrapper_name_shows_in_help_and_version() {
+        let version = Cli::try_parse_as("my-fetch", ["my-fetch", "--version"])
+            .err()
+            .expect("--version stops parsing");
+        assert_eq!(version.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            version.render().to_string().trim(),
+            format!("my-fetch {}", env!("CARGO_PKG_VERSION"))
+        );
+        let help = Cli::try_parse_as("my-fetch", ["my-fetch", "--help"])
+            .err()
+            .expect("--help stops parsing");
+        assert!(
+            help.render()
+                .to_string()
+                .contains("Usage: my-fetch [OPTIONS] <COMMAND>"),
+            "{}",
+            help.render()
+        );
+        let cli = Cli::try_parse_as("my-fetch", ["my-fetch", "stage-sign", "run-1"]).unwrap();
+        assert_eq!(cli.program, "my-fetch");
+        assert!(matches!(cli.command, Command::StageSign { .. }));
+    }
+}
