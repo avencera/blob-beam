@@ -183,7 +183,7 @@ impl Verification {
 pub struct DownloadJob {
     /// Where from
     pub object: RemoteObject,
-    /// The final path; `<dest>.blob-fetch.part` and `<dest>.blob-fetch.state.json` sit beside it
+    /// The final path; `<dest>.blob-beam.part` and `<dest>.blob-beam.state.json` sit beside it
     pub dest: PathBuf,
     /// The content check
     pub verification: Verification,
@@ -240,21 +240,21 @@ impl DownloadReport {
 }
 
 /// The suffix of the partial download beside its destination
-pub const PART_SUFFIX: &str = ".blob-fetch.part";
+pub const PART_SUFFIX: &str = ".blob-beam.part";
 /// The suffix of the resume record beside its destination
-pub const STATE_SUFFIX: &str = ".blob-fetch.state.json";
-/// Every suffix blob-fetch puts beside a destination while working on it: the partial
+pub const STATE_SUFFIX: &str = ".blob-beam.state.json";
+/// Every suffix blob-beam puts beside a destination while working on it: the partial
 /// download, its resume record and that record's temp file, and a join's or list's `.partial`
 pub const WORKING_SUFFIXES: [&str; 4] = [
     PART_SUFFIX,
     STATE_SUFFIX,
-    ".blob-fetch.state.json.tmp",
+    ".blob-beam.state.json.tmp",
     PARTIAL_SUFFIX,
 ];
 /// The suffix of a joined file or downloaded list before it is moved into place
-pub const PARTIAL_SUFFIX: &str = ".blob-fetch.partial";
+pub const PARTIAL_SUFFIX: &str = ".blob-beam.partial";
 
-/// `<dest>.blob-fetch.part` and `<dest>.blob-fetch.state.json`; the long suffixes keep a
+/// `<dest>.blob-beam.part` and `<dest>.blob-beam.state.json`; the long suffixes keep a
 /// download of `data` from colliding with an object really named `data.part`
 #[derive(Clone, Debug)]
 pub struct PartPaths {

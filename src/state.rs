@@ -1,8 +1,8 @@
-//! Crash-safe resume state, `<dest>.blob-fetch.state.json`
+//! Crash-safe resume state, `<dest>.blob-beam.state.json`
 //!
-//! Written atomically (temp file, fsync, rename) only after the `.blob-fetch.part` data it
+//! Written atomically (temp file, fsync, rename) only after the `.blob-beam.part` data it
 //! vouches for has been synced, so a listed chunk is always on disk. Only the holder of the
-//! `.blob-fetch.part` lock reads or writes it
+//! `.blob-beam.part` lock reads or writes it
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -200,7 +200,7 @@ mod tests {
         assert!(state.completed_flags(9).is_none());
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.blob-fetch.state.json");
+        let path = dir.path().join("x.blob-beam.state.json");
         state.save_atomic(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(ResumeState::load(&path).unwrap(), state);
 
         // a state file planted as a symlink is never read
-        let link = dir.path().join("y.blob-fetch.state.json");
+        let link = dir.path().join("y.blob-beam.state.json");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(ResumeState::load(&link).is_none());
     }

@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-use blob_fetch::types::Blake3Hex;
+use blob_beam::types::Blake3Hex;
 
 use crate::server::{Fault, TestServer};
 use crate::stage::{DOMAIN, KEY_PAIR, RUN, fixture, staged_run};
@@ -13,7 +13,7 @@ const SECRET_QUERY: &str = "Policy=eyJTRUNSRVQifQ__&Signature=SECRETSIG-_~abc&Ke
 /// Runs the binary with a clean AWS/STAGE environment
 async fn run(args: Vec<String>, env: Vec<(&'static str, String)>) -> Output {
     tokio::task::spawn_blocking(move || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_blob-fetch"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_blob-beam"));
         command
             .args(&args)
             .env("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
@@ -136,7 +136,7 @@ async fn signed_query_is_sent_verbatim_and_never_printed() {
     assert!(!output.status.success());
     assert!(all.contains("403") && all.contains("?<redacted>"), "{all}");
     assert!(!all.contains("SECRET"), "{all}");
-    let state = std::fs::read_to_string(dir.path().join("fail.bin.blob-fetch.state.json")).unwrap();
+    let state = std::fs::read_to_string(dir.path().join("fail.bin.blob-beam.state.json")).unwrap();
     assert!(
         !state.contains("SECRET") && state.contains("?<redacted>"),
         "{state}"

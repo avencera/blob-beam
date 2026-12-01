@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use blob_fetch::cloudfront::{CloudFrontSigner, KeyPairId};
-use blob_fetch::stage::{PullStage, default_options, pull_stage, run_resource};
-use blob_fetch::types::Blake3Hex;
+use blob_beam::cloudfront::{CloudFrontSigner, KeyPairId};
+use blob_beam::stage::{PullStage, default_options, pull_stage, run_resource};
+use blob_beam::types::Blake3Hex;
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
 use crate::server::{AuthCheck, TestServer};
@@ -166,7 +166,7 @@ async fn pull_stage_round_trip_joins_parts_and_reruns_cleanly() {
     assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), staged.big);
     assert_eq!(std::fs::read(out.join("BLAKE3SUMS")).unwrap(), staged.sums);
     assert!(!out.join("big.bin.part-0000").exists() && !out.join("big.bin.part-0001").exists());
-    assert!(!out.join("big.bin.blob-fetch.partial").exists());
+    assert!(!out.join("big.bin.blob-beam.partial").exists());
     assert_eq!(report.joined.len(), 1);
     let requests = staged.server.requests();
     assert!(
@@ -289,7 +289,7 @@ async fn tampered_object_fails_unless_no_verify() {
         message.contains("1 of 4 downloads failed") && message.contains("a.bin"),
         "{message}"
     );
-    assert!(!out.join("a.bin").exists() && !out.join("a.bin.blob-fetch.part").exists());
+    assert!(!out.join("a.bin").exists() && !out.join("a.bin.blob-beam.part").exists());
     // the good files stay, and the join waits for a clean run
     assert!(out.join("sub/b.bin").exists() && !out.join("big.bin").exists());
 
@@ -341,7 +341,7 @@ async fn joined_digest_mismatch_is_refused() {
         format!("{err:#}").contains("does not match its blake3 once joined"),
         "{err:#}"
     );
-    assert!(!out.join("big.bin").exists() && !out.join("big.bin.blob-fetch.partial").exists());
+    assert!(!out.join("big.bin").exists() && !out.join("big.bin.blob-beam.partial").exists());
     assert!(
         out.join("big.bin.part-0000").exists(),
         "parts stay for a rerun"

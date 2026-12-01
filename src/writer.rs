@@ -1,4 +1,4 @@
-//! Bounded-memory positional writes into `<dest>.blob-fetch.part`
+//! Bounded-memory positional writes into `<dest>.blob-beam.part`
 //!
 //! Network bytes are coalesced into buffers of about 2 MiB and written with `pwrite` on the
 //! blocking pool, so disk I/O never stalls a network read; a shared semaphore bounds the buffers
@@ -21,7 +21,7 @@ use crate::workfile::open_locked;
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
 const MAX_IN_FLIGHT: u32 = 1 << 16;
 
-/// The locked `.blob-fetch.part` file shared by every range worker of one download
+/// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
 pub(crate) struct PartFile {
     file: Arc<File>,

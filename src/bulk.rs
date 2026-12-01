@@ -87,8 +87,8 @@ impl BulkReport {
 }
 
 /// Checks that no two outputs collide: no duplicate paths, no path that is another's working
-/// file (`.blob-fetch.part`, `.blob-fetch.state.json`, `.blob-fetch.state.json.tmp`,
-/// `.blob-fetch.partial`), and no path whose directory is another path or its working file
+/// file (`.blob-beam.part`, `.blob-beam.state.json`, `.blob-beam.state.json.tmp`,
+/// `.blob-beam.partial`), and no path whose directory is another path or its working file
 pub fn check_layout<'a>(paths: impl IntoIterator<Item = &'a SafeRelPath>) -> Result<()> {
     let mut seen = HashSet::new();
     for path in paths {
@@ -129,7 +129,7 @@ pub fn check_no_symlinks(out_dir: &Path, rel: &SafeRelPath) -> Result<()> {
         path.push(segment);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => bail!(
-                "{} is a symlink; blob-fetch never writes through one under the output directory",
+                "{} is a symlink; blob-beam never writes through one under the output directory",
                 path.display()
             ),
             Ok(_) => {}
@@ -296,7 +296,7 @@ async fn joined_file_ok(
     }
 }
 
-/// Streams `parts` in order into a locked `<dest>.blob-fetch.partial`, hashing in the same
+/// Streams `parts` in order into a locked `<dest>.blob-beam.partial`, hashing in the same
 /// pass, checks the digest and renames into place; the parts are left for the caller
 pub fn join_parts(
     dest: &Path,
@@ -373,14 +373,14 @@ mod tests {
         assert!(check_layout(&paths(&["a", "a"])).is_err());
         // plain `.part` and `.partial` names are ordinary files now
         assert!(check_layout(&paths(&["a", "a.part", "big", "big.partial"])).is_ok());
-        assert!(check_layout(&paths(&["a", "a.blob-fetch.part"])).is_err());
-        assert!(check_layout(&paths(&["a", "a.blob-fetch.state.json"])).is_err());
-        assert!(check_layout(&paths(&["a", "a.blob-fetch.state.json.tmp"])).is_err());
-        assert!(check_layout(&paths(&["big", "big.blob-fetch.partial"])).is_err());
+        assert!(check_layout(&paths(&["a", "a.blob-beam.part"])).is_err());
+        assert!(check_layout(&paths(&["a", "a.blob-beam.state.json"])).is_err());
+        assert!(check_layout(&paths(&["a", "a.blob-beam.state.json.tmp"])).is_err());
+        assert!(check_layout(&paths(&["big", "big.blob-beam.partial"])).is_err());
         assert!(check_layout(&paths(&["b", "b/c"])).is_err());
         assert!(check_layout(&paths(&["x/b", "x/b/c/d"])).is_err());
         // a working file can not be the directory of another output either
-        assert!(check_layout(&paths(&["a", "a.blob-fetch.part/b"])).is_err());
+        assert!(check_layout(&paths(&["a", "a.blob-beam.part/b"])).is_err());
     }
 
     #[test]

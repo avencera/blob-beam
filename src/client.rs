@@ -91,10 +91,10 @@ impl HttpClient {
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(15))
-            .user_agent(concat!("blob-fetch/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("blob-beam/", env!("CARGO_PKG_VERSION")));
         let builder = if options.http2 {
             if !cfg!(feature = "http2") {
-                eyre::bail!("--http2 needs blob-fetch built with `--features http2`");
+                eyre::bail!("--http2 needs blob-beam built with `--features http2`");
             }
             builder
         } else {

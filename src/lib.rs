@@ -3,7 +3,7 @@
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
 //! over one HTTP/1.1 connection each, writes them positionally into a locked
-//! `<dest>.blob-fetch.part`, checkpoints finished chunks to `<dest>.blob-fetch.state.json`,
+//! `<dest>.blob-beam.part`, checkpoints finished chunks to `<dest>.blob-beam.state.json`,
 //! verifies the SHA-256 or BLAKE3, and renames into place. [`bulk`] runs many files under one
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
@@ -11,13 +11,13 @@
 //! ```no_run
 //! use std::path::PathBuf;
 //!
-//! use blob_fetch::{
+//! use blob_beam::{
 //!     DownloadJob, ExpectedDigest, FetchConfig, Fetcher, ObjectSource, SourceResolver,
 //!     Verification,
 //! };
 //!
 //! # async fn example() -> eyre::Result<()> {
-//! let fetcher = Fetcher::new(FetchConfig::default(), blob_fetch::engine::silent())?;
+//! let fetcher = Fetcher::new(FetchConfig::default(), blob_beam::engine::silent())?;
 //! let source: ObjectSource = "s3://my-bucket/data/x.bin".parse()?;
 //! let job = DownloadJob {
 //!     object: SourceResolver::default().resolve(&source)?,
@@ -32,7 +32,7 @@
 //! # }
 //! ```
 //!
-//! With the default `cli` feature, [`cli`] is the whole `blob-fetch` command line
+//! With the default `cli` feature, [`cli`] is the whole `blob-beam` command line
 
 pub mod bulk;
 pub mod cache;

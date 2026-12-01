@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use blob_fetch::engine::{DownloadOutcome, Verification};
-use blob_fetch::state::ResumeState;
-use blob_fetch::types::{Blake3Hex, ExpectedDigest, Sha256Hex};
+use blob_beam::engine::{DownloadOutcome, Verification};
+use blob_beam::state::ResumeState;
+use blob_beam::types::{Blake3Hex, ExpectedDigest, Sha256Hex};
 
 use crate::server::{Fault, Logged, TestServer};
 use crate::support::{CHUNK, config, data, fetcher, job, part_paths};
@@ -743,8 +743,8 @@ async fn a_symlinked_part_file_is_never_written_through() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stored_gzip_coding_is_requested_only_when_asked() {
-    use blob_fetch::source::{RemoteObject, StoredCoding};
-    use blob_fetch::types::RedactedUrl;
+    use blob_beam::source::{RemoteObject, StoredCoding};
+    use blob_beam::types::RedactedUrl;
 
     let server = TestServer::start().await;
     let body = data(3 * CHUNK as usize, 20);
