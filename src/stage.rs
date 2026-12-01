@@ -1,4 +1,4 @@
-//! `pull-stage`: pulls a sealed `cloudlease` staging run through CloudFront
+//! `pull-stage`: pulls a sealed staging run through CloudFront
 //!
 //! A run lives at `<origin>/<prefix><run>/<name>`. It is sealed once `BLAKE3SUMS` exists: one
 //! `<64-hex blake3>  <name>` line per object (`ASSEMBLE` included when files were split), and
@@ -61,7 +61,7 @@ impl fmt::Display for StageRun {
     }
 }
 
-/// The text put directly before the run name, as `pull.sh` joins `$prefix$run/`: empty,
+/// The text put directly before the run name, so a run lives at `<prefix><run>/`: empty,
 /// directories such as `staging/` (the default), or a partial name such as `cache-` (runs then
 /// live at `cache-<run>/`); `<prefix><run>` is always safe path segments
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,8 +181,8 @@ impl AssembleEntry {
     }
 }
 
-/// Parses `ASSEMBLE`: whitespace-separated `<64 hex> <safe base> <1-9999>` per line, as
-/// `pull.sh`'s `read -r whole base parts` reads it, with no duplicate bases
+/// Parses `ASSEMBLE`: whitespace-separated `<64 hex> <safe base> <1-9999>` per line, with no
+/// duplicate bases
 pub fn parse_assemble(text: &str) -> Result<Vec<AssembleEntry>> {
     let mut seen = HashSet::new();
     text.lines()
@@ -223,7 +223,7 @@ pub struct PullStage {
     pub run: StageRun,
     /// The signed query appended to every request
     pub query: SignedQuery,
-    /// The BLAKE3 `stage.sh seal` printed for `BLAKE3SUMS`, if given
+    /// The expected BLAKE3 of `BLAKE3SUMS`, recorded when the run was sealed, if given
     pub sums_blake3: Option<Blake3Hex>,
     /// Hash every file and joined file (off with `--no-verify`)
     pub verify: bool,
@@ -367,7 +367,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Default bulk options for `pull-stage`: 8 files at once, like `pull.sh`'s `STAGE_JOBS`
+/// Default bulk options for `pull-stage`: 8 files at once, the `STAGE_JOBS` default
 pub fn default_options() -> BulkOptions {
     BulkOptions {
         file_concurrency: NonZeroUsize::new(8).expect("non-zero"),
@@ -429,7 +429,7 @@ mod tests {
         for bad in ["../", "/staging/", "a//", "a b/", "./"] {
             assert!(bad.parse::<StagePrefix>().is_err(), "{bad}");
         }
-        // pull.sh joins `$prefix$run/`, so a prefix need not end in '/'
+        // runs live at `<prefix><run>/`, so a prefix need not end in '/'
         let prefix: StagePrefix = "cache-".parse().unwrap();
         let run: StageRun = "r1".parse().unwrap();
         assert_eq!(run_root(&prefix, &run).unwrap().as_str(), "cache-r1");

@@ -329,8 +329,8 @@ impl fmt::Display for ExpectedDigest {
 
 /// A relative path of `/`-separated `[A-Za-z0-9._-]+` segments with no `.` or `..` segment
 ///
-/// These are the rules `cloudlease`'s `stage.sh` and `pull.sh` apply to staged names, so a
-/// manifest, `SHA256SUMS` line or listed key can never point outside the output directory
+/// Staged names, manifest paths and listed keys must all follow these rules, so a manifest
+/// entry, `BLAKE3SUMS` line or listed key can never point outside the output directory
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SafeRelPath(String);
 

@@ -170,16 +170,16 @@ enum Command {
         #[command(subcommand)]
         action: UploadsAction,
     },
-    /// Pull a sealed cloudlease staging run (BLAKE3SUMS, ASSEMBLE) through CloudFront
+    /// Pull a sealed staging run (BLAKE3SUMS, ASSEMBLE) through CloudFront
     PullStage {
         run: StageRun,
         out_dir: PathBuf,
         #[command(flatten)]
         stage: StageArgs,
-        /// BLAKE3 of the run's BLAKE3SUMS, as `stage.sh seal` printed it
+        /// Expected BLAKE3 of the run's BLAKE3SUMS, recorded when the run was sealed
         #[arg(long, env = "STAGE_SUMS_BLAKE3")]
         sums_blake3: Option<Blake3Hex>,
-        /// A ready signed query (`pull.sh sign <run>` output) instead of signing here
+        /// A ready signed query (`blob-beam stage-sign <run>` output) instead of signing here
         #[arg(
             long,
             env = "STAGE_SIGNED_QUERY",
@@ -204,7 +204,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Print the signed query that opens every object of a run, like `pull.sh sign <run>`
+    /// Print the signed query that opens every object of a run
     StageSign {
         run: StageRun,
         #[command(flatten)]

@@ -44,6 +44,10 @@
 //!
 //! With the default `cli` feature, [`cli`] is the whole `blob-beam` command line
 
+// part files rely on flock, O_NOFOLLOW and positional writes
+#[cfg(not(unix))]
+compile_error!("blob-beam supports Unix (Linux and macOS) only");
+
 pub mod bulk;
 pub mod cache;
 pub mod checksum;
