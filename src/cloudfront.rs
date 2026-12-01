@@ -1,9 +1,9 @@
-//! CloudFront custom-policy URL signing with `ring`, byte-compatible with `cloudlease`'s
-//! `pull.sh sign`
+//! CloudFront custom-policy URL signing with `ring`, byte-compatible with the query an
+//! `openssl dgst -sha256 -sign` pipeline produces for the same key, policy and expiry
 //!
 //! Signatures are RSASSA-PKCS1-v1_5 over SHA-256 with `Hash-Algorithm=SHA256`, which CloudFront
 //! accepts alongside its SHA-1 default. SHA-1 signing is not offered: `ring` only signs with
-//! SHA-256 or stronger, and `pull.sh` uses SHA-256 too
+//! SHA-256 or stronger
 
 use std::fmt;
 use std::path::Path;
@@ -57,7 +57,7 @@ impl fmt::Display for KeyPairId {
 }
 
 /// A signed query string (`Policy=...&Signature=...&Key-Pair-Id=...[&Hash-Algorithm=SHA256]`),
-/// as `pull.sh sign <run>` prints it; `Debug` never shows it
+/// as `blob-beam stage-sign <run>` prints it; `Debug` never shows it
 #[derive(Clone, PartialEq, Eq)]
 pub struct SignedQuery(Secret);
 
@@ -87,7 +87,9 @@ impl FromStr for SignedQuery {
                     || matches!(byte, b'-' | b'_' | b'~' | b'.' | b'=' | b'&' | b'%')
             })
         {
-            bail!("signed query must be URL-safe name=value pairs, as `pull.sh sign` prints");
+            bail!(
+                "signed query must be URL-safe name=value pairs, as `blob-beam stage-sign` prints"
+            );
         }
         let names: Vec<&str> = query
             .split('&')
@@ -147,7 +149,7 @@ impl CloudFrontSigner {
         self.key.public_key().as_ref()
     }
 
-    /// The custom policy `pull.sh` writes: one `Resource` with a `DateLessThan` expiry
+    /// A CloudFront custom policy: one `Resource` with a `DateLessThan` expiry
     pub fn custom_policy(resource: &str, expires_epoch: u64) -> String {
         format!(
             r#"{{"Statement":[{{"Resource":"{resource}","Condition":{{"DateLessThan":{{"AWS:EpochTime":{expires_epoch}}}}}}}]}}"#

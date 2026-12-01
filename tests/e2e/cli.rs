@@ -158,7 +158,7 @@ async fn signed_query_is_sent_verbatim_and_never_printed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pull_stage_cli_matches_pull_sh_environment() {
+async fn pull_stage_cli_reads_stage_environment() {
     let staged = staged_run().await;
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
@@ -192,7 +192,7 @@ async fn pull_stage_cli_matches_pull_sh_environment() {
     assert!(!all.contains("Signature="), "{all}");
     assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), staged.big);
 
-    // `stage-sign` prints the query `pull.sh sign` would, and `--signed-query-file` takes it back
+    // `stage-sign` prints the signed query, and `--signed-query-file` takes it back
     let output = run(vec!["stage-sign".into(), RUN.into()], env.clone()).await;
     assert!(output.status.success(), "{}", text(&output));
     let query = String::from_utf8(output.stdout).unwrap();

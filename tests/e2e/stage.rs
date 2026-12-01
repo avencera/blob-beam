@@ -78,7 +78,8 @@ pub struct StagedRun {
     pub sums: Vec<u8>,
 }
 
-/// Stages `a.bin`, `sub/b.bin` and `big.bin` split in two parts, sealed like `stage.sh seal`
+/// Stages `a.bin`, `sub/b.bin` and `big.bin` split in two parts, sealed with `ASSEMBLE` and
+/// `BLAKE3SUMS`
 pub async fn staged_run() -> StagedRun {
     let server = TestServer::start().await;
     let big = data(3 * CHUNK as usize + 77, 30);
@@ -136,7 +137,7 @@ pub fn stage_config(server: &TestServer, sums: Option<Blake3Hex>, key_file: &str
 }
 
 #[test]
-fn signing_matches_pull_sh_golden_output_for_both_key_formats() {
+fn signing_matches_openssl_golden_output_for_both_key_formats() {
     let golden = std::fs::read_to_string(fixture("cf-golden-query.txt")).unwrap();
     let resource = format!("https://{DOMAIN}/staging/{RUN}/*");
     for key in ["cf-test-pkcs8.pem", "cf-test-pkcs1.pem"] {
@@ -197,13 +198,7 @@ async fn wrong_signature_key_is_refused() {
     let staged = staged_run().await;
     // a different key's signature fails the CloudFront stand-in
     let other = tempfile::tempdir().unwrap();
-    let key = other.path().join("other.pem");
-    let status = std::process::Command::new("openssl")
-        .args(["genrsa", "-out", key.to_str().unwrap(), "2048"])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let key = fixture("cf-test-other-pkcs8.pem");
     let resource = run_resource(
         &DOMAIN.parse().unwrap(),
         &"staging/".parse().unwrap(),
