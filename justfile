@@ -65,18 +65,22 @@ package *args:
     fetcher='pub fn fetcher() -> bool {
         blob_beam::Fetcher::new(blob_beam::FetchConfig::default(), blob_beam::engine::silent()).is_ok()
     }'
-    consumer library "{ path = \"$package\", default-features = false }" "$fetcher"
     # a library-only dependent must not pull in the CLI's dependencies
-    deps=$(cargo tree --manifest-path "$work/library/Cargo.toml" -e normal,build --prefix none)
-    if grep -E '^(clap|color-eyre) ' <<<"$deps"; then
-        echo "CLI dependency found in a default-features = false dependent" >&2
-        exit 1
-    fi
+    library_only() {
+        local name=$1 dependency=$2
+        consumer "$name" "$dependency" "$fetcher"
+        deps=$(cargo tree --manifest-path "$work/$name/Cargo.toml" -e normal,build --prefix none)
+        if grep -E '^(clap|color-eyre) ' <<<"$deps"; then
+            echo "CLI dependency found in the $name dependent" >&2
+            exit 1
+        fi
+    }
+    library_only library "{ path = \"$package\", default-features = false }"
+    library_only library-http2 "{ path = \"$package\", default-features = false, features = [\"http2\"] }"
     consumer cli "{ path = \"$package\" }" "$fetcher
     pub fn run() -> blob_beam::cli::Result<()> {
         blob_beam::cli::run_as(\"my-fetch\")
     }"
-    consumer library-http2 "{ path = \"$package\", default-features = false, features = [\"http2\"] }" "$fetcher"
     consumer all "{ path = \"$package\", features = [\"http2\"] }" "$fetcher"
 
 # the docs.rs build, with every rustdoc warning an error

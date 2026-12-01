@@ -12,10 +12,10 @@ All notable changes to blob-beam are listed here. The format follows
 
 - Parallel, resumable downloads from S3 (`s3://`), S3-compatible stores (Cloudflare
   R2, Backblaze B2, MinIO, Wasabi, Tigris, GCS S3 interop), CloudFront signed URLs,
-  GCS (`gs://`) and plain or presigned HTTPS. When the source serves byte ranges
-  with a strong `ETag` or a known digest, an interrupted download resumes only its
-  unfinished ranges, and a given SHA-256 or BLAKE3 digest is checked before the file
-  is put in place.
+  GCS (`gs://`) and plain or presigned HTTPS. A source that serves byte ranges is
+  fetched in parallel chunks, and a later run reuses the saved chunks when the
+  source, size and remote `ETag` or `Last-Modified` still match. A given SHA-256 or
+  BLAKE3 digest is checked before any download is put in place.
 - Single-object and multipart S3 uploads (`blob-beam put`) with CRC-64/NVME checked
   end to end on AWS, conditional writes (`--if-absent`, `--if-match`), an optional
   BLAKE3 of the uploaded bytes, and a durable journal that resumes an interrupted
