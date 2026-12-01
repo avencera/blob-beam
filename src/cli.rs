@@ -86,6 +86,10 @@ struct EngineArgs {
     /// Drop downloaded bytes from the page cache once nothing reads them back
     #[arg(long, global = true, default_value_t = true, action = ArgAction::Set)]
     drop_page_cache: bool,
+    /// How often finished download chunks are synced to disk and acknowledged upload parts
+    /// journaled, for resume (e.g. 1s, 500ms)
+    #[arg(long, global = true, default_value = "1s")]
+    checkpoint_interval: DurationArg,
     /// Print only errors and the final summary
     #[arg(long, short, global = true)]
     quiet: bool,
@@ -348,7 +352,7 @@ fn parse_etag_arg(text: &str) -> Result<ETag> {
 }
 
 impl PutArgs {
-    fn config(&self, max_retries: u32, drop_page_cache: bool) -> Result<UploadConfig> {
+    fn config(&self, engine: &EngineArgs) -> Result<UploadConfig> {
         Ok(UploadConfig {
             budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
             single_put_max: SinglePutMax::new(self.single_put_max.0)?,
@@ -359,10 +363,11 @@ impl PutArgs {
                 PayloadSigning::Unsigned
             },
             retry: RetryPolicy {
-                max_retries,
+                max_retries: engine.max_retries,
                 ..RetryPolicy::default()
             },
-            drop_page_cache,
+            drop_page_cache: engine.drop_page_cache,
+            checkpoint_interval: engine.checkpoint_interval.0,
             ..UploadConfig::new(self.state.resolve()?)
         })
     }
@@ -537,6 +542,7 @@ impl EngineArgs {
                 ..RetryPolicy::default()
             },
             drop_page_cache: self.drop_page_cache,
+            checkpoint_interval: self.checkpoint_interval.0,
             ..FetchConfig::default()
         };
         let events: EventSink = if self.quiet {
@@ -950,10 +956,7 @@ impl Cli {
                     target.provider = provider;
                 }
                 let display = target.to_string();
-                let uploader = engine.uploader(
-                    program,
-                    put.config(engine.max_retries, engine.drop_page_cache)?,
-                )?;
+                let uploader = engine.uploader(program, put.config(engine)?)?;
                 let prepared = uploader.prepare(UploadJob {
                     source: UploadSource::open(file)?,
                     target,

@@ -64,6 +64,8 @@ fn fast_flags() -> Vec<String> {
         "16KiB",
         "--concurrency",
         "4",
+        "--checkpoint-interval",
+        "250ms",
     ]
     .map(String::from)
     .to_vec()
@@ -400,6 +402,9 @@ fn put_args(mock: &MockS3, state: &Path, file: &Path, key: &str) -> Vec<String> 
         "10MiB",
         "--single-put-max",
         "1MiB",
+        // journaling more often than the 1 s default lets a killed run leave parts behind sooner
+        "--checkpoint-interval",
+        "200ms",
     ]
     .map(String::from)
     .to_vec();

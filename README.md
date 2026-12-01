@@ -187,8 +187,8 @@ fn main() -> blob_beam::cli::Result<()> {
    gathered, then written with one vectored `pwritev` on the blocking pool. A shared semaphore
    bounds the batches in flight, so memory stays at about `connections × 2 × 2 MiB` plus one
    batch per worker.
-6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
-   rewrites `<dest>.blob-beam.state.json`. The state records:
+6. **Checkpoint.** Every `--checkpoint-interval` (1 s) the engine `fsync`s the part file, then
+   atomically rewrites `<dest>.blob-beam.state.json`. The state records:
    - the redacted source, for people reading the file
    - a fingerprint of the source: the BLAKE3 of scheme, host, port, path and the sorted query
      parameters, leaving out per-signing ones (`Policy`, `Signature`, `Key-Pair-Id`,
@@ -355,8 +355,8 @@ length still finds its old upload), and readable only by its owner.
   subtree hash).
 - **When it is written.** Durably (temp file, `fsync`, rename, directory `fsync`) before
   each `CreateMultipartUpload` attempt is sent, with the upload ID before any part is sent,
-  and before `CompleteMultipartUpload` is sent. Acknowledged parts are batched about once a second, plus
-  once more on the way out.
+  and before `CompleteMultipartUpload` is sent. Acknowledged parts are batched every
+  `--checkpoint-interval` (1 s), plus once more on the way out.
 - **When it goes away.** Once the outcome is settled (`uploaded`, `conflict` or `unknown`), or
   once the run aborted its own upload. A run that stops any other way (killed, network down,
   disk error) keeps it, and so does an `unknown` that came from a failed `HeadObject`, so
@@ -468,10 +468,10 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--state-dir` | `$XDG_STATE_HOME/blob-beam/uploads` | where multipart upload journals live |
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
-`--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report
-gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3 (with
-`--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
-acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
+`--max-retries`, `--drop-page-cache`, `--checkpoint-interval`, `--json` and `-q` flags work as
+for `get`. The report gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME,
+BLAKE3 (with `--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent
+and acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
 `conflict` and `unknown` print the report, then exit with status 1.
 
 ### Open uploads: `uploads`
