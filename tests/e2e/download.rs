@@ -853,3 +853,53 @@ async fn an_opening_shorter_than_chunk_zero_is_continued() {
         .unwrap();
     assert_eq!(rest.headers.get("if-match").map(String::as_str), Some(ETAG));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpinned_ranges_fall_back_to_one_get_within_one_connection() {
+    let server = TestServer::start().await;
+    let body = data(3 * CHUNK as usize, 12);
+    // no ETag and no digest: ranges cannot be stitched, so the body comes from one GET
+    server.put(OBJ, body.clone(), None);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("one.bin");
+    let mut transport = transport_config();
+    transport.connections = NonZeroUsize::new(1).unwrap();
+    let (fetcher, _) = fetcher_on(transport, config());
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        fetcher.download(&job(&server.url(OBJ), &dest, Verification::None)),
+    )
+    .await
+    .expect("the opening response must release the only connection")
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(report.chunks_total, 0);
+    assert_eq!(
+        server.gets(OBJ).len(),
+        2,
+        "the opening range, then one whole GET"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_object_with_a_bare_416_is_sized_by_head() {
+    let server = TestServer::start().await;
+    server.put(OBJ, Vec::<u8>::new(), Some(ETAG));
+    // a 416 that does not say the object is empty
+    server.state.lock().unwrap().custom = Some(std::sync::Arc::new(|req: &Logged| {
+        (req.method == "GET" && req.range().is_some()).then(|| crate::server::Reply::new(416, ""))
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("empty.bin");
+    let (fetcher, _) = fetcher(config());
+
+    let report = fetcher
+        .download(&job(&server.url(OBJ), &dest, Verification::None))
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, DownloadOutcome::Downloaded);
+    assert_eq!(report.size, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
+    assert!(server.requests().iter().any(|req| req.method == "HEAD"));
+}

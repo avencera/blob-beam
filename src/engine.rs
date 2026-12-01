@@ -535,17 +535,18 @@ impl Fetcher {
                     },
                 })
             }
-            StatusCode::RANGE_NOT_SATISFIABLE => match parse_content_range(&response)? {
-                ContentRange::Unsatisfied { total: 0 } => Ok(Probe::Known(RemoteMeta {
+            StatusCode::RANGE_NOT_SATISFIABLE => match parse_content_range(&response) {
+                Ok(ContentRange::Unsatisfied { total: 0 }) => Ok(Probe::Known(RemoteMeta {
                     total: 0,
                     accepts_ranges: true,
                     validator: validator_of(&response),
                 })),
-                other => Err(AttemptError::fatal(eyre!(
-                    "{} refused {} with Content-Range {other:?}",
-                    response.url,
-                    wanted.header_value()
-                ))),
+                // a 416 that does not say the object is empty leaves its size unknown, so ask
+                // the way a resumable download does, on the connection this one frees
+                _ => {
+                    drop((response, permit));
+                    self.probe_once(object).await
+                }
             },
             StatusCode::OK => {
                 let total = header_u64(&response, CONTENT_LENGTH.as_str());
@@ -739,9 +740,16 @@ impl Fetcher {
                     .await?;
                 (size, 0, 0)
             }
-            Probe::Known(meta) | Probe::Opened { meta, .. }
-                if !meta.ranges_are_safe(&job.verification) =>
-            {
+            Probe::Known(meta) if !meta.ranges_are_safe(&job.verification) => {
+                let size = self
+                    .stream_whole(job, &paths, &part, None, Some(meta.total), &stats)
+                    .await?;
+                (size, 0, 0)
+            }
+            Probe::Opened { meta, first } if !meta.ranges_are_safe(&job.verification) => {
+                // the whole-body GET needs a connection, so the opening one must go first:
+                // with a budget of one it would otherwise wait on itself forever
+                drop(first);
                 let size = self
                     .stream_whole(job, &paths, &part, None, Some(meta.total), &stats)
                     .await?;
