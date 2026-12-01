@@ -80,7 +80,12 @@ fn write_random(path: &Path, size: ByteSize) -> Result<()> {
         file.write_all(&block[..len])?;
         left -= len as u64;
     }
-    file.flush()?;
+    // synced, so evicting it later really empties the page cache and the first tool to read it
+    // reads from disk like the rest
+    file.into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?
+        .sync_all()
+        .wrap_err_with(|| format!("syncing {}", path.display()))?;
     Ok(())
 }
 
