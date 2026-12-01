@@ -16,7 +16,7 @@ pub struct Target {
     pub credentials: AwsCredentials,
     pub region: Region,
     pub bucket: BucketName,
-    /// `STAGE_PREFIX` without surrounding slashes, empty when unset
+    /// `STAGE_PREFIX` (plus `STAGE_RUN` when set) without surrounding slashes, empty when unset
     pub stage_prefix: String,
 }
 
@@ -87,14 +87,33 @@ impl Target {
             secret_access_key: Secret::new(require("AWS_SECRET_ACCESS_KEY")?),
             session_token: lookup("AWS_SESSION_TOKEN").map(Secret::new),
         };
-        let region = Region::parse(&require("AWS_REGION")?)?;
+        // mint.sh writes STAGE_REGION and STAGE_RUN alongside STAGE_PREFIX and restricts its STS
+        // session policy strictly to `<STAGE_PREFIX><STAGE_RUN>/*`
+        let region_raw = lookup("AWS_REGION")
+            .or_else(|| lookup("STAGE_REGION"))
+            .ok_or_else(|| {
+                eyre!(
+                    "AWS_REGION or STAGE_REGION is not set (pass --env-file <mint.sh env file> or export it)"
+                )
+            })?;
+        let region = Region::parse(&region_raw)?;
         let bucket = require("STAGE_BUCKET")?
             .parse()
             .wrap_err("STAGE_BUCKET is not a bucket name")?;
-        let stage_prefix = lookup("STAGE_PREFIX")
+        let prefix_part = lookup("STAGE_PREFIX")
             .unwrap_or_default()
             .trim_matches('/')
             .to_string();
+        let run_part = lookup("STAGE_RUN")
+            .unwrap_or_default()
+            .trim_matches('/')
+            .to_string();
+        let stage_prefix = match (prefix_part.is_empty(), run_part.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => prefix_part,
+            (true, false) => run_part,
+            (false, false) => format!("{prefix_part}/{run_part}"),
+        };
         Ok(Self {
             credentials,
             region,
@@ -216,6 +235,23 @@ mod tests {
         assert!(
             !debug.contains("se/cr+et") && !debug.contains("ASIAEXAMPLE"),
             "{debug}"
+        );
+
+        let mint_env: HashMap<&str, &str> = [
+            ("AWS_ACCESS_KEY_ID", "ASIAEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+            ("STAGE_REGION", "us-east-1"),
+            ("STAGE_BUCKET", "bench-bucket"),
+            ("STAGE_PREFIX", "staging/"),
+            ("STAGE_RUN", "perf-hillclimb"),
+        ]
+        .into();
+        let mint_target = Target::load(None, &|name| mint_env.get(name).map(ToString::to_string))
+            .expect("loads mint.sh env");
+        assert_eq!(mint_target.region.as_str(), "us-east-1");
+        assert_eq!(
+            mint_target.run_prefix("r2"),
+            "staging/perf-hillclimb/blob-beam-bench/r2"
         );
     }
 

@@ -73,6 +73,7 @@ pub fn setup_scratch(
     let device_args: Vec<&str> = devices.iter().map(String::as_str).collect();
     let target = if devices.len() > 1 {
         if !quiet_success("sh", &["-c", "command -v mdadm"]) {
+            root.run(env, "apt-get", &["update", "-qq"])?;
             root.run(env, "apt-get", &["install", "-y", "-qq", "mdadm"])?;
         }
         let target = "/dev/md/blob-beam-scratch";
@@ -84,6 +85,10 @@ pub fn setup_scratch(
     } else {
         devices[0].clone()
     };
+    if !quiet_success("sh", &["-c", "command -v mkfs.xfs"]) {
+        root.run(env, "apt-get", &["update", "-qq"])?;
+        root.run(env, "apt-get", &["install", "-y", "-qq", "xfsprogs"])?;
+    }
     say(&format!(
         "formatting {} as xfs on {}",
         devices.join(" "),
@@ -111,7 +116,7 @@ fn instance_store_devices(env: &ChildEnv) -> Result<Vec<String>> {
         }
         let model =
             std::fs::read_to_string(format!("/sys/block/{name}/device/model")).unwrap_or_default();
-        if !model.contains("Instance Storage") {
+        if !model.contains("Instance Storage") && !model.contains("Nitro SSD") {
             continue;
         }
         let device = format!("/dev/{name}");
