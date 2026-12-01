@@ -36,10 +36,10 @@ use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
     AbortOutcome, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
-    JournaledUpload, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize, PayloadSigning,
-    Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig,
-    UploadEvent, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome,
-    UploadPlan, UploadReport, UploadSource, Uploader, endpoint_label, walk_tree,
+    JournaledUpload, MetadataName, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize,
+    PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget,
+    UploadConfig, UploadEvent, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod,
+    UploadOutcome, UploadPlan, UploadReport, UploadSource, Uploader, endpoint_label, walk_tree,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -346,8 +346,18 @@ struct UploadSharedArgs {
     signed_payload: bool,
     /// Also compute and report each object's BLAKE3 from the upload's own reads (multipart
     /// uploads then use power-of-two part sizes)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "blake3_meta")]
     blake3: bool,
+    /// Pre-hash each object with BLAKE3 and attach it as x-amz-meta-KEY (defaults to `blake3`);
+    /// bounded by `--hash-ahead` on `put-tree`
+    #[arg(
+        long,
+        value_name = "KEY",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "blake3"
+    )]
+    blake3_meta: Option<String>,
     #[command(flatten)]
     state: StateDirArg,
 }
@@ -372,11 +382,15 @@ impl UploadSharedArgs {
         })
     }
 
-    fn digest(&self) -> ContentDigest {
+    fn digest(&self) -> Result<ContentDigest> {
         if self.blake3 {
-            ContentDigest::Report
+            Ok(ContentDigest::Report)
+        } else if let Some(key) = &self.blake3_meta {
+            Ok(ContentDigest::Metadata {
+                key: MetadataName::new(key)?,
+            })
         } else {
-            ContentDigest::None
+            Ok(ContentDigest::None)
         }
     }
 
@@ -1035,7 +1049,7 @@ impl Cli {
                     target,
                     metadata: put.shared.metadata()?,
                     overwrite: put.overwrite(),
-                    digest: put.shared.digest(),
+                    digest: put.shared.digest()?,
                 })?;
                 let counter = uploader.clone();
                 let _ticker =
@@ -1110,7 +1124,7 @@ impl Cli {
                 } else {
                     Overwrite::Always
                 };
-                let digest = tree.shared.digest();
+                let digest = tree.shared.digest()?;
                 let mut plan = UploadPlan::default();
                 let mut skipped = 0usize;
                 for file in files {

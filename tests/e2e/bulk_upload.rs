@@ -6,14 +6,17 @@
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::upload::{
-    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, StateDir, UploadEvent,
-    UploadJob, UploadMethod, UploadPlan, UploadSource, Uploader, WholeFileDigest,
-    WholeFileDigestMode,
+    BulkUploadOptions, ContentDigest, LocalRange, MetadataName, ObjectMetadata, Overwrite,
+    StateDir, UploadEvent, UploadJob, UploadMethod, UploadPlan, UploadSource, Uploader,
+    WholeFileDigest, WholeFileDigestMode,
 };
 
 use crate::mock_s3::{Fault, MockS3, Op};
@@ -525,43 +528,48 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
 
-    // two multipart objects: `keep` (4 parts, largest so it opens first and completes parts
-    // 1-2) and `boom` (2 parts, fails fatally with 403 on its first part after `keep` has
-    // journaled parts), plus a 3rd object `later` that shouldn't even start
+    // `keep` (4 parts) is largest so it opens first; parts 3 & 4 block on a gate while part 1
+    // lands, then `fail` triggers 403 deterministically before parts 3 & 4 release to drain
     let (keep_path, keep_bytes) = source(dir.path(), "keep.bin", 3 * POW2_PART + 11, 600);
     let (boom_path, boom_bytes) = source(dir.path(), "boom.bin", POW2_PART + 7, 601);
     let (later_path, later_bytes) = source(dir.path(), "later.bin", POW2_PART + 3, 602);
-
-    // delay a small gate file before `fail` (small_streams = 1) so `keep` reliably creates its
-    // multipart upload and acknowledges parts 1 & 2 before `fail` triggers 403 while parts 3 & 4
-    // are in flight
-    let (gate_path, gate_bytes) = source(dir.path(), "gate.bin", 1024, 604);
     let (fail_small_path, fail_small_bytes) = source(dir.path(), "fail.bin", 2048, 603);
+
+    let part3_arrived = Arc::new(Semaphore::new(0));
+    let part3_gate = Arc::new(Semaphore::new(0));
+    let fail_arrived = Arc::new(Semaphore::new(0));
+    let fail_gate = Arc::new(Semaphore::new(0));
     mock.fault(
         Op::UploadPart,
         Some(3),
-        Fault::DelayResponse(Duration::from_millis(400)),
+        Fault::WaitThen {
+            arrived: Some(part3_arrived.clone()),
+            gate: part3_gate.clone(),
+            then: None,
+        },
         1,
     );
     mock.fault(
         Op::UploadPart,
         Some(4),
-        Fault::DelayResponse(Duration::from_millis(400)),
+        Fault::WaitThen {
+            arrived: None,
+            gate: part3_gate.clone(),
+            then: None,
+        },
         1,
     );
     mock.fault(
         Op::PutObject,
         None,
-        Fault::DelayResponse(Duration::from_millis(200)),
-        1,
-    );
-    mock.fault(
-        Op::PutObject,
-        None,
-        Fault::Reply {
-            status: 403,
-            headers: Vec::new(),
-            body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+        Fault::WaitThen {
+            arrived: Some(fail_arrived.clone()),
+            gate: fail_gate.clone(),
+            then: Some(Box::new(Fault::Reply {
+                status: 403,
+                headers: Vec::new(),
+                body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+            })),
         },
         1,
     );
@@ -589,11 +597,34 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
                 overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
-            job(&gate_path, target(&mock, "gate"), Overwrite::Always),
             job(&fail_small_path, target(&mock, "fail"), Overwrite::Always),
         ],
         whole_files: Vec::new(),
     };
+
+    // release the 403 gate only once `keep` has stored part 1 AND part 3 is held on the wire,
+    // then release parts 3 & 4 so in-flight requests drain cleanly
+    let mock_state = mock.state.clone();
+    let driver = tokio::spawn(async move {
+        let _ = part3_arrived.acquire().await;
+        let _ = fail_arrived.acquire().await;
+        loop {
+            let has_part1 = mock_state
+                .lock()
+                .unwrap()
+                .uploads
+                .values()
+                .any(|u| u.path == "/bucket/keep" && u.parts.contains_key(&1));
+            if has_part1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        fail_gate.add_permits(1);
+        // let the 403 reply trigger stop before releasing the held in-flight parts to drain
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        part3_gate.add_permits(2);
+    });
 
     let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let options = BulkUploadOptions {
@@ -602,6 +633,7 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
         ..BulkUploadOptions::default()
     };
     let err = uploader.upload_plan(&plan, options).await.unwrap_err();
+    driver.await.unwrap();
     assert!(format!("{err:#}").contains("AccessDenied"), "{err:#}");
 
     // `keep` was interrupted (not failed itself): its multipart upload was NOT aborted and its
@@ -623,7 +655,7 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
     // bytes and BLAKE3
     let (uploader2, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let report = uploader2.upload_plan(&plan, options).await.unwrap();
-    assert_eq!(report.objects.len(), 5);
+    assert_eq!(report.objects.len(), 4);
     assert!(
         report.objects[0].parts_resumed >= 1,
         "expected keep to resume journaled parts, got {:?}",
@@ -632,7 +664,6 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
     assert_eq!(mock.object("/bucket/keep").unwrap().data, keep_bytes);
     assert_eq!(mock.object("/bucket/boom").unwrap().data, boom_bytes);
     assert_eq!(mock.object("/bucket/later").unwrap().data, later_bytes);
-    assert_eq!(mock.object("/bucket/gate").unwrap().data, gate_bytes);
     assert_eq!(mock.object("/bucket/fail").unwrap().data, fail_small_bytes);
     assert_eq!(
         report.objects[0].blake3.unwrap().to_string(),
@@ -648,8 +679,7 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
     let state = dir.path().join("state");
 
     // 2 split ranges of 16 MiB each (2 power-of-two 8 MiB parts each) with whole-file Report
-    // ONLY (ContentDigest::None per object), plus a small gate + failing file that interrupts
-    // the first run after part 1 has been journaled
+    // ONLY (ContentDigest::None per object), plus a failing small file gated on part 1 landing
     let r0 = LocalRange {
         offset: 0,
         len: 2 * POW2_PART,
@@ -659,29 +689,33 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         len: 2 * POW2_PART,
     };
     let (split_path, whole_bytes) = source(dir.path(), "resume-split.zblk", r0.len + r1.len, 650);
-    let (gate_path, _) = source(dir.path(), "gate.bin", 1024, 652);
     let (small_path, small_bytes) = source(dir.path(), "trigger.bin", 1024, 651);
 
-    // delay part 2 so part 1 lands and gets journaled before `trigger` fails with 403
+    let part2_arrived = Arc::new(Semaphore::new(0));
+    let part2_gate = Arc::new(Semaphore::new(0));
+    let fail_arrived = Arc::new(Semaphore::new(0));
+    let fail_gate = Arc::new(Semaphore::new(0));
     mock.fault(
         Op::UploadPart,
         Some(2),
-        Fault::DelayResponse(Duration::from_millis(400)),
+        Fault::WaitThen {
+            arrived: Some(part2_arrived.clone()),
+            gate: part2_gate.clone(),
+            then: None,
+        },
         2,
     );
     mock.fault(
         Op::PutObject,
         None,
-        Fault::DelayResponse(Duration::from_millis(200)),
-        1,
-    );
-    mock.fault(
-        Op::PutObject,
-        None,
-        Fault::Reply {
-            status: 403,
-            headers: Vec::new(),
-            body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+        Fault::WaitThen {
+            arrived: Some(fail_arrived.clone()),
+            gate: fail_gate.clone(),
+            then: Some(Box::new(Fault::Reply {
+                status: 403,
+                headers: Vec::new(),
+                body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+            })),
         },
         1,
     );
@@ -702,7 +736,6 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
                 overwrite: Overwrite::Always,
                 digest: ContentDigest::None,
             },
-            job(&gate_path, target(&mock, "gate"), Overwrite::Always),
             job(&small_path, target(&mock, "trigger"), Overwrite::Always),
         ],
         whole_files: vec![WholeFileDigest {
@@ -711,6 +744,27 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         }],
     };
 
+    let mock_state = mock.state.clone();
+    let driver = tokio::spawn(async move {
+        let _ = part2_arrived.acquire().await;
+        let _ = fail_arrived.acquire().await;
+        loop {
+            let has_part1 = mock_state
+                .lock()
+                .unwrap()
+                .uploads
+                .values()
+                .any(|u| u.parts.contains_key(&1));
+            if has_part1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        fail_gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        part2_gate.add_permits(2);
+    });
+
     let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let options = BulkUploadOptions {
         max_open_uploads: NonZeroUsize::new(2).unwrap(),
@@ -718,6 +772,7 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         ..BulkUploadOptions::default()
     };
     let err = uploader.upload_plan(&plan, options).await.unwrap_err();
+    driver.await.unwrap();
     assert!(format!("{err:#}").contains("AccessDenied"), "{err:#}");
 
     // rerun: resumes journaled parts and produces the exact whole-file BLAKE3 while leaving
@@ -744,4 +799,465 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         blake3::hash(&whole_bytes).to_hex().as_str()
     );
     assert_eq!(mock.open_uploads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_puts_do_not_start_after_fatal_error() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+
+    // 1 connection, 8 small PUTs queued: 403 on the first PUT must stop all 7 waiting PUTs
+    // before they ever reach the wire
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+        },
+        1,
+    );
+
+    let mut plan = UploadPlan::default();
+    for i in 0..8usize {
+        let (path, _) = source(dir.path(), &format!("q{i}.bin"), 4096, 700 + i as u64);
+        plan.jobs.push(job(
+            &path,
+            target(&mock, &format!("q/{i}")),
+            Overwrite::Always,
+        ));
+    }
+
+    let (uploader, _) = make_uploader(&state, 1, 64 * MIB, MIB);
+    let options = BulkUploadOptions {
+        small_streams: NonZeroUsize::new(8).unwrap(),
+        ..BulkUploadOptions::default()
+    };
+    let err = uploader.upload_plan(&plan, options).await.unwrap_err();
+    assert!(format!("{err:#}").contains("AccessDenied"), "{err:#}");
+    assert_eq!(
+        mock.requests_of(Op::PutObject).len(),
+        1,
+        "none of the 7 queued PUTs may start after the first PUT receives 403"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_panic_never_commits_truncated_object_or_hangs() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (path, _) = source(dir.path(), "panic.bin", PART + MIB, 720);
+
+    // part 2 gets a retryable 503; the event sink panics on `Retrying` inside the part worker
+    mock.fault(
+        Op::UploadPart,
+        Some(2),
+        Fault::Reply {
+            status: 503,
+            headers: Vec::new(),
+            body: "<Error><Code>SlowDown</Code></Error>".into(),
+        },
+        1,
+    );
+
+    let transport = TransportConfig {
+        connections: NonZeroUsize::new(2).unwrap(),
+        ..transport_config()
+    };
+    let cfg = config_in(StateDir::new(&state).unwrap(), 4 * PART, MIB);
+    let uploader = Uploader::with_transport(
+        Transport::new(transport).unwrap(),
+        cfg,
+        Arc::new(|event| {
+            if matches!(event, UploadEvent::Retrying { .. }) {
+                panic!("simulated event sink panic on retry");
+            }
+        }),
+    );
+
+    let prepared = uploader
+        .prepare(job(&path, target(&mock, "panic-obj"), Overwrite::Always))
+        .unwrap();
+    let err = uploader.upload(&prepared).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("panic"),
+        "expected worker panic error, got: {err:#}"
+    );
+    assert!(
+        mock.object("/bucket/panic-obj").is_none(),
+        "truncated object must never be committed when a part worker panics"
+    );
+    assert!(
+        mock.requests_of(Op::CompleteMultipartUpload).is_empty(),
+        "CompleteMultipartUpload must not be sent with a missing part"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn truncating_source_during_metadata_hashing_returns_error() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (path, _) = source(dir.path(), "shrink.bin", 2 * MIB, 740);
+
+    let src = UploadSource::open(&path).unwrap();
+    // truncate after opening (the exact race that would raise SIGBUS under mmap)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(1024)
+        .unwrap();
+
+    let plan = UploadPlan {
+        jobs: vec![UploadJob {
+            source: src,
+            target: target(&mock, "shrink"),
+            metadata: ObjectMetadata::new(),
+            overwrite: Overwrite::Always,
+            digest: ContentDigest::Metadata {
+                key: MetadataName::new("blake3").unwrap(),
+            },
+        }],
+        whole_files: Vec::new(),
+    };
+    let (uploader, _) = make_uploader(&state, 2, 16 * MIB, 4 * MIB);
+    let err = uploader
+        .upload_plan(&plan, BulkUploadOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("changed") || format!("{err:#}").contains("shrank"),
+        "expected clean file-changed/shrank error, got: {err:#}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
+    // part A: a 40 KiB metadata job must hash and upload while a second large metadata job
+    // waits on `hash_ahead_bytes` (even while large #1 is still finishing part 2)
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+
+    let (big1_path, big1_bytes) = source(dir.path(), "big1.bin", 2 * PART, 760);
+    let (big2_path, big2_bytes) = source(dir.path(), "big2.bin", 2 * PART, 761);
+    let (small_path, small_bytes) = source(dir.path(), "small.bin", 40 * 1024, 762);
+
+    // hold part 2 of big1 until `small-meta` has landed in mock S3
+    let part2_gate = Arc::new(Semaphore::new(0));
+    mock.fault(
+        Op::UploadPart,
+        Some(2),
+        Fault::WaitThen {
+            arrived: None,
+            gate: part2_gate.clone(),
+            then: None,
+        },
+        1,
+    );
+
+    let mock_state = mock.state.clone();
+    let release = tokio::spawn(async move {
+        loop {
+            if mock_state
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key("/bucket/small-meta")
+            {
+                part2_gate.add_permits(1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let meta_digest = || ContentDigest::Metadata {
+        key: MetadataName::new("blake3").unwrap(),
+    };
+    let plan = UploadPlan {
+        jobs: vec![
+            UploadJob {
+                source: UploadSource::open(&big1_path).unwrap(),
+                target: target(&mock, "big1"),
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: meta_digest(),
+            },
+            UploadJob {
+                source: UploadSource::open(&big2_path).unwrap(),
+                target: target(&mock, "big2"),
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: meta_digest(),
+            },
+            UploadJob {
+                source: UploadSource::open(&small_path).unwrap(),
+                target: target(&mock, "small-meta"),
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: meta_digest(),
+            },
+        ],
+        whole_files: Vec::new(),
+    };
+
+    // budget = 8 MiB: big1 (10 MiB) starts at used=0, part 1 (5 MiB) releases down to 5 MiB;
+    // big2 (10 MiB) cannot fit (5 + 10 > 8), while small (40 KiB) fits (5 + 0.04 <= 8)!
+    let (uploader, _) = make_uploader(&state, 4, 4 * PART, MIB);
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        uploader.upload_plan(
+            &plan,
+            BulkUploadOptions {
+                hash_ahead_bytes: 8 * MIB,
+                ..BulkUploadOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("small metadata job must not deadlock behind waiting large job")
+    .unwrap();
+    release.await.unwrap();
+    assert_eq!(report.objects.len(), 3);
+    assert_eq!(mock.object("/bucket/big1").unwrap().data, big1_bytes);
+    assert_eq!(mock.object("/bucket/big2").unwrap().data, big2_bytes);
+    assert_eq!(mock.object("/bucket/small-meta").unwrap().data, small_bytes);
+
+    // part B: with max_open_uploads = 1, a larger metadata multipart job must take the sole
+    // open slot ahead of a smaller non-metadata multipart job
+    let mock2 = MockS3::start(Some(credentials()), REGION).await;
+    let state2 = dir.path().join("state2");
+    let (smaller_plain, _) = source(dir.path(), "smaller-plain.bin", PART + MIB, 763);
+    let (larger_meta, _) = source(dir.path(), "larger-meta.bin", 3 * PART, 764);
+    let plan2 = UploadPlan {
+        jobs: vec![
+            job(
+                &smaller_plain,
+                target(&mock2, "smaller-plain"),
+                Overwrite::Always,
+            ),
+            UploadJob {
+                source: UploadSource::open(&larger_meta).unwrap(),
+                target: target(&mock2, "larger-meta"),
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: meta_digest(),
+            },
+        ],
+        whole_files: Vec::new(),
+    };
+    let (uploader2, _) = make_uploader(&state2, 4, 4 * PART, MIB);
+    uploader2
+        .upload_plan(
+            &plan2,
+            BulkUploadOptions {
+                max_open_uploads: NonZeroUsize::new(1).unwrap(),
+                ..BulkUploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let create_keys: Vec<String> = mock2
+        .requests_of(Op::CreateMultipartUpload)
+        .into_iter()
+        .map(|r| r.target.split('?').next().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        create_keys,
+        vec!["/bucket/larger-meta", "/bucket/smaller-plain"],
+        "larger metadata multipart job must precede smaller non-metadata multipart job"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepare_plan_rejects_unreadable_deferred_source_before_sending() {
+    // root ignores chmod 000; skip only when running as uid 0
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (readable, _) = source(dir.path(), "ok.bin", 1024, 780);
+    let (unreadable, _) = source(dir.path(), "secret.bin", 1024, 781);
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // deferred open must fail immediately at preparation time before any upload begins
+    let ok_src = UploadSource::deferred(&readable);
+    let err = UploadSource::deferred(&unreadable).unwrap_err();
+    // restore permissions so tempdir cleanup always succeeds
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(ok_src.is_ok());
+    assert!(
+        format!("{err:#}")
+            .to_lowercase()
+            .contains("permission denied"),
+        "expected permission denied, got: {err:#}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+
+    // 2-part 16 MiB file (8 MiB power-of-two parts so both plain and Report use 8 MiB parts)
+    let (file_path, orig_bytes) = source(dir.path(), "rewrite.bin", 2 * POW2_PART, 790);
+    let (fail_path, _) = source(dir.path(), "fail.bin", 1024, 791);
+
+    // run 1: NO whole-file digest, so journaled part 1 has `file_blake3: None`; interrupt on
+    // part 2 via gated 403 so part 1 stays journaled
+    let part2_arrived = Arc::new(Semaphore::new(0));
+    let part2_gate = Arc::new(Semaphore::new(0));
+    let fail_arrived = Arc::new(Semaphore::new(0));
+    let fail_gate = Arc::new(Semaphore::new(0));
+    mock.fault(
+        Op::UploadPart,
+        Some(2),
+        Fault::WaitThen {
+            arrived: Some(part2_arrived.clone()),
+            gate: part2_gate.clone(),
+            then: None,
+        },
+        1,
+    );
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::WaitThen {
+            arrived: Some(fail_arrived.clone()),
+            gate: fail_gate.clone(),
+            then: Some(Box::new(Fault::Reply {
+                status: 403,
+                headers: Vec::new(),
+                body: "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>".into(),
+            })),
+        },
+        1,
+    );
+
+    let mock_state = mock.state.clone();
+    let driver = tokio::spawn(async move {
+        let _ = part2_arrived.acquire().await;
+        let _ = fail_arrived.acquire().await;
+        loop {
+            let has_part1 = mock_state
+                .lock()
+                .unwrap()
+                .uploads
+                .values()
+                .any(|u| u.path == "/bucket/rw" && u.parts.contains_key(&1));
+            if has_part1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        fail_gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        part2_gate.add_permits(1);
+    });
+
+    // use 8 MiB part size so the resumed run with WholeFileDigestMode::Report matches Binding
+    let (uploader1, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
+    let mut cfg1 = config_in(StateDir::new(&state).unwrap(), 4 * POW2_PART, MIB);
+    cfg1.budget = blob_beam::upload::UploadBudget::new(
+        4 * POW2_PART,
+        blob_beam::upload::PartSize::new(POW2_PART).unwrap(),
+    )
+    .unwrap();
+    let uploader1 = Uploader::with_transport(
+        uploader1.transport().clone(),
+        cfg1.clone(),
+        Arc::new(|_| {}),
+    );
+    let plan1 = UploadPlan {
+        jobs: vec![
+            UploadJob {
+                source: UploadSource::open(&file_path).unwrap(),
+                target: target(&mock, "rw"),
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: ContentDigest::None,
+            },
+            job(&fail_path, target(&mock, "fail"), Overwrite::Always),
+        ],
+        whole_files: Vec::new(),
+    };
+    let err = uploader1
+        .upload_plan(&plan1, BulkUploadOptions::default())
+        .await
+        .unwrap_err();
+    driver.await.unwrap();
+    assert!(format!("{err:#}").contains("AccessDenied"), "{err:#}");
+
+    // run 2: resume with WholeFileDigestMode::Report; while ListParts is in flight (after
+    // UploadSource recorded the original FileIdentity), overwrite the local file with
+    // DIFFERENT bytes of the exact same length. Fallback hashing runs BEFORE Complete and
+    // `check_unchanged()` must fail instead of committing or reporting a digest of the new
+    // local bytes
+    let rw_arrived = Arc::new(Semaphore::new(0));
+    let rw_gate = Arc::new(Semaphore::new(0));
+    mock.fault(
+        Op::ListParts,
+        None,
+        Fault::WaitThen {
+            arrived: Some(rw_arrived.clone()),
+            gate: rw_gate.clone(),
+            then: None,
+        },
+        1,
+    );
+    let rewrite_path = file_path.clone();
+    let rewrite_len = orig_bytes.len();
+    let rewriter = tokio::spawn(async move {
+        let _ = rw_arrived.acquire().await;
+        let mut altered = vec![0x5Au8; rewrite_len];
+        altered[0] ^= 0xFF;
+        std::fs::write(&rewrite_path, &altered).unwrap();
+        rw_gate.add_permits(1);
+    });
+
+    let uploader2 = Uploader::with_transport(
+        Transport::new(TransportConfig {
+            connections: NonZeroUsize::new(4).unwrap(),
+            ..transport_config()
+        })
+        .unwrap(),
+        cfg1,
+        Arc::new(|_| {}),
+    );
+    let plan2 = UploadPlan {
+        jobs: vec![UploadJob {
+            source: UploadSource::open(&file_path).unwrap(),
+            target: target(&mock, "rw"),
+            metadata: ObjectMetadata::new(),
+            overwrite: Overwrite::Always,
+            digest: ContentDigest::None,
+        }],
+        whole_files: vec![WholeFileDigest {
+            jobs: vec![0],
+            mode: WholeFileDigestMode::Report,
+        }],
+    };
+    let err = uploader2
+        .upload_plan(&plan2, BulkUploadOptions::default())
+        .await
+        .unwrap_err();
+    rewriter.await.unwrap();
+    assert!(
+        format!("{err:#}").contains("changed"),
+        "expected changed-file error before Complete, got: {err:#}"
+    );
+    assert!(
+        mock.requests_of(Op::CompleteMultipartUpload).is_empty(),
+        "CompleteMultipartUpload must not be sent after same-length rewrite"
+    );
 }

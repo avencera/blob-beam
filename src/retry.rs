@@ -1,9 +1,11 @@
 //! Retry classification, exponential backoff with jitter, and `Retry-After` parsing
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::StatusCode;
 use rand::Rng;
+use tokio::sync::Notify;
 
 use crate::sigv4::days_from_civil;
 use crate::types::parse_decimal;
@@ -118,6 +120,67 @@ where
                     reason,
                 });
                 tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+/// Like [`retry`], but cancels before starting any attempt or during backoff sleep if `stop`
+/// is triggered, returning `Ok(None)`
+pub(crate) async fn retry_until<T, F, Fut>(
+    policy: &RetryPolicy,
+    stop: (&AtomicBool, &Notify),
+    mut notify: impl FnMut(RetryNotice),
+    mut attempt: F,
+) -> Result<Option<T>, GaveUp>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<Option<T>, AttemptError>>,
+{
+    let (stopped, stop_notify) = stop;
+    let mut retries = 0u32;
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match attempt(retries).await {
+            Ok(Some(value)) => return Ok(Some(value)),
+            Ok(None) => return Ok(None),
+            Err(AttemptError::Fatal(report)) => return Err(GaveUp::Fatal(report)),
+            Err(err @ AttemptError::Transient { .. }) if retries >= policy.max_retries => {
+                return Err(GaveUp::Exhausted(err.into_report(retries + 1)));
+            }
+            Err(AttemptError::Transient {
+                reason,
+                retry_after,
+            }) => {
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                retries += 1;
+                let delay = policy.delay(retries, retry_after);
+                notify(RetryNotice {
+                    attempt: retries,
+                    delay,
+                    reason,
+                });
+                let wait_stop = async {
+                    loop {
+                        let n = stop_notify.notified();
+                        tokio::pin!(n);
+                        n.as_mut().enable();
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        n.await;
+                    }
+                };
+                tokio::pin!(wait_stop);
+                tokio::select! {
+                    biased;
+                    () = &mut wait_stop => return Ok(None),
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         }
     }

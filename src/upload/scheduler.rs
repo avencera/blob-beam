@@ -6,11 +6,12 @@
 //!
 //! 1. **Hash-ahead** (only for [`crate::upload::ContentDigest::Metadata`] and
 //!    [`crate::upload::WholeFileDigestMode::Metadata`]): hashes upcoming ranges or whole files on
-//!    the blocking pool (mmap + rayon), bounded by [`BulkUploadOptions::hash_ahead_bytes`], and
-//!    hands ready jobs into the large or small lane. At least one unit is always admitted when
-//!    zero hashed bytes are in flight, so a file larger than the hash-ahead budget never blocks.
-//!    Acknowledged parts release their bytes as they land, and a drop guard releases the rest
-//!    on completion, conflict or failure.
+//!    the blocking pool (positional reads + rayon), bounded by
+//!    [`BulkUploadOptions::hash_ahead_bytes`], and hands ready jobs into the large or small lane.
+//!    At least one unit is always admitted when zero hashed bytes are in flight, so a file larger
+//!    than the hash-ahead budget never blocks, and fitting small units proceed while a large unit
+//!    waits for budget. Acknowledged parts release their bytes as they land, and a drop guard
+//!    releases the rest on completion, conflict or failure.
 //! 2. **Large lane** (multipart): large jobs enter in longest-processing-time-first (LPT) order
 //!    up to [`BulkUploadOptions::max_open_uploads`] concurrent open sessions. All open sessions
 //!    submit their parts into one shared [`LargePartQueue`]. A shared worker pool always pops
@@ -35,7 +36,8 @@
 //! `hash_budget`, and no holder of `BufferPool` ever waits on `large_cap` or `hash_budget`,
 //! circular wait is impossible.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -108,6 +110,14 @@ impl FailureSignal {
         self.stopped.load(Ordering::Acquire)
     }
 
+    pub(super) fn stopped_flag(&self) -> &AtomicBool {
+        &self.stopped
+    }
+
+    pub(super) fn stop_pair(&self) -> (&AtomicBool, &Notify) {
+        (&self.stopped, &self.notify)
+    }
+
     /// Signals every lane and retry loop to stop scheduling new work (without recording a
     /// top-level error yet, so the failing session can abort and wrap its own error first)
     pub(super) fn stop_only(&self) {
@@ -159,9 +169,16 @@ impl HashAheadBudget {
         }
     }
 
-    /// Waits until `bytes` fits within `limit` or nothing is currently in flight (guaranteeing
-    /// forward progress even when a single file exceeds `limit`), returning `false` if stopped
-    async fn acquire(&self, bytes: u64, signal: &FailureSignal) -> bool {
+    /// Waits until either the next large unit or any small unit fits within `limit` (or nothing
+    /// is currently in flight, guaranteeing forward progress for units larger than `limit`),
+    /// returning `None` if stopped; prefers the next large unit when it fits, and otherwise
+    /// admits the first fitting small unit so small files are never head-of-line blocked
+    async fn acquire_next(
+        &self,
+        large_bytes: Option<u64>,
+        small_units: &VecDeque<HashUnit>,
+        signal: &FailureSignal,
+    ) -> Option<HashPick> {
         loop {
             let budget_notified = self.notify.notified();
             tokio::pin!(budget_notified);
@@ -171,18 +188,28 @@ impl HashAheadBudget {
             tokio::pin!(stop_notified);
 
             if signal.is_stopped() {
-                return false;
+                return None;
             }
             {
                 let mut used = self.in_flight.lock().expect("hash budget lock");
-                if *used == 0 || used.saturating_add(bytes) <= self.limit {
+                if let Some(bytes) = large_bytes
+                    && (*used == 0 || used.saturating_add(bytes) <= self.limit)
+                {
                     *used = used.saturating_add(bytes);
-                    return true;
+                    return Some(HashPick::Large);
+                }
+                if let Some(pos) = small_units
+                    .iter()
+                    .position(|unit| *used == 0 || used.saturating_add(unit.bytes()) <= self.limit)
+                {
+                    let bytes = small_units[pos].bytes();
+                    *used = used.saturating_add(bytes);
+                    return Some(HashPick::Small(pos));
                 }
             }
             tokio::select! {
                 () = budget_notified => {}
-                () = stop_notified => return false,
+                () = stop_notified => return None,
             }
         }
     }
@@ -352,11 +379,84 @@ impl LargePartQueue {
     }
 }
 
+/// Which queue [`HashAheadBudget::acquire_next`] admitted
+enum HashPick {
+    Large,
+    Small(usize),
+}
+
+/// Tracks multipart jobs still waiting in the hash-ahead stage so [`run_large_driver`] applies
+/// LPT size priority across both immediate and metadata-hashed multipart inputs
+struct PendingHashLarge {
+    /// `(size, plan_index)` for every multipart job not yet pushed to `large_tx`
+    jobs: Mutex<Vec<(u64, usize)>>,
+    notify: Notify,
+}
+
+impl PendingHashLarge {
+    fn from_units(units: &[HashUnit]) -> Self {
+        let mut jobs = Vec::new();
+        for unit in units {
+            match unit {
+                HashUnit::SingleJob {
+                    index, prepared, ..
+                } => {
+                    if matches!(prepared.method(), UploadMethod::Multipart { .. }) {
+                        jobs.push((prepared.job().source.len(), *index));
+                    }
+                }
+                HashUnit::WholeFileGroup {
+                    jobs: group_jobs, ..
+                } => {
+                    for (index, prepared) in group_jobs {
+                        if matches!(prepared.method(), UploadMethod::Multipart { .. }) {
+                            jobs.push((prepared.job().source.len(), *index));
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            jobs: Mutex::new(jobs),
+            notify: Notify::new(),
+        }
+    }
+
+    /// How many not-yet-hashed multipart jobs have higher LPT priority than `(size, index)`
+    fn count_higher(&self, size: u64, index: usize) -> usize {
+        self.jobs
+            .lock()
+            .expect("pending hash lock")
+            .iter()
+            .filter(|&&(s, idx)| s > size || (s == size && idx < index))
+            .count()
+    }
+
+    fn remove(&self, index: usize) {
+        {
+            let mut jobs = self.jobs.lock().expect("pending hash lock");
+            if let Some(pos) = jobs.iter().position(|&(_, idx)| idx == index) {
+                jobs.swap_remove(pos);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn clear(&self) {
+        {
+            self.jobs.lock().expect("pending hash lock").clear();
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 /// Completed output of one session
 pub(super) struct SessionOutput {
     pub(super) report: UploadReport,
-    /// File-relative `(part_index, hash)` pairs when in a `WholeFileDigestMode::Report` group
-    pub(super) file_hashes: Vec<(u64, PartHash)>,
+    /// File-relative `(part_index, hash)` pairs when in a `WholeFileDigestMode::Report` group,
+    /// or `None` when an already HEAD-confirmed upload's local file changed before fallback
+    /// hashing could verify it
+    pub(super) file_hashes: Option<Vec<(u64, PartHash)>>,
 }
 
 /// A prepared job ready to enter either the large lane or the small lane
@@ -367,6 +467,38 @@ struct ReadyJob {
     precomputed_blake3: Option<Blake3Hex>,
     whole_tree: Option<PartTree>,
     hash_alloc: Option<HashAllocation>,
+}
+
+/// Max-heap wrapper ordering ready multipart jobs by `(size desc, index asc)` (LPT)
+struct PendingLarge(ReadyJob);
+
+impl PendingLarge {
+    fn key(&self) -> (u64, std::cmp::Reverse<usize>) {
+        (
+            self.0.prepared.job().source.len(),
+            std::cmp::Reverse(self.0.index),
+        )
+    }
+}
+
+impl PartialEq for PendingLarge {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for PendingLarge {}
+
+impl PartialOrd for PendingLarge {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingLarge {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.key().cmp(&other.key())
+    }
 }
 
 /// A unit of work for the hash-ahead stage
@@ -424,9 +556,10 @@ pub(super) async fn run_single(
     let mut precomputed_blake3 = None;
     if let Some(key) = prepared.job.digest.metadata_key() {
         let source = prepared.job.source.clone();
-        let digest = tokio::task::spawn_blocking(move || source.blake3_range())
+        let digest = tokio::task::spawn_blocking(move || source.blake3_range(None))
             .await
-            .map_err(|err| eyre!("the hash task failed: {err}"))??;
+            .map_err(|err| eyre!("the hash task failed: {err}"))??
+            .ok_or_else(|| eyre!("the hash task was interrupted"))?;
         metadata.insert(key.as_str(), &digest.to_string())?;
         precomputed_blake3 = Some(digest);
     }
@@ -443,9 +576,11 @@ pub(super) async fn run_single(
     };
 
     match prepared.method() {
-        UploadMethod::Single => match run_single_put(init, signal).await? {
+        UploadMethod::Single => match run_single_put(init, signal.clone()).await? {
             SessionRun::Finished(output) => Ok(output.report),
-            SessionRun::Interrupted => bail!("upload interrupted"),
+            SessionRun::Interrupted => Err(signal
+                .take_error()
+                .unwrap_or_else(|| eyre!("upload interrupted"))),
         },
         UploadMethod::Multipart { plan } => {
             let queue = Arc::new(LargePartQueue::new());
@@ -461,10 +596,17 @@ pub(super) async fn run_single(
             let result = run_multipart(init, plan, open_seq, queue.clone(), signal.clone()).await;
             queue.unregister_session(open_seq);
             queue.close();
-            while workers.join_next().await.is_some() {}
-            match result? {
-                SessionRun::Finished(output) => Ok(output.report),
-                SessionRun::Interrupted => bail!("upload interrupted"),
+            while let Some(joined) = workers.join_next().await {
+                if let Err(err) = joined {
+                    signal.trigger(eyre!("upload part worker panicked: {err}"));
+                }
+            }
+            match result {
+                Ok(SessionRun::Finished(output)) => Ok(output.report),
+                Ok(SessionRun::Interrupted) => Err(signal
+                    .take_error()
+                    .unwrap_or_else(|| eyre!("upload interrupted"))),
+                Err(err) => Err(err),
             }
         }
     }
@@ -504,6 +646,7 @@ pub(super) async fn run_plan(
 
     // partition jobs into immediate ready jobs and hash-ahead units
     let (ready_large, ready_small, hash_units) = partition_work(&prepared);
+    let pending_large_hash = Arc::new(PendingHashLarge::from_units(&hash_units));
 
     // optional periodic progress emitter
     let progress_task = options.progress_interval.map(|interval| {
@@ -553,6 +696,7 @@ pub(super) async fn run_plan(
         let signal = signal.clone();
         let hash_budget = hash_budget.clone();
         let group_precomputed = group_precomputed.clone();
+        let pending_large_hash = pending_large_hash.clone();
         top_tasks.spawn(async move {
             run_hash_ahead(
                 hash_units,
@@ -561,6 +705,7 @@ pub(super) async fn run_plan(
                 large_tx,
                 small_tx,
                 group_precomputed,
+                pending_large_hash,
             )
             .await;
         });
@@ -579,17 +724,17 @@ pub(super) async fn run_plan(
 
     // 3. large-lane session driver (up to max_open_uploads open sessions concurrently)
     {
-        let uploader = uploader.clone();
-        let queue = queue.clone();
-        let signal = signal.clone();
-        let activity = activity.clone();
-        let results = results.clone();
-        let max_open = options.max_open_uploads.get();
+        let driver = LargeDriver {
+            uploader: uploader.clone(),
+            queue: queue.clone(),
+            signal: signal.clone(),
+            activity: activity.clone(),
+            results: results.clone(),
+            max_open: options.max_open_uploads.get(),
+            pending_hash: pending_large_hash.clone(),
+        };
         top_tasks.spawn(async move {
-            run_large_driver(
-                uploader, large_rx, queue, signal, activity, results, max_open,
-            )
-            .await;
+            driver.run(large_rx).await;
         });
     }
 
@@ -613,10 +758,18 @@ pub(super) async fn run_plan(
     }
 
     // wait for hash-ahead, large_driver (which closes `queue`), and small_driver to finish/drain
-    while top_tasks.join_next().await.is_some() {}
+    while let Some(joined) = top_tasks.join_next().await {
+        if let Err(err) = joined {
+            signal.trigger(eyre!("upload scheduler task panicked: {err}"));
+        }
+    }
     // safety: ensure queue is closed even if a task panicked
     queue.close();
-    while worker_tasks.join_next().await.is_some() {}
+    while let Some(joined) = worker_tasks.join_next().await {
+        if let Err(err) = joined {
+            signal.trigger(eyre!("upload part worker panicked: {err}"));
+        }
+    }
     drop(_progress_guard);
 
     if let Some(error) = signal.take_error() {
@@ -803,6 +956,16 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<ReadyJob>, Vec<ReadyJob
     (ready_large, ready_small, hash_units)
 }
 
+/// Clears [`PendingHashLarge`] on any exit (normal completion, stop, error or panic) so
+/// [`LargeDriver`] never waits on a finished hash-ahead producer
+struct ClearPendingOnDrop(Arc<PendingHashLarge>);
+
+impl Drop for ClearPendingOnDrop {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 async fn run_hash_ahead(
     units: Vec<HashUnit>,
     budget: Arc<HashAheadBudget>,
@@ -810,15 +973,34 @@ async fn run_hash_ahead(
     large_tx: mpsc::UnboundedSender<ReadyJob>,
     small_tx: mpsc::UnboundedSender<ReadyJob>,
     group_precomputed: Arc<Mutex<Vec<Option<Blake3Hex>>>>,
+    pending_large_hash: Arc<PendingHashLarge>,
 ) {
+    let _clear_guard = ClearPendingOnDrop(pending_large_hash.clone());
+    let mut large_units: VecDeque<HashUnit> = VecDeque::new();
+    let mut small_units: VecDeque<HashUnit> = VecDeque::new();
     for unit in units {
+        if unit.is_large() {
+            large_units.push_back(unit);
+        } else {
+            small_units.push_back(unit);
+        }
+    }
+
+    while !large_units.is_empty() || !small_units.is_empty() {
         if signal.is_stopped() {
             return;
         }
-        let bytes = unit.bytes();
-        if !budget.acquire(bytes, &signal).await {
+        let large_bytes = large_units.front().map(HashUnit::bytes);
+        let Some(pick) = budget
+            .acquire_next(large_bytes, &small_units, &signal)
+            .await
+        else {
             return;
-        }
+        };
+        let unit = match pick {
+            HashPick::Large => large_units.pop_front().expect("large unit present"),
+            HashPick::Small(pos) => small_units.remove(pos).expect("small unit present"),
+        };
         match unit {
             HashUnit::SingleJob {
                 index,
@@ -829,22 +1011,27 @@ async fn run_hash_ahead(
             } => {
                 let alloc = HashAllocation::new(budget.clone(), bytes);
                 let source = prepared.job().source.clone();
-                let hashed = tokio::task::spawn_blocking(move || source.blake3_range())
-                    .await
-                    .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
-                    .and_then(|res| res)
-                    .wrap_err_with(|| {
-                        format!(
-                            "hashing {} ahead of upload",
-                            prepared.job().source.path().display()
-                        )
-                    });
-                let digest = match hashed {
+                let sig = signal.clone();
+                let hashed = tokio::task::spawn_blocking(move || {
+                    source.blake3_range(Some(sig.stopped_flag()))
+                })
+                .await
+                .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
+                .and_then(|res| res)
+                .wrap_err_with(|| {
+                    format!(
+                        "hashing {} ahead of upload",
+                        prepared.job().source.path().display()
+                    )
+                });
+                let Some(digest) = (match hashed {
                     Ok(digest) => digest,
                     Err(err) => {
                         signal.trigger(err);
                         return;
                     }
+                }) else {
+                    return;
                 };
                 if signal.is_stopped() {
                     return;
@@ -865,6 +1052,9 @@ async fn run_hash_ahead(
                 };
                 let tx = if is_single { &small_tx } else { &large_tx };
                 let _ = tx.send(ready);
+                if !is_single {
+                    pending_large_hash.remove(index);
+                }
             }
             HashUnit::WholeFileGroup {
                 group_index,
@@ -886,23 +1076,27 @@ async fn run_hash_ahead(
                         per_job_slot.push(None);
                     }
                 }
-                let hashed =
-                    tokio::task::spawn_blocking(move || first_source.blake3_file_ranges(&ranges))
-                        .await
-                        .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
-                        .and_then(|res| res)
-                        .wrap_err_with(|| {
-                            format!(
-                                "hashing whole file {} ahead of upload",
-                                jobs[0].1.job().source.path().display()
-                            )
-                        });
-                let hashes = match hashed {
+                let sig = signal.clone();
+                let hashed = tokio::task::spawn_blocking(move || {
+                    first_source.blake3_file_ranges(&ranges, Some(sig.stopped_flag()))
+                })
+                .await
+                .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
+                .and_then(|res| res)
+                .wrap_err_with(|| {
+                    format!(
+                        "hashing whole file {} ahead of upload",
+                        jobs[0].1.job().source.path().display()
+                    )
+                });
+                let Some(hashes) = (match hashed {
                     Ok(hashes) => hashes,
                     Err(err) => {
                         signal.trigger(err);
                         return;
                     }
+                }) else {
+                    return;
                 };
                 if signal.is_stopped() {
                     return;
@@ -953,10 +1147,29 @@ async fn run_hash_ahead(
                         .then_with(|| a.1.index.cmp(&b.1.index))
                 });
                 for (is_single, ready) in prepared_ready {
+                    let index = ready.index;
                     let tx = if is_single { &small_tx } else { &large_tx };
                     let _ = tx.send(ready);
+                    if !is_single {
+                        pending_large_hash.remove(index);
+                    }
                 }
             }
+        }
+    }
+}
+
+/// Signals failure immediately if a part worker unwinds unexpectedly while sessions are waiting
+struct WorkerPanicGuard {
+    signal: Arc<FailureSignal>,
+    armed: bool,
+}
+
+impl Drop for WorkerPanicGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.signal
+                .trigger(eyre!("upload part worker panicked unexpectedly"));
         }
     }
 }
@@ -966,6 +1179,10 @@ async fn run_large_worker(
     large_cap: Option<Arc<Semaphore>>,
     signal: Arc<FailureSignal>,
 ) {
+    let mut panic_guard = WorkerPanicGuard {
+        signal: signal.clone(),
+        armed: true,
+    };
     while let Some(task) = queue.pop(&signal).await {
         let result = task
             .session
@@ -982,140 +1199,153 @@ async fn run_large_worker(
         }
         let _ = task.reply.send(result);
     }
+    panic_guard.armed = false;
 }
 
-async fn run_large_driver(
+struct LargeDriver {
     uploader: Uploader,
-    mut rx: mpsc::UnboundedReceiver<ReadyJob>,
     queue: Arc<LargePartQueue>,
     signal: Arc<FailureSignal>,
     activity: Arc<PlanActivity>,
     results: Arc<Mutex<Vec<Option<SessionOutput>>>>,
     max_open: usize,
-) {
-    let mut open: JoinSet<()> = JoinSet::new();
-    let mut channel_open = true;
-
-    loop {
-        if signal.is_stopped() {
-            break;
-        }
-        while open.len() < max_open && channel_open && !signal.is_stopped() {
-            // prefer pulling a ready job without waiting if we already have open sessions
-            let next = if open.is_empty() {
-                tokio::select! {
-                    job = rx.recv() => Some(job),
-                    () = signal.wait_stopped() => None,
-                }
-            } else {
-                match rx.try_recv() {
-                    Ok(job) => Some(Some(job)),
-                    Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                }
-            };
-            match next {
-                None => break,
-                Some(None) => {
-                    channel_open = false;
-                    break;
-                }
-                Some(Some(ready)) => {
-                    spawn_large_session(
-                        &mut open,
-                        ready,
-                        uploader.clone(),
-                        queue.clone(),
-                        signal.clone(),
-                        activity.clone(),
-                        results.clone(),
-                    );
-                }
-            }
-        }
-
-        if open.is_empty() {
-            if !channel_open || signal.is_stopped() {
-                break;
-            }
-            continue;
-        }
-
-        if open.len() < max_open && channel_open {
-            tokio::select! {
-                joined = open.join_next() => {
-                    if joined.is_none() && !channel_open {
-                        break;
-                    }
-                }
-                job = rx.recv() => match job {
-                    None => channel_open = false,
-                    Some(ready) => {
-                        if !signal.is_stopped() {
-                            spawn_large_session(
-                                &mut open,
-                                ready,
-                                uploader.clone(),
-                                queue.clone(),
-                                signal.clone(),
-                                activity.clone(),
-                                results.clone(),
-                            );
-                        }
-                    }
-                },
-                () = signal.wait_stopped() => break,
-            }
-        } else {
-            tokio::select! {
-                _ = open.join_next() => {}
-                () = signal.wait_stopped() => break,
-            }
-        }
-    }
-
-    // drain every already-open session so in-flight requests finish and interrupted journals
-    // flush cleanly
-    while open.join_next().await.is_some() {}
-    queue.close();
+    pending_hash: Arc<PendingHashLarge>,
 }
 
-fn spawn_large_session(
-    open: &mut JoinSet<()>,
-    ready: ReadyJob,
-    uploader: Uploader,
-    queue: Arc<LargePartQueue>,
-    signal: Arc<FailureSignal>,
-    activity: Arc<PlanActivity>,
-    results: Arc<Mutex<Vec<Option<SessionOutput>>>>,
-) {
-    let UploadMethod::Multipart { plan } = ready.prepared.method() else {
-        unreachable!("large lane only runs multipart jobs");
-    };
-    let open_seq = queue.register_session();
-    let index = ready.index;
-    let init = SessionInit {
-        uploader,
-        prepared: ready.prepared,
-        metadata: ready.metadata,
-        precomputed_blake3: ready.precomputed_blake3,
-        whole_tree: ready.whole_tree,
-        activity: Some(activity),
-        hash_alloc: ready.hash_alloc,
-    };
-    open.spawn(async move {
-        let outcome = run_multipart(init, plan, open_seq, queue.clone(), signal.clone()).await;
-        queue.unregister_session(open_seq);
-        match outcome {
-            Ok(SessionRun::Finished(output)) => {
-                results.lock().expect("results lock")[index] = Some(*output);
+impl LargeDriver {
+    async fn run(self, mut rx: mpsc::UnboundedReceiver<ReadyJob>) {
+        let mut open: JoinSet<()> = JoinSet::new();
+        let mut heap: BinaryHeap<PendingLarge> = BinaryHeap::new();
+        let mut channel_open = true;
+
+        loop {
+            if self.signal.is_stopped() {
+                break;
             }
-            Ok(SessionRun::Interrupted) => {}
-            Err(err) => {
-                signal.trigger(err);
+            // pull every already-buffered ready job into the LPT heap before picking a slot
+            while channel_open {
+                match rx.try_recv() {
+                    Ok(job) => heap.push(PendingLarge(job)),
+                    Err(mpsc::error::TryRecvError::Disconnected) => channel_open = false,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+
+            // open highest-priority ready jobs whenever a slot is available and not reserved
+            // for an even larger multipart job still finishing hash-ahead
+            while open.len() < self.max_open && !self.signal.is_stopped() {
+                let Some(top) = heap.peek() else {
+                    break;
+                };
+                let reserved = if channel_open {
+                    self.pending_hash
+                        .count_higher(top.0.prepared.job().source.len(), top.0.index)
+                } else {
+                    0
+                };
+                if open.len().saturating_add(reserved) >= self.max_open {
+                    break;
+                }
+                let ready = heap.pop().expect("peeked").0;
+                self.spawn_session(&mut open, ready);
+            }
+
+            if open.is_empty() && heap.is_empty() && !channel_open {
+                break;
+            }
+            if self.signal.is_stopped() {
+                break;
+            }
+
+            // wait for a session to finish, a newly hashed job to arrive, or a stop signal
+            let can_receive = channel_open && open.len() < self.max_open;
+            if !open.is_empty() && can_receive {
+                let hash_notified = self.pending_hash.notify.notified();
+                tokio::pin!(hash_notified);
+                hash_notified.as_mut().enable();
+                tokio::select! {
+                    joined = open.join_next() => {
+                        if let Some(Err(err)) = joined {
+                            self.signal.trigger(eyre!("multipart session task panicked: {err}"));
+                        }
+                    }
+                    job = rx.recv() => match job {
+                        None => channel_open = false,
+                        Some(ready) => heap.push(PendingLarge(ready)),
+                    },
+                    () = hash_notified => {}
+                    () = self.signal.wait_stopped() => break,
+                }
+            } else if !open.is_empty() {
+                tokio::select! {
+                    joined = open.join_next() => {
+                        if let Some(Err(err)) = joined {
+                            self.signal.trigger(eyre!("multipart session task panicked: {err}"));
+                        }
+                    }
+                    () = self.signal.wait_stopped() => break,
+                }
+            } else if channel_open {
+                let hash_notified = self.pending_hash.notify.notified();
+                tokio::pin!(hash_notified);
+                hash_notified.as_mut().enable();
+                tokio::select! {
+                    job = rx.recv() => match job {
+                        None => channel_open = false,
+                        Some(ready) => heap.push(PendingLarge(ready)),
+                    },
+                    () = hash_notified => {}
+                    () = self.signal.wait_stopped() => break,
+                }
+            } else {
+                // channel closed and nothing open; next iteration pops remaining heap items
+                continue;
             }
         }
-    });
+
+        // drain every already-open session so in-flight requests finish and interrupted journals
+        // flush cleanly
+        while let Some(joined) = open.join_next().await {
+            if let Err(err) = joined {
+                self.signal
+                    .trigger(eyre!("multipart session task panicked: {err}"));
+            }
+        }
+        self.queue.close();
+    }
+
+    fn spawn_session(&self, open: &mut JoinSet<()>, ready: ReadyJob) {
+        let UploadMethod::Multipart { plan } = ready.prepared.method() else {
+            unreachable!("large lane only runs multipart jobs");
+        };
+        let open_seq = self.queue.register_session();
+        let index = ready.index;
+        let queue = self.queue.clone();
+        let signal = self.signal.clone();
+        let results = self.results.clone();
+        let init = SessionInit {
+            uploader: self.uploader.clone(),
+            prepared: ready.prepared,
+            metadata: ready.metadata,
+            precomputed_blake3: ready.precomputed_blake3,
+            whole_tree: ready.whole_tree,
+            activity: Some(self.activity.clone()),
+            hash_alloc: ready.hash_alloc,
+        };
+        open.spawn(async move {
+            let outcome = run_multipart(init, plan, open_seq, queue.clone(), signal.clone()).await;
+            queue.unregister_session(open_seq);
+            match outcome {
+                Ok(SessionRun::Finished(output)) => {
+                    results.lock().expect("results lock")[index] = Some(*output);
+                }
+                Ok(SessionRun::Interrupted) => {}
+                Err(err) => {
+                    signal.trigger(err);
+                }
+            }
+        });
+    }
 }
 
 async fn run_small_driver(
@@ -1174,7 +1404,11 @@ async fn run_small_driver(
 
         if in_flight.len() < small_streams && channel_open {
             tokio::select! {
-                _ = in_flight.join_next() => {}
+                joined = in_flight.join_next() => {
+                    if let Some(Err(err)) = joined {
+                        signal.trigger(eyre!("small upload task panicked: {err}"));
+                    }
+                }
                 job = rx.recv() => match job {
                     None => channel_open = false,
                     Some(ready) => {
@@ -1194,14 +1428,22 @@ async fn run_small_driver(
             }
         } else {
             tokio::select! {
-                _ = in_flight.join_next() => {}
+                joined = in_flight.join_next() => {
+                    if let Some(Err(err)) = joined {
+                        signal.trigger(eyre!("small upload task panicked: {err}"));
+                    }
+                }
                 () = signal.wait_stopped() => break,
             }
         }
     }
 
     // drain every already-started PUT
-    while in_flight.join_next().await.is_some() {}
+    while let Some(joined) = in_flight.join_next().await {
+        if let Err(err) = joined {
+            signal.trigger(eyre!("small upload task panicked: {err}"));
+        }
+    }
 }
 
 fn spawn_small_job(
@@ -1255,29 +1497,42 @@ fn build_whole_file_reports(
                     let expected = usize::try_from(tree.parts())
                         .map_err(|_| eyre!("whole-file part count exceeds usize"))?;
                     let mut by_index: BTreeMap<u64, PartHash> = BTreeMap::new();
+                    let mut unavailable = false;
                     for &job_idx in &group.jobs {
-                        for &(part_idx, hash) in &outputs[job_idx].file_hashes {
-                            by_index.insert(part_idx, hash);
+                        match &outputs[job_idx].file_hashes {
+                            Some(hashes) => {
+                                for &(part_idx, hash) in hashes {
+                                    by_index.insert(part_idx, hash);
+                                }
+                            }
+                            None => {
+                                unavailable = true;
+                                break;
+                            }
                         }
                     }
-                    if by_index.len() != expected {
-                        bail!(
-                            "whole-file BLAKE3 report for {} expected {expected} part hashes, got {}",
-                            group.source.display(),
-                            by_index.len()
-                        );
+                    if unavailable {
+                        None
+                    } else {
+                        if by_index.len() != expected {
+                            bail!(
+                                "whole-file BLAKE3 report for {} expected {expected} part hashes, got {}",
+                                group.source.display(),
+                                by_index.len()
+                            );
+                        }
+                        let mut ordered = Vec::with_capacity(expected);
+                        for i in 0..tree.parts() {
+                            let hash = by_index.get(&i).copied().ok_or_else(|| {
+                                eyre!(
+                                    "whole-file BLAKE3 report for {} is missing part {i}",
+                                    group.source.display()
+                                )
+                            })?;
+                            ordered.push(hash);
+                        }
+                        Some(tree.finish(&ordered)?)
                     }
-                    let mut ordered = Vec::with_capacity(expected);
-                    for i in 0..tree.parts() {
-                        let hash = by_index.get(&i).copied().ok_or_else(|| {
-                            eyre!(
-                                "whole-file BLAKE3 report for {} is missing part {i}",
-                                group.source.display()
-                            )
-                        })?;
-                        ordered.push(hash);
-                    }
-                    Some(tree.finish(&ordered)?)
                 }
             }
         };

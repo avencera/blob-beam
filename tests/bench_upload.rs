@@ -4,7 +4,7 @@
 //!
 //! Run via `just bench-upload` (excluded from default `cargo test` with `#[ignore]`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use blob_beam::cache::drop_page_cache;
 use blob_beam::checksum::Crc64Nvme;
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
@@ -30,6 +31,7 @@ use quick_xml::events::Event;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -117,7 +119,6 @@ struct SinkState {
 struct SinkServer {
     addr: SocketAddr,
     state: Arc<Mutex<SinkState>>,
-    active_requests: Arc<AtomicUsize>,
     active_parts: Arc<AtomicUsize>,
     active_puts: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
@@ -139,12 +140,10 @@ impl SinkServer {
             next_upload: 1,
             next_version: 1,
         }));
-        let active_requests = Arc::new(AtomicUsize::new(0));
         let active_parts = Arc::new(AtomicUsize::new(0));
         let active_puts = Arc::new(AtomicUsize::new(0));
 
         let s = state.clone();
-        let ar = active_requests.clone();
         let ap = active_parts.clone();
         let aput = active_puts.clone();
         let task = tokio::spawn(async move {
@@ -154,18 +153,16 @@ impl SinkServer {
                 };
                 let _ = stream.set_nodelay(true);
                 let s = s.clone();
-                let ar = ar.clone();
                 let ap = ap.clone();
                 let aput = aput.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, s, ar, ap, aput, per_conn_bps, latency).await;
+                    let _ = serve_conn(stream, s, ap, aput, per_conn_bps, latency).await;
                 });
             }
         });
         Self {
             addr,
             state,
-            active_requests,
             active_parts,
             active_puts,
             task,
@@ -238,7 +235,6 @@ impl TokenBucket {
 async fn serve_conn(
     stream: TcpStream,
     state: Arc<Mutex<SinkState>>,
-    active_requests: Arc<AtomicUsize>,
     active_parts: Arc<AtomicUsize>,
     active_puts: Arc<AtomicUsize>,
     per_conn_bps: u64,
@@ -291,7 +287,6 @@ async fn serve_conn(
             method == "PUT" && query.contains_key("uploadId") && query.contains_key("partNumber");
         let is_put = method == "PUT" && !query.contains_key("uploadId");
 
-        let _req_guard = InflightGuard::new(&active_requests);
         let _lane_guard = if is_part {
             Some(InflightGuard::new(&active_parts))
         } else if is_put {
@@ -977,6 +972,74 @@ fn verify_all_objects(dataset: &Dataset, server: &SinkServer, label: &str) {
     }
 }
 
+/// Drops every unique dataset file from the OS page cache so both schedules start from the
+/// same cold-cache state
+fn drop_dataset_page_cache(dataset: &Dataset) {
+    let mut seen = BTreeSet::new();
+    for obj in &dataset.objects {
+        if seen.insert(&obj.source_path)
+            && let Ok(file) = File::open(&obj.source_path)
+        {
+            let _ = file.sync_data();
+            drop_page_cache(&file, 0, 0);
+        }
+    }
+}
+
+struct ServerSampler {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<usize>>>,
+    peak_parts: Arc<AtomicUsize>,
+    peak_puts: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ServerSampler {
+    /// Samples server-side active data streams (`UploadPart` + `PutObject`, excluding control
+    /// requests) at `SAMPLE_INTERVAL` so both schedules are measured on the exact same counter
+    fn start(server: &SinkServer) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let peak_parts = Arc::new(AtomicUsize::new(0));
+        let peak_puts = Arc::new(AtomicUsize::new(0));
+        let stop_bg = stop.clone();
+        let samples_bg = samples.clone();
+        let ap = server.active_parts.clone();
+        let aput = server.active_puts.clone();
+        let pp = peak_parts.clone();
+        let pput = peak_puts.clone();
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
+            while !stop_bg.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                let p = ap.load(Ordering::Relaxed);
+                let put = aput.load(Ordering::Relaxed);
+                pp.fetch_max(p, Ordering::Relaxed);
+                pput.fetch_max(put, Ordering::Relaxed);
+                samples_bg.lock().unwrap().push(p + put);
+            }
+        });
+        Self {
+            stop,
+            samples,
+            peak_parts,
+            peak_puts,
+            task,
+        }
+    }
+
+    async fn finish(self) -> (StreamStats, usize, usize) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.task.await;
+        let stats = summarize_samples(&self.samples.lock().unwrap());
+        (
+            stats,
+            self.peak_parts.load(Ordering::Relaxed),
+            self.peak_puts.load(Ordering::Relaxed),
+        )
+    }
+}
+
 async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
     let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
     let transport = Transport::new(TransportConfig {
@@ -985,36 +1048,21 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         http2: false,
     })
     .unwrap();
-    // Same 48-connection transport and 8 MiB parts; each multipart object is capped at 8 parts
-    // in flight (matching spark-pm's `part_concurrency = 8`), split objects of one file run
-    // serially one after another, and up to 32 files run concurrently.
+    // Same 48-connection transport, 8 MiB parts, and 512 MiB total buffer cap as P3a: each
+    // multipart object is capped at 8 parts (64 MiB, matching spark-pm's `part_concurrency = 8`)
+    // and at most 7 multipart objects run concurrently (448 MiB + <= 2 MiB for small PUTs
+    // stays strictly under 512 MiB while still allowing 7 × 8 = 56 > 48 concurrent streams).
+    // Split objects of one file run serially one after another, and up to 32 files run
+    // concurrently in directory/stage order.
     let per_obj_mem = (REF_PARTS_PER_OBJECT as u64) * PART_SIZE;
+    let multipart_slots = Arc::new(Semaphore::new(
+        usize::try_from(TOTAL_MEMORY / per_obj_mem)
+            .unwrap()
+            .saturating_sub(1)
+            .max(1),
+    ));
     let state = StateDir::new(state_dir).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let samples = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let peak_parts = Arc::new(AtomicUsize::new(0));
-    let peak_puts = Arc::new(AtomicUsize::new(0));
-    let sampler = {
-        let stop = stop.clone();
-        let samples = samples.clone();
-        let active = server.active_requests.clone();
-        let ap = server.active_parts.clone();
-        let aput = server.active_puts.clone();
-        let pp = peak_parts.clone();
-        let pput = peak_puts.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
-            while !stop.load(Ordering::Relaxed) {
-                ticker.tick().await;
-                let p = ap.load(Ordering::Relaxed);
-                let put = aput.load(Ordering::Relaxed);
-                pp.fetch_max(p, Ordering::Relaxed);
-                pput.fetch_max(put, Ordering::Relaxed);
-                samples.lock().unwrap().push(active.load(Ordering::Relaxed));
-            }
-        })
-    };
+    let sampler = ServerSampler::start(&server);
 
     let started = Instant::now();
     // small files and large/split files share the 32-file concurrency pool (unsorted, as in
@@ -1034,12 +1082,19 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         .map(|ranges| {
             let transport = transport.clone();
             let state = state.clone();
+            let multipart_slots = multipart_slots.clone();
             async move {
                 // split objects of one file run serially one after another
                 for job in ranges {
+                    let is_multipart = job.source.len() > PART_SIZE;
+                    let _slot = if is_multipart {
+                        Some(multipart_slots.acquire().await.unwrap())
+                    } else {
+                        None
+                    };
+                    let mem = if is_multipart { per_obj_mem } else { PART_SIZE };
                     let cfg = UploadConfig {
-                        budget: UploadBudget::new(per_obj_mem, PartSize::new(PART_SIZE).unwrap())
-                            .unwrap(),
+                        budget: UploadBudget::new(mem, PartSize::new(PART_SIZE).unwrap()).unwrap(),
                         single_put_max: SinglePutMax::new(PART_SIZE).unwrap(),
                         ..UploadConfig::new(state.clone())
                     };
@@ -1059,21 +1114,19 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         .await;
 
     let elapsed = started.elapsed().as_secs_f64();
-    stop.store(true, Ordering::Relaxed);
-    let _ = sampler.await;
+    let (stream_stats, peak_parts, peak_puts) = sampler.finish().await;
 
     verify_all_objects(dataset, &server, "reference");
-    let stream_stats = summarize_samples(&samples.lock().unwrap());
     RunMetrics {
-        name: "reference (8 parts/obj, serial splits, 32 files)".into(),
+        name: "reference (8 parts/obj, serial splits, 32 files, 512 MiB cap)".into(),
         objects: dataset.objects.len(),
         total_bytes: dataset.total_bytes,
         elapsed_secs: elapsed,
         gb_per_sec: dataset.total_bytes as f64 / 1e9 / elapsed,
         files_per_sec: dataset.objects.len() as f64 / elapsed,
         active_streams: stream_stats,
-        peak_active_parts: peak_parts.load(Ordering::Relaxed),
-        peak_active_puts: peak_puts.load(Ordering::Relaxed),
+        peak_active_parts: peak_parts,
+        peak_active_puts: peak_puts,
     }
 }
 
@@ -1091,22 +1144,14 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         ..UploadConfig::new(StateDir::new(state_dir).unwrap())
     };
 
-    let event_samples = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let sink_samples = event_samples.clone();
+    let progress_ticks = Arc::new(AtomicUsize::new(0));
+    let sink_ticks = progress_ticks.clone();
     let uploader = Uploader::with_transport(
         transport,
         cfg,
         Arc::new(move |event| {
-            if let UploadEvent::Progress {
-                active_parts,
-                active_puts,
-                ..
-            } = event
-            {
-                sink_samples
-                    .lock()
-                    .unwrap()
-                    .push(active_parts + active_puts);
+            if matches!(event, UploadEvent::Progress { .. }) {
+                sink_ticks.fetch_add(1, Ordering::Relaxed);
             }
         }),
     );
@@ -1126,23 +1171,28 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         ..BulkUploadOptions::default()
     };
 
+    let sampler = ServerSampler::start(&server);
     let started = Instant::now();
     let report = uploader.upload_plan(&plan, options).await.unwrap();
     let elapsed = started.elapsed().as_secs_f64();
+    let (stream_stats, peak_parts, peak_puts) = sampler.finish().await;
     assert!(!report.has_unsettled());
+    assert!(
+        progress_ticks.load(Ordering::Relaxed) > 0,
+        "expected UploadEvent::Progress to fire during benchmark"
+    );
 
     verify_all_objects(dataset, &server, "p3a");
-    let stream_stats = summarize_samples(&event_samples.lock().unwrap());
     RunMetrics {
-        name: "p3a (global LPT queue, concurrent splits, 2 lanes)".into(),
+        name: "p3a (global LPT queue, concurrent splits, 2 lanes, 512 MiB cap)".into(),
         objects: dataset.objects.len(),
         total_bytes: dataset.total_bytes,
         elapsed_secs: elapsed,
         gb_per_sec: dataset.total_bytes as f64 / 1e9 / elapsed,
         files_per_sec: dataset.objects.len() as f64 / elapsed,
         active_streams: stream_stats,
-        peak_active_parts: report.peak_active_parts,
-        peak_active_puts: report.peak_active_puts,
+        peak_active_parts: peak_parts,
+        peak_active_puts: peak_puts,
     }
 }
 
@@ -1223,7 +1273,9 @@ async fn bench_upload_scheduler_vs_reference() {
         data_dir.display()
     );
 
+    drop_dataset_page_cache(&dataset);
     let reference = run_reference(&dataset, &scratch.path().join("state-ref")).await;
+    drop_dataset_page_cache(&dataset);
     let p3a = run_p3a(&dataset, &scratch.path().join("state-p3a")).await;
     let speedup = reference.elapsed_secs / p3a.elapsed_secs.max(1e-9);
 

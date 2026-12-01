@@ -10,13 +10,13 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, eyre};
 use http::{HeaderMap, Method, StatusCode};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{HttpClient, failure, status_error};
 use crate::retry::{AttemptError, is_retryable_status};
@@ -191,16 +191,65 @@ impl Transport {
     }
 
     /// Like [`Transport::send_write`], counting this request in `active` (and updating `peak`)
-    /// while it holds its request permit on the wire
+    /// while it holds its request permit on the wire, and cancelling cleanly before admission
+    /// (returning `Ok(None)`) if `stop` fires while waiting for a permit
+    ///
+    /// Returns the [`OwnedSemaphorePermit`] alongside the response so the caller can classify
+    /// fatal S3 statuses and signal `stop` before releasing the slot to queued waiters
     pub(crate) async fn send_write_tracked(
         &self,
         request: WriteRequest<'_>,
-        active: &AtomicUsize,
+        active: Option<&AtomicUsize>,
         plan_active: Option<(&AtomicUsize, &AtomicUsize)>,
-    ) -> Result<WriteResponse, AttemptError> {
-        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
-        let _guard = ActiveGuard::enter(active, plan_active);
-        self.inner.client.send_write(request).await
+        stop: Option<(&AtomicBool, &Notify)>,
+    ) -> Result<Option<(WriteResponse, OwnedSemaphorePermit)>, AttemptError> {
+        let permit = match stop {
+            Some((stopped, notify)) => {
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let acquire = self.request_permit();
+                tokio::pin!(acquire);
+                let stop_fut = async {
+                    loop {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        notified.await;
+                    }
+                };
+                tokio::pin!(stop_fut);
+                let permit = tokio::select! {
+                    biased;
+                    () = &mut stop_fut => return Ok(None),
+                    res = &mut acquire => res.map_err(AttemptError::Fatal)?,
+                };
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                permit
+            }
+            None => self.request_permit().await.map_err(AttemptError::Fatal)?,
+        };
+        let guard = active.map(|a| ActiveGuard::enter(a, plan_active));
+        let result = self.inner.client.send_write(request).await;
+        drop(guard);
+        match result {
+            Ok(response) => Ok(Some((response, permit))),
+            Err(err) => {
+                if matches!(err, AttemptError::Fatal(_))
+                    && let Some((stopped, notify)) = stop
+                {
+                    stopped.store(true, Ordering::Release);
+                    notify.notify_waiters();
+                }
+                drop(permit);
+                Err(err)
+            }
+        }
     }
 }
 

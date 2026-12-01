@@ -766,25 +766,41 @@ async fn a_fatal_part_error_aborts_the_upload() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let (path, _) = source(dir.path(), "denied.bin", 3 * PART, 18);
+    // guarantee part 1 is already on the wire before part 2 returns 403, so abort must wait
+    // out part 1's 400ms response delay instead of racing it
+    let part1_on_wire = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::new(tokio::sync::Semaphore::new(1));
+    mock.fault(
+        Op::UploadPart,
+        Some(1),
+        Fault::WaitThen {
+            arrived: Some(part1_on_wire.clone()),
+            gate: open,
+            then: Some(Box::new(Fault::DelayResponse(Duration::from_millis(400)))),
+        },
+        1,
+    );
     mock.fault(
         Op::UploadPart,
         Some(2),
-        Fault::Reply {
-            status: 403,
-            headers: Vec::new(),
-            body: "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>".into(),
+        Fault::WaitThen {
+            arrived: None,
+            gate: part1_on_wire,
+            then: Some(Box::new(Fault::Reply {
+                status: 403,
+                headers: Vec::new(),
+                body: "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                    .into(),
+            })),
         },
         10,
     );
-    // parts 1 and 3 are still on the wire when part 2 fails
-    for part in [1, 3] {
-        mock.fault(
-            Op::UploadPart,
-            Some(part),
-            Fault::DelayResponse(Duration::from_millis(400)),
-            1,
-        );
-    }
+    mock.fault(
+        Op::UploadPart,
+        Some(3),
+        Fault::DelayResponse(Duration::from_millis(400)),
+        1,
+    );
     let (uploader, _) = uploader();
     let prepared = uploader
         .prepare(job(&path, target(&mock, "denied"), Overwrite::Always))

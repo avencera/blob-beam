@@ -70,6 +70,13 @@ pub enum Fault {
     LoseResponse { clobber: bool },
     /// Serve the request but reply with a wrong ETag
     WrongETag,
+    /// After reading the request body, optionally signal `arrived`, wait for one permit from
+    /// `gate`, then continue normally (`then: None`) or apply `then`
+    WaitThen {
+        arrived: Option<Arc<tokio::sync::Semaphore>>,
+        gate: Arc<tokio::sync::Semaphore>,
+        then: Option<Box<Fault>>,
+    },
 }
 
 /// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`)
@@ -551,6 +558,20 @@ async fn serve_request(
         return Ok(());
     }
     log(read);
+    let fault = match fault {
+        Some(Fault::WaitThen {
+            arrived,
+            gate,
+            then,
+        }) => {
+            if let Some(arrived) = arrived {
+                arrived.add_permits(1);
+            }
+            let _ = gate.acquire().await;
+            then.map(|inner| *inner)
+        }
+        other => other,
+    };
     let body = Bytes::from(body);
     let reply = {
         let mut state = state.lock().unwrap();

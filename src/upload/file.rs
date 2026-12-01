@@ -4,10 +4,10 @@
 
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,12 @@ use crate::types::Blake3Hex;
 /// for a whole 5 GiB part
 const READ_SLICE: usize = 8 << 20;
 
-/// Ranges smaller than this are read with `pread` instead of `mmap`, matching `blake3`'s own
-/// heuristic
-const MIN_MMAP_LEN: u64 = 16 << 10;
+/// Chunk size for positional `pread` + rayon BLAKE3 hashing: large enough to feed every core
+/// while avoiding `mmap`'s `SIGBUS` hazard if a source file is truncated mid-hash
+const HASH_CHUNK: usize = 16 << 20;
+
+/// Threshold above which [`blake3::Hasher::update_rayon`] beats single-threaded `update`
+const RAYON_THRESHOLD: usize = 128 << 10;
 
 /// A byte range of a local file as asked for, before it is checked against the file
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,17 +114,13 @@ impl UploadSource {
     }
 
     fn open_inner(path: &Path, range: Option<LocalRange>, keep_open: bool) -> Result<Self> {
-        let (file, meta) = if keep_open {
-            let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
-            let meta = file
-                .metadata()
-                .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;
-            (Some(Arc::new(file)), meta)
-        } else {
-            let meta = std::fs::metadata(path)
-                .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;
-            (None, meta)
-        };
+        // always open once up front so unreadable files fail at prepare time before any byte is
+        // sent; deferred sources drop the descriptor immediately to stay within RLIMIT_NOFILE
+        let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;
+        let file = keep_open.then(|| Arc::new(file));
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
         }
@@ -250,57 +249,99 @@ impl UploadSource {
     }
 
     /// Hashes one or more file-relative `(offset, len)` ranges of this source's open file with
-    /// BLAKE3 (mmap + rayon, falling back to `pread`), then verifies the file did not change
-    pub(crate) fn blake3_file_ranges(&self, ranges: &[(u64, u64)]) -> Result<Vec<Blake3Hex>> {
+    /// BLAKE3 using bounded positional reads and rayon, checking `stopped` between chunks and
+    /// verifying the file did not change afterwards; returns `Ok(None)` if `stopped` fires
+    pub(crate) fn blake3_file_ranges(
+        &self,
+        ranges: &[(u64, u64)],
+        stopped: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<Blake3Hex>>> {
+        let is_stopped = || stopped.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if is_stopped() {
+            return Ok(None);
+        }
         let active = self.activate()?;
         let file = active.open_file()?;
-        let mut results = Vec::with_capacity(ranges.len());
-        // when multiple ranges share a file (for example, whole-file + split ranges), map the
-        // spanning window once when it is large enough and fits in memory space
-        let span = ranges.iter().filter(|(_, len)| *len > 0).fold(
-            None,
-            |acc: Option<(u64, u64)>, &(offset, len)| {
-                let end = offset.saturating_add(len);
-                Some(match acc {
-                    Some((min_start, max_end)) => (min_start.min(offset), max_end.max(end)),
-                    None => (offset, end),
-                })
-            },
-        );
-        let mapped = span.and_then(|(start, end)| {
-            let span_len = end - start;
-            (span_len >= MIN_MMAP_LEN)
-                .then(|| MmapSlice::map(file, start, span_len))
-                .flatten()
-                .map(|map| (start, map))
-        });
-        for &(offset, len) in ranges {
-            if len == 0 {
-                results.push(Blake3Hex::digest(b""));
-                continue;
-            }
-            let hash = if let Some((map_start, ref map)) = mapped {
-                let rel_start = usize::try_from(offset - map_start)
-                    .map_err(|_| eyre!("range offset exceeds address space"))?;
-                let rel_len = usize::try_from(len)
-                    .map_err(|_| eyre!("range length exceeds address space"))?;
-                let mut hasher = blake3::Hasher::new();
-                hasher.update_rayon(&map.as_slice()[rel_start..rel_start + rel_len]);
-                Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
+        let mut hashers: Vec<blake3::Hasher> =
+            (0..ranges.len()).map(|_| blake3::Hasher::new()).collect();
+        let bounds: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(offset, len)| (offset, offset.saturating_add(len)))
+            .collect();
+
+        // merge overlapping or adjacent non-empty ranges so whole-file + split ranges are read
+        // from disk in a single sequential pass without reading gaps
+        let mut intervals: Vec<(u64, u64)> = bounds
+            .iter()
+            .copied()
+            .filter(|(start, end)| end > start)
+            .collect();
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
             } else {
-                hash_pread(file, &active.path, offset, len)?
-            };
-            results.push(hash);
+                merged.push((start, end));
+            }
         }
-        drop(mapped);
+
+        let max_interval = merged
+            .iter()
+            .map(|(start, end)| end - start)
+            .max()
+            .unwrap_or(0);
+        if max_interval > 0 {
+            let buf_len =
+                usize::try_from(max_interval.min(HASH_CHUNK as u64)).expect("at most HASH_CHUNK");
+            let mut buf = vec![0u8; buf_len];
+            for (interval_start, interval_end) in merged {
+                let mut pos = interval_start;
+                while pos < interval_end {
+                    if is_stopped() {
+                        return Ok(None);
+                    }
+                    let take = usize::try_from((interval_end - pos).min(buf.len() as u64))
+                        .expect("fits hash chunk buffer");
+                    read_file_exact_at(file, &active.path, &mut buf[..take], pos)?;
+                    let chunk_end = pos + take as u64;
+                    for (hasher, &(r_start, r_end)) in hashers.iter_mut().zip(&bounds) {
+                        if r_end <= pos || r_start >= chunk_end {
+                            continue;
+                        }
+                        let ov_start = pos.max(r_start);
+                        let ov_end = chunk_end.min(r_end);
+                        let slice = &buf[(ov_start - pos) as usize..(ov_end - pos) as usize];
+                        if slice.len() >= RAYON_THRESHOLD {
+                            hasher.update_rayon(slice);
+                        } else {
+                            hasher.update(slice);
+                        }
+                    }
+                    pos = chunk_end;
+                }
+            }
+        }
+
+        if is_stopped() {
+            return Ok(None);
+        }
         active.check_unchanged()?;
-        Ok(results)
+        let results = hashers
+            .into_iter()
+            .map(|hasher| Blake3Hex::from_bytes(*hasher.finalize().as_bytes()))
+            .collect();
+        Ok(Some(results))
     }
 
-    /// Hashes this source's own range `[offset, offset + len)` with BLAKE3 (mmap + rayon)
-    pub(crate) fn blake3_range(&self) -> Result<Blake3Hex> {
-        let hashes = self.blake3_file_ranges(&[(self.offset, self.len)])?;
-        Ok(hashes[0])
+    /// Hashes this source's own range `[offset, offset + len)` with BLAKE3 using bounded
+    /// positional reads and rayon; returns `Ok(None)` if `stopped` fires
+    pub(crate) fn blake3_range(&self, stopped: Option<&AtomicBool>) -> Result<Option<Blake3Hex>> {
+        Ok(self
+            .blake3_file_ranges(&[(self.offset, self.len)], stopped)?
+            .map(|hashes| hashes[0]))
     }
 }
 
@@ -343,85 +384,4 @@ fn read_file_exact_at(file: &File, path: &Path, buf: &mut [u8], mut at: u64) -> 
         at += slice.len() as u64;
     }
     Ok(())
-}
-
-fn hash_pread(file: &File, path: &Path, mut offset: u64, mut remaining: u64) -> Result<Blake3Hex> {
-    let mut hasher = blake3::Hasher::new();
-    let buf_len = usize::try_from(remaining.min(READ_SLICE as u64)).expect("at most READ_SLICE");
-    let mut buf = vec![0u8; buf_len];
-    while remaining > 0 {
-        let take = usize::try_from(remaining.min(buf.len() as u64)).expect("fits buffer");
-        read_file_exact_at(file, path, &mut buf[..take], offset)?;
-        if take >= MIN_MMAP_LEN as usize {
-            hasher.update_rayon(&buf[..take]);
-        } else {
-            hasher.update(&buf[..take]);
-        }
-        offset += take as u64;
-        remaining -= take as u64;
-    }
-    Ok(Blake3Hex::from_bytes(*hasher.finalize().as_bytes()))
-}
-
-/// A read-only private mapping of `[offset, offset + len)` from an open file descriptor,
-/// unmapped on drop
-struct MmapSlice {
-    ptr: *mut libc::c_void,
-    map_len: usize,
-    delta: usize,
-    len: usize,
-}
-
-impl MmapSlice {
-    fn map(file: &File, offset: u64, len: u64) -> Option<Self> {
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = u64::try_from(page).ok().filter(|&p| p > 0)?;
-        let aligned = offset - (offset % page);
-        let delta = usize::try_from(offset - aligned).ok()?;
-        let len_usize = usize::try_from(len).ok()?;
-        let map_len = delta.checked_add(len_usize)?;
-        if map_len == 0 || map_len > isize::MAX as usize {
-            return None;
-        }
-        let off = libc::off_t::try_from(aligned).ok()?;
-        // SAFETY: read-only private mapping of a live file descriptor; the returned pointer is
-        // only read as a `&[u8]` inside `blake3_file_ranges` (identical to blake3's own
-        // `update_mmap_rayon`) and unmapped in `Drop`
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                off,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Self {
-            ptr,
-            map_len,
-            delta,
-            len: len_usize,
-        })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` points to `map_len >= delta + len` readable bytes for the lifetime of `self`
-        unsafe {
-            let base = (self.ptr as *const u8).add(self.delta);
-            std::slice::from_raw_parts(base, self.len)
-        }
-    }
-}
-
-impl Drop for MmapSlice {
-    fn drop(&mut self) {
-        // SAFETY: `ptr` and `map_len` came from a successful `libc::mmap`
-        unsafe {
-            libc::munmap(self.ptr, self.map_len);
-        }
-    }
 }

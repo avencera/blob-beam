@@ -451,10 +451,11 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    acquisition follows the strict acyclic order
    `hash_budget → large_cap → BufferPool → disk I/O → Transport`, excluding deadlock.
 5. **Hash-ahead for metadata digests.** Objects with `ContentDigest::Metadata { key }` or
-   groups with `WholeFileDigestMode::Metadata { key }` are hashed on the blocking pool (mmap +
-   rayon over the open descriptor, including ranges) ahead of the upload queue, overlapped with
-   earlier uploads and bounded by `hash_ahead_bytes` (default 4 GiB) so the upload read is
-   likely a page-cache hit. Acknowledged parts release their share of the budget as they land,
+   groups with `WholeFileDigestMode::Metadata { key }` are hashed on the blocking pool
+   (bounded positional reads + rayon over the open descriptor, including ranges) ahead of the
+   upload queue, overlapped with earlier uploads and bounded by `hash_ahead_bytes` (default
+   4 GiB) so the upload read is likely a page-cache hit. Acknowledged parts release their share
+   of the budget as they land, fitting small units proceed while a large unit waits on budget,
    and a single file larger than the budget still runs when nothing else is in flight.
 6. **Whole-file BLAKE3 (single pass).** For a `WholeFileDigestMode::Report` group of split
    ranges, each part buffer is also hashed at its file-relative offset (reusing the
@@ -549,6 +550,7 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |
 | `--signed-payload` | off | sign each body's SHA-256 instead of `UNSIGNED-PAYLOAD` |
 | `--blake3` | off | also compute the object's BLAKE3 (power-of-two parts) and print it |
+| `--blake3-meta[=KEY]` | off | pre-hash the object with BLAKE3 and send it as `x-amz-meta-KEY` (default `blake3`) |
 | `--state-dir` | `$XDG_STATE_HOME/blob-beam/uploads` | where multipart upload journals live |
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
@@ -580,6 +582,7 @@ opened lazily as they run so trees of thousands of files stay well under `RLIMIT
 | `--skip-existing size` | off | one `ListObjectsV2` of the prefix; skip files whose remote size matches |
 | `--if-absent` | off | `If-None-Match: *` per object |
 | `--blake3` | off | compute each object's BLAKE3 in a single pass (`Report` mode; shown in `--json`) |
+| `--blake3-meta[=KEY]` | off | pre-hash each object (bounded by `--hash-ahead`) and attach `x-amz-meta-KEY` (default `blake3`) |
 | `--max-open-uploads` | `16` | most multipart uploads open at once |
 | `--small-streams` | `64` | concurrent single-PUT uploads in the small lane |
 | `--hash-ahead` | `4GiB` | byte budget for hashing metadata-digest inputs ahead of upload |

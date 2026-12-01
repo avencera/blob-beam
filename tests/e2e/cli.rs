@@ -788,6 +788,18 @@ async fn put_tree_uploads_skips_by_size_honors_if_absent_and_refuses_symlinks() 
             .all(|o| o["status"] == "conflict")
     );
 
+    // --blake3-meta exercises hash-ahead from the CLI and attaches x-amz-meta-blake3
+    let output = run(base_args(&["--blake3-meta"]), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(
+        mock.object("/bucket/tree/big.bin").unwrap().metadata["x-amz-meta-blake3"],
+        blake3::hash(&big_body).to_hex().as_str()
+    );
+    assert_eq!(
+        mock.object("/bucket/tree/c.txt").unwrap().metadata["x-amz-meta-blake3"],
+        blake3::hash(&small_c).to_hex().as_str()
+    );
+
     // refuses symlinks under DIR before sending any request
     let link = tree.join("escape");
     std::os::unix::fs::symlink(tree.join("a.txt"), &link).unwrap();
