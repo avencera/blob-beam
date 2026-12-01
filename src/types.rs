@@ -329,8 +329,10 @@ impl fmt::Display for ExpectedDigest {
 
 /// A relative path of `/`-separated `[A-Za-z0-9._-]+` segments with no `.` or `..` segment
 ///
-/// These are the rules `cloudlease`'s `stage.sh` and `pull.sh` apply to staged names, so a
-/// manifest, `SHA256SUMS` line or listed key can never point outside the output directory
+/// Staged names, manifest paths and listed keys must all follow these rules, so a manifest
+/// entry, `BLAKE3SUMS` line or listed key can never name a path outside the output directory.
+/// This is a check of the text only; [`crate::bulk::check_no_symlinks`] checks the filesystem
+/// for symlinks along the way
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SafeRelPath(String);
 
@@ -668,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_rel_path_matches_stage_sh_rules() {
+    fn safe_rel_path_accepts_only_safe_segments() {
         for good in ["a", "a.bin", "sub/b_c-d.part-0001", "..a", "a..b/c"] {
             assert!(good.parse::<SafeRelPath>().is_ok(), "{good}");
         }

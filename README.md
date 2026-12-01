@@ -5,7 +5,7 @@ Resumable, parallel blob downloads and checksummed S3 uploads, as a Rust library
 
 - AWS S3 (`s3://`)
 - S3-compatible stores: Cloudflare R2, Backblaze B2, MinIO, Wasabi, Tigris and GCS S3 interop
-- CloudFront signed URLs, including cloudlease BLAKE3 staging runs
+- CloudFront signed URLs, including sealed BLAKE3 staging runs
 - GCS (`gs://`)
 - Plain or presigned HTTPS
 
@@ -20,8 +20,8 @@ Unix (Linux and macOS).
 ## Install
 
 ```sh
-cargo install --git https://github.com/avencera/blob-beam           # the blob-beam binary
-cargo install --git https://github.com/avencera/blob-beam --features http2   # only if you need --http2
+cargo install blob-beam                     # the blob-beam binary
+cargo install blob-beam --features http2    # only if you need --http2
 ```
 
 | Feature | Default | What it adds |
@@ -36,7 +36,7 @@ workspace, whose HTTPS clients would then negotiate h2 through ALPN.
 
 ```toml
 [dependencies]
-blob-beam = { git = "https://github.com/avencera/blob-beam", rev = "<sha>", default-features = false }
+blob-beam = { version = "0.1", default-features = false }
 ```
 
 `default-features = false` leaves out clap and color-eyre.
@@ -485,54 +485,71 @@ as JSON. `abort` always needs a prefix: across a whole bucket (`s3://bucket/`) i
 every upload of its key. Journals are read after the listing, so a `put` that starts while
 `abort` lists is still seen. `--older-than` takes `s`, `m`, `h` or `d`.
 
-## cloudlease staging runs: `pull-stage`
+## Staging runs: `pull-stage`
 
-This pulls a run sealed by cloudlease's `infra/aws-staging/stage.sh` through CloudFront.
+A staging run is a set of objects under `<prefix><run>/` behind CloudFront, sealed by two
+plain-text files written once every object is in place:
+
+- `BLAKE3SUMS`: one `<64 lowercase hex>  <name>` line per object, `ASSEMBLE` and every part
+  included. Its own BLAKE3, handed to whoever pulls the run, seals it.
+- `ASSEMBLE` (optional, read only when `BLAKE3SUMS` lists it): one `<whole blake3>  <base>
+  <parts>` line per file uploaded in 1 to 9999 parts named with four digits,
+  `<base>.part-0000`, `<base>.part-0001` and so on, to be joined back into `<base>`.
+
+`pull-stage` downloads a sealed run into a directory and checks every file against the seal.
 
 ```sh
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
-export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
-export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
-blob-beam pull-stage "$RUN" /data/pmc-pack
+export STAGE_PRIVATE_KEY=~/.config/blob-beam/staging-signer.key
+export STAGE_SUMS_BLAKE3="<64-hex BLAKE3 of the run's BLAKE3SUMS>"   # replace with the digest
+blob-beam pull-stage "$RUN" /data/run-1
 ```
 
-- **Signing.** It signs the custom policy `pull.sh` signs: `Resource
+- **Signing.** It signs one CloudFront custom policy for the whole run: `Resource
   https://<domain>/<prefix><run>/*`, expiring in `STAGE_URL_HOURS` (default 6, from 1 to 168).
   The signature is RSA PKCS#1 v1.5 over SHA-256 with `Hash-Algorithm=SHA256`, which CloudFront
   accepts alongside its SHA-1 default. SHA-1 is not offered, because `ring` signs only with
   SHA-256 or stronger. The key is a PEM file, PKCS#8 (`PRIVATE KEY`) or PKCS#1
-  (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches `pull.sh sign`
-  byte for byte; a golden test pins this.
+  (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches, byte for byte,
+  the one the OpenSSL recipe in `tests/fixtures/README.md` builds; a golden test pins this.
 - **Ready-made query.** Instead of signing, `--signed-query` (`STAGE_SIGNED_QUERY`) or
-  `--signed-query-file` takes `pull.sh sign <run>` or `blob-beam stage-sign <run>` output.
-  The private key then stays on another host.
+  `--signed-query-file` takes a query signed elsewhere, such as `blob-beam stage-sign <run>`
+  output. The private key then stays on another host.
 - **Other origin.** `STAGE_ORIGIN` (`--origin`) sends requests somewhere else, such as a local
   mirror, while the signature still names `STAGE_DOMAIN`.
 - **Prefix and concurrency.** `STAGE_PREFIX` (`--prefix`, default `staging/`) goes directly
-  before the run, as in `pull.sh`'s `$prefix$run/`. So `cache-` puts run `r1` at `cache-r1/`;
+  before the run, so runs live at `<prefix><run>/`, and `cache-` puts run `r1` at `cache-r1/`;
   `<prefix><run>` must be safe path segments. `STAGE_JOBS` (`--file-concurrency`, default 8)
   sets how many files download at once.
 - **The seal.** It fetches `BLAKE3SUMS` and checks it against `STAGE_SUMS_BLAKE3` when that is
   set. Every line must be `<64 lowercase hex>  <name>`, and every name must be `/`-separated
-  `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing outside those names is ever fetched or
-  written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
-  another's working file (`.blob-beam.part`, `.blob-beam.partial`, ...) or uses one as a
-  directory, or if any existing component under the output directory is a symlink. The output
-  directory itself may be a symlink.
+  `[A-Za-z0-9._-]` segments with no `.` or `..`; `BLAKE3SUMS` may not list itself. The only
+  remote objects fetched are `BLAKE3SUMS` and the names it lists, and the only files written
+  under the output directory are those, the joined `<base>` files, and their working files
+  (`.blob-beam.part`, `.blob-beam.state.json` and its `.tmp`, `.blob-beam.partial`), which are
+  removed or renamed into place. Before `BLAKE3SUMS` itself is written, the run is refused if
+  any name collides with another's working file or uses one as a directory, or if any existing
+  component under the output directory is a symlink. The output directory itself may be a
+  symlink.
 - **Downloads.** Every file is downloaded with the engine above and checked with BLAKE3.
   `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
   first.
 - **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-beam.partial`
   while BLAKE3 hashes in the same pass. The result is checked and renamed to `<base>`. Parts are
   removed unless `--keep-parts`, and only after every join has succeeded. A part is skipped only
-  when every joined file that reads it is already in place and checked.
+  when every joined file that reads it is already in place and checked (see `--no-verify`
+  below).
 - **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
   of partly downloaded files.
 - **`--no-verify`.** This skips the BLAKE3 hashing of files and joins for speed-critical boots.
-  `BLAKE3SUMS`/`ASSEMBLE` parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
-  atomic renames still apply.
+  `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, `ASSEMBLE` against its
+  `BLAKE3SUMS` line, and parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
+  atomic renames still apply. Without hashing, any existing file at a joined `<base>` counts as
+  complete, even an empty one, so its parts are neither fetched nor joined, and local parts
+  are removed. `--force` downloads and joins everything again.
 
-`blob-beam stage-sign <run>` prints the signed query, as `pull.sh sign <run>` does.
+`blob-beam stage-sign <run>` prints the signed query for a run, from the same `STAGE_*`
+settings, so a host with the private key can hand it to one without.
 
 ## Manifests
 
@@ -620,5 +637,5 @@ CRC-64/NVME checked from the wire). The suite covers:
   (`tests/fixtures/sigv4-put-vector.py`), and CRC-64/NVME against the catalogue check value
   and a bitwise reference
 
-`tests/fixtures/` holds a test-only RSA key and the query `pull.sh`'s openssl pipeline signs
-with it.
+`tests/fixtures/` holds a test-only RSA key and the query an OpenSSL pipeline signs with it
+(see `tests/fixtures/README.md`).
