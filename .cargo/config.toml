@@ -1,0 +1,3 @@
+[alias]
+# release, so the loopback S3 stand-in and the benchmarks' hashing run at full speed
+xtask = "run --package xtask --release --"

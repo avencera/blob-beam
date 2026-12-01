@@ -1,0 +1,40 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+authors = ["Praveen Perera"]
+description = "blob-beam's repo tasks: the loopback S3 stand-in, throughput benchmarks and dependency checks"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+blob-beam = { path = "..", default-features = false }
+# mmap + rayon hash multi-GiB downloads on every core
+blake3 = { version = "1.8", features = ["mmap", "rayon"] }
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+color-eyre = "0.6"
+eyre = "0.6"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+url = "2"
+
+[lints.clippy]
+enum_glob_use = "warn"
+wildcard_imports = "warn"
+redundant_closure_for_method_calls = "warn"
+
+[dev-dependencies]
+tempfile = "3"

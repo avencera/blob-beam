@@ -596,8 +596,34 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 ## Development
 
 ```sh
-just check   # fmt, clippy and tests for default, --no-default-features and --all-features
+just check   # fmt, clippy and tests for default, --no-default-features and --all-features,
+             # plus the xtask crate and `cargo xtask check-lib-deps`
 ```
+
+Repo tasks live in the `xtask` crate (a workspace member that plain `cargo` commands never
+build), run as `cargo xtask <command>` in release mode:
+
+- `cargo xtask check-lib-deps`: fails if `clap` or `color-eyre` reach a
+  `--no-default-features` build.
+- `cargo xtask loopback-s3 serve [--ttfb-ms N] [--conn-mbps N] [--tls CERT KEY] [--port-file PATH]`:
+  an in-memory S3 stand-in. It serves synthetic `synth-<bytes>` objects with range GETs, accepts
+  `PutObject` and multipart uploads (checking CRC-64/NVME), and can add first-byte latency and a
+  per-connection bandwidth cap. `cargo xtask loopback-s3 gen SIZE PATH` writes a synthetic
+  object's bytes locally.
+- `cargo xtask bench loopback [--sizes 100MiB,1GiB] [--tools blob-beam,s5cmd] [--ttfb-ms 20 --conn-mbps 90]`:
+  starts loopback-s3 and measures single-file gets and puts. Each run records wall time, CPU,
+  peak RSS and, with `perf` installed, retired instructions. Every download is checked against
+  the source's BLAKE3 and every upload against its CRC-64/NVME.
+- `cargo xtask bench ec2 --env-file sts.env [--sizes 100MiB,1GiB,10GiB] [--tools blob-beam,blob-beam-blake3,blob-beam-tuned,aws-crt,aws-classic,s5cmd]`:
+  the same comparison against a real bucket from an EC2 node with local NVMe. It can mount
+  instance-store NVMe and install the AWS CLI and s5cmd. Gets also report the time including an
+  fsync of the downloaded file, which is the fair comparison. Every object the run creates is
+  deleted, and open multipart uploads are aborted, when it ends (including on SIGINT or SIGTERM).
+  Run it through the CI queue with
+  `homebased ci run --class <pool> --git -- cargo xtask bench ec2 --env-file <path>`.
+
+Both benches write `results.jsonl` (one line per run), `summary.md` and `summary.json` (medians
+per cell); `--help` lists every option.
 
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
 server and a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and

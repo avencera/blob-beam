@@ -10,6 +10,14 @@ readme = "README.md"
 keywords = ["s3", "download", "cloudfront", "resumable", "blake3"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 publish = false
+# the `cargo xtask` alias names a workspace member the package does not carry
+exclude = [".cargo/"]
+
+# `xtask` holds the benchmarks and repo checks; it is not a default member, so plain `cargo`
+# commands (and their feature sets) only ever build blob-beam
+[workspace]
+members = [".", "xtask"]
+default-members = ["."]
 
 [features]
 default = ["cli"]
@@ -62,3 +70,7 @@ missing_docs = "warn"
 enum_glob_use = "warn"
 wildcard_imports = "warn"
 redundant_closure_for_method_calls = "warn"
+
+[profile.release.package.xtask]
+# line tables, so `perf record` on the loopback S3 stand-in resolves its frames
+debug = "line-tables-only"
