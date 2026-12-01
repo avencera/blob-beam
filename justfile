@@ -25,3 +25,59 @@ lib-deps:
     fi
 
 check: fmt clippy test lib-deps
+
+# build the crate as crates.io receives it, then build it as a dependency with each
+# feature set, the way a downstream crate would
+package *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # cargo package writes under the effective target directory, which
+    # CARGO_TARGET_DIR or build.target-dir can move away from ./target
+    target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+    rm -rf "$target/package"
+    cargo package --locked {{args}}
+    crate=$(find "$target/package" -maxdepth 1 -name 'blob-beam-*.crate' -print -quit)
+    test -n "$crate"
+    # crates.io rejects uploads over 10 MiB unless it raises the crate's limit
+    size=$(wc -c < "$crate")
+    echo "$(basename "$crate"): $size bytes"
+    test "$size" -le $((10 * 1024 * 1024))
+
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    tar -xzf "$crate" -C "$work"
+    package=$(find "$work" -mindepth 1 -maxdepth 1 -type d -print -quit)
+    # each consumer is its own workspace in a new directory, so keep its build files
+    # in this target too rather than in a fresh build directory per run
+    export CARGO_TARGET_DIR="$target/package-consumers"
+    export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR/build"
+
+    consumer() {
+        local name=$1 dependency=$2 source=$3
+        mkdir -p "$work/$name/src"
+        printf '[package]\nname = "consumer-%s"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\nblob-beam = %s\n' \
+            "$name" "$dependency" > "$work/$name/Cargo.toml"
+        printf '%s\n' "$source" > "$work/$name/src/lib.rs"
+        echo "building the packaged crate as a dependency: $name"
+        cargo build --manifest-path "$work/$name/Cargo.toml"
+    }
+
+    fetcher='pub fn fetcher() -> bool {
+        blob_beam::Fetcher::new(blob_beam::FetchConfig::default(), blob_beam::engine::silent()).is_ok()
+    }'
+    consumer library "{ path = \"$package\", default-features = false }" "$fetcher"
+    # a library-only dependent must not pull in the CLI's dependencies
+    deps=$(cargo tree --manifest-path "$work/library/Cargo.toml" -e normal,build --prefix none)
+    if grep -E '^(clap|color-eyre) ' <<<"$deps"; then
+        echo "CLI dependency found in a default-features = false dependent" >&2
+        exit 1
+    fi
+    consumer cli "{ path = \"$package\" }" "$fetcher
+    pub fn run() -> blob_beam::cli::Result<()> {
+        blob_beam::cli::run_as(\"my-fetch\")
+    }"
+    consumer all "{ path = \"$package\", features = [\"http2\"] }" "$fetcher"
+
+# the docs.rs build, with every rustdoc warning an error
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features

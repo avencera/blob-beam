@@ -603,8 +603,13 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 ## Development
 
 ```sh
-just check   # fmt, clippy and tests for default, --no-default-features and --all-features
+just check     # fmt, clippy and tests for default, --no-default-features and --all-features
+just package   # the crate as crates.io receives it, built as a dependency with each feature set
+just doc       # the docs.rs build, with rustdoc warnings as errors
 ```
+
+Changes are listed in `CHANGELOG.md`. Pushing a `vX.Y.Z` tag publishes that version to
+crates.io and as a GitHub release; `.github/workflows/package.yml` has the steps.
 
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
 server and a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and
