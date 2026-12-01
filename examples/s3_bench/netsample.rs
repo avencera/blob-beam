@@ -134,9 +134,9 @@ pub struct NetResult {
     per_peer_mb_per_sec: RateStats,
     /// The busiest peers
     top_peers: Vec<PeerStats>,
-    /// Log lines mentioning a retry
+    /// Log lines mentioning a retry (JSON result lines left out)
     retry_lines: usize,
-    /// Log lines mentioning `503` or `SlowDown`
+    /// Log lines mentioning `503` or `SlowDown` (JSON result lines left out)
     slowdown_lines: usize,
     /// `[ms, established, active, bytes acked in the period]`
     timeline: Vec<(u64, usize, usize, u64)>,
@@ -204,7 +204,15 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
             );
             beat = (Instant::now(), total);
         }
-        std::thread::sleep(period.saturating_sub(tick.elapsed()));
+        // poll for exit between samples, so the wall time is the child's to within 10 ms
+        while tick.elapsed() < period {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(
+                Duration::from_millis(10).min(period.saturating_sub(tick.elapsed())),
+            );
+        }
     };
     let wall_secs = started.elapsed().as_secs_f64();
 
@@ -245,6 +253,10 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
     let (mut retry_lines, mut slowdown_lines) = (0, 0);
     for line in BufReader::new(File::open(&args.log)?).lines() {
         let line = line.unwrap_or_default();
+        // result documents name their retry counters; only log lines count
+        if line.starts_with('{') {
+            continue;
+        }
         if line.to_ascii_lowercase().contains("retry") {
             retry_lines += 1;
         }
