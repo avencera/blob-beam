@@ -1,4 +1,4 @@
-//! The command line: `get`, `put`, `pull-stage`, `stage-sign`, `manifest` and `sync`
+//! The command line: `get`, `put`, `uploads`, `pull-stage`, `stage-sign`, `manifest` and `sync`
 //!
 //! [`run`] is the whole `blob-beam` binary. A wrapper binary that wants its own name in help,
 //! version and progress lines calls [`run_as`] instead:
@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
-use crate::s3proto::ETag;
+use crate::s3proto::{ETag, S3Timestamp};
 use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
@@ -32,9 +32,10 @@ use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_fi
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
-    ChecksumMode, ObjectMetadata, Overwrite, PartSize, PayloadSigning, Provider, S3ObjectTarget,
-    SinglePutMax, UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen,
-    UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader,
+    AbortOutcome, ChecksumMode, ContentDigest, JournaledUpload, MultipartUploadInfo,
+    ObjectMetadata, Overwrite, PartSize, PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget,
+    SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen,
+    UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader, endpoint_label,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -164,6 +165,11 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
+    /// List or abort open multipart uploads under an s3://bucket/prefix/
+    Uploads {
+        #[command(subcommand)]
+        action: UploadsAction,
+    },
     /// Pull a sealed cloudlease staging run (BLAKE3SUMS, ASSEMBLE) through CloudFront
     PullStage {
         run: StageRun,
@@ -239,6 +245,60 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum UploadsAction {
+    /// List open multipart uploads under PREFIX, marking those a local journal will resume
+    List {
+        #[command(flatten)]
+        scope: UploadsScope,
+        /// Print upload IDs, which can add parts to, complete or abort an upload
+        #[arg(long)]
+        show_ids: bool,
+    },
+    /// Abort open multipart uploads under PREFIX, skipping those a local journal will resume
+    Abort {
+        #[command(flatten)]
+        scope: UploadsScope,
+        /// Only uploads of this exact key (which must be under PREFIX); needed when PREFIX is
+        /// the whole bucket
+        #[arg(long)]
+        key: Option<String>,
+        /// Only uploads initiated at least this long ago (e.g. 24h, 7d)
+        #[arg(long)]
+        older_than: Option<DurationArg>,
+        /// Also abort uploads a local journal holds; their next `put` starts over
+        #[arg(long)]
+        include_journaled: bool,
+    },
+}
+
+#[derive(Args)]
+struct UploadsScope {
+    /// An s3://bucket/prefix/ URL
+    prefix: S3PrefixUrl,
+    #[command(flatten)]
+    state: StateDirArg,
+    #[command(flatten)]
+    s3: S3Args,
+}
+
+#[derive(Args)]
+struct StateDirArg {
+    /// Where multipart upload journals live [default: $XDG_STATE_HOME/blob-beam/uploads, else
+    /// ~/.local/state/blob-beam/uploads]
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+impl StateDirArg {
+    fn resolve(&self) -> Result<StateDir> {
+        match &self.state_dir {
+            Some(path) => StateDir::new(path),
+            None => StateDir::user_default(),
+        }
+    }
+}
+
 #[derive(Args)]
 struct PutArgs {
     /// Only create the object; if the key exists nothing is written (If-None-Match: *)
@@ -269,6 +329,12 @@ struct PutArgs {
     /// requires it
     #[arg(long)]
     signed_payload: bool,
+    /// Also compute and print the object's BLAKE3 from the upload's own reads (multipart
+    /// uploads then use power-of-two part sizes)
+    #[arg(long)]
+    blake3: bool,
+    #[command(flatten)]
+    state: StateDirArg,
 }
 
 /// An ETag as typed on a command line, where the surrounding quotes are easy to lose
@@ -296,7 +362,16 @@ impl PutArgs {
                 ..RetryPolicy::default()
             },
             drop_page_cache,
+            ..UploadConfig::new(self.state.resolve()?)
         })
+    }
+
+    fn digest(&self) -> ContentDigest {
+        if self.blake3 {
+            ContentDigest::Report
+        } else {
+            ContentDigest::None
+        }
     }
 
     fn overwrite(&self) -> Overwrite {
@@ -440,17 +515,13 @@ impl EngineArgs {
         })
     }
 
-    fn uploader(&self, program: &'static str, put: &PutArgs) -> Result<Uploader> {
+    fn uploader(&self, program: &'static str, config: UploadConfig) -> Result<Uploader> {
         let events: UploadEventSink = if self.quiet {
             crate::upload::silent()
         } else {
             Arc::new(move |event| eprintln!("{program}: {event}"))
         };
-        Ok(Uploader::with_transport(
-            self.transport()?,
-            put.config(self.max_retries, self.drop_page_cache)?,
-            events,
-        ))
+        Ok(Uploader::with_transport(self.transport()?, config, events))
     }
 
     fn fetcher(&self, program: &'static str) -> Result<Fetcher> {
@@ -562,8 +633,15 @@ fn print_upload(report: &UploadReport) {
                 UploadMethod::Multipart { plan } => format!("{} parts", plan.count()),
             };
             let crc = crc64nvme.map_or(String::new(), |crc| format!(", CRC64NVME {crc}"));
+            let blake3 = report
+                .blake3
+                .map_or(String::new(), |hash| format!(", BLAKE3 {hash}"));
+            let resumed = match report.parts_resumed {
+                0 => String::new(),
+                resumed => format!(" ({resumed} resumed)"),
+            };
             format!(
-                "uploaded: {object}, ETag {etag}{crc}, {parts}, {:.1} MB sent in {:.2}s ({:.1} MB/s), {} retries",
+                "uploaded: {object}, ETag {etag}{crc}{blake3}, {parts}{resumed}, {:.1} MB sent in {:.2}s ({:.1} MB/s), {} retries",
                 report.sent_bytes as f64 / 1e6,
                 report.elapsed_secs,
                 report.mb_per_sec(),
@@ -574,6 +652,161 @@ fn print_upload(report: &UploadReport) {
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
     println!("{line}");
+}
+
+/// A short stand-in for an upload ID, enough to tell uploads apart without the capability
+fn upload_fingerprint(info: &MultipartUploadInfo) -> String {
+    let hash = blake3::hash(info.upload_id().as_str().as_bytes());
+    format!("id:{}", &hash.to_hex()[..12])
+}
+
+/// Whether a local journal holds this upload of `bucket`
+fn journaled(
+    journals: &[JournaledUpload],
+    bucket: &S3BucketTarget,
+    info: &MultipartUploadInfo,
+) -> bool {
+    let endpoint = endpoint_label(&bucket.endpoint);
+    journals.iter().any(|journal| {
+        journal.owns(
+            &endpoint,
+            bucket.bucket.as_str(),
+            &info.key,
+            info.upload_id(),
+        )
+    })
+}
+
+/// The most `ListMultipartUploads` pages `uploads` reads (1,000 uploads each)
+const UPLOADS_MAX_PAGES: usize = 100;
+
+/// `uploads list` and `uploads abort`
+async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAction) -> Result<()> {
+    let scope = match action {
+        UploadsAction::List { scope, .. } | UploadsAction::Abort { scope, .. } => scope,
+    };
+    let resolver = scope.s3.resolver(program, engine.quiet)?;
+    let bucket = S3BucketTarget {
+        endpoint: resolver.s3_endpoint,
+        bucket: scope.prefix.bucket.clone(),
+        auth: resolver.s3_auth,
+    };
+    let state_dir = scope.state.resolve()?;
+    let config = UploadConfig {
+        retry: RetryPolicy {
+            max_retries: engine.max_retries,
+            ..RetryPolicy::default()
+        },
+        ..UploadConfig::new(state_dir.clone())
+    };
+    let uploader = engine.uploader(program, config)?;
+    let prefix = scope.prefix.prefix.as_str();
+    let place = format!("s3://{}/{prefix}", bucket.bucket);
+    match action {
+        UploadsAction::List { show_ids, .. } => {
+            let listed = uploader
+                .list_uploads(&bucket, prefix, UPLOADS_MAX_PAGES)
+                .await?;
+            let journals = state_dir.journaled_uploads()?;
+            let rows: Vec<serde_json::Value> = listed
+                .iter()
+                .map(|info| {
+                    let id = if *show_ids {
+                        info.upload_id().as_str().to_string()
+                    } else {
+                        upload_fingerprint(info)
+                    };
+                    serde_json::json!({
+                        "key": info.key,
+                        "initiated": info.initiated.to_string(),
+                        "journaled": journaled(&journals, &bucket, info),
+                        "upload": id,
+                    })
+                })
+                .collect();
+            if engine.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            for row in &rows {
+                println!(
+                    "{}  {}  {}{}",
+                    row["initiated"].as_str().unwrap_or_default(),
+                    row["upload"].as_str().unwrap_or_default(),
+                    row["key"].as_str().unwrap_or_default(),
+                    if row["journaled"].as_bool() == Some(true) {
+                        "  (journaled here)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            println!("{} open multipart uploads under {place}", rows.len());
+        }
+        UploadsAction::Abort {
+            key,
+            older_than,
+            include_journaled,
+            ..
+        } => {
+            if let Some(key) = key {
+                if !key.starts_with(prefix) {
+                    bail!("--key {key:?} is not under {place}");
+                }
+                key.parse::<crate::source::S3Key>()?;
+            } else if prefix.is_empty() {
+                bail!(
+                    "aborting uploads across a whole bucket needs --key; give a prefix such as s3://{}/dir/",
+                    bucket.bucket
+                );
+            }
+            let cutoff = older_than.map(|age| S3Timestamp::now().saturating_sub(age.0));
+            let listed = uploader
+                .list_uploads(&bucket, key.as_deref().unwrap_or(prefix), UPLOADS_MAX_PAGES)
+                .await?;
+            // read after the listing: every listed upload's run journaled its Create attempt
+            // before sending it, so a run that started during the listing is seen here
+            let journals = state_dir.journaled_uploads()?;
+            let (mut aborted, mut gone, mut skipped, mut failed) = (0u32, 0u32, 0u32, 0u32);
+            for info in &listed {
+                if key.as_ref().is_some_and(|key| *key != info.key)
+                    || cutoff.is_some_and(|cutoff| info.initiated > cutoff)
+                {
+                    continue;
+                }
+                let id = upload_fingerprint(info);
+                if !include_journaled && journaled(&journals, &bucket, info) {
+                    skipped += 1;
+                    if !engine.quiet {
+                        eprintln!(
+                            "{program}: skipping {} ({id}), which a local journal will resume; --include-journaled aborts it",
+                            info.key
+                        );
+                    }
+                    continue;
+                }
+                let object = bucket.object(info.key.parse()?);
+                match uploader.abort_upload(&object, info.upload_id()).await {
+                    Ok(AbortOutcome::Aborted) => {
+                        aborted += 1;
+                        println!("aborted: {} ({id}, initiated {})", info.key, info.initiated);
+                    }
+                    Ok(AbortOutcome::Gone) => gone += 1,
+                    Err(err) => {
+                        failed += 1;
+                        eprintln!("{program}: aborting {} ({id}) failed: {err:#}", info.key);
+                    }
+                }
+            }
+            println!(
+                "{aborted} aborted, {gone} already gone, {skipped} journaled and kept under {place}"
+            );
+            if failed > 0 {
+                bail!("{failed} uploads could not be aborted");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_bulk(report: &BulkReport, elapsed: Duration, json: bool, what: &str) -> Result<()> {
@@ -716,12 +949,16 @@ impl Cli {
                     target.provider = provider;
                 }
                 let display = target.to_string();
-                let uploader = engine.uploader(program, put)?;
+                let uploader = engine.uploader(
+                    program,
+                    put.config(engine.max_retries, engine.drop_page_cache)?,
+                )?;
                 let prepared = uploader.prepare(UploadJob {
                     source: UploadSource::open(file)?,
                     target,
                     metadata: put.metadata()?,
                     overwrite: put.overwrite(),
+                    digest: put.digest(),
                 })?;
                 let counter = uploader.clone();
                 let _ticker =
@@ -755,6 +992,7 @@ impl Cli {
                     }
                 }
             }
+            Command::Uploads { action } => uploads(program, engine, action).await?,
             Command::PullStage {
                 run,
                 out_dir,

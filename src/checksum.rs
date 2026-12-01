@@ -11,7 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crc_fast::{CrcAlgorithm, checksum_combine, crc64_nvme};
 use eyre::{Result, bail, eyre};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The header carrying a CRC-64/NVME on `PutObject`, `UploadPart`, `CompleteMultipartUpload`
 /// and checksum-mode `HeadObject`
@@ -85,6 +85,14 @@ impl fmt::Display for Crc64Nvme {
 impl Serialize for Crc64Nvme {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Crc64Nvme {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 

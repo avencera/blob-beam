@@ -35,7 +35,7 @@ impl PartFile {
     /// at once while another download holds it
     pub(crate) fn lock(path: &Path, write_permits: Arc<Semaphore>) -> Result<Self> {
         Ok(Self {
-            file: Arc::new(open_locked(path)?),
+            file: Arc::new(open_locked(path, "download of the same file")?),
             write_permits,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
         })

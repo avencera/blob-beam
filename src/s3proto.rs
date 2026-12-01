@@ -9,13 +9,15 @@
 use std::fmt;
 use std::num::NonZeroU16;
 use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::{Result, WrapErr, bail, eyre};
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::checksum::Crc64Nvme;
+use crate::sigv4::{civil_from_days, days_from_civil};
 use crate::types::parse_decimal;
 
 /// Elements nested deeper than this are refused; S3 replies are three levels deep
@@ -99,6 +101,21 @@ impl fmt::Display for PartNumber {
     }
 }
 
+impl Serialize for PartNumber {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u16(self.get())
+    }
+}
+
+impl<'de> Deserialize<'de> for PartNumber {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let number = u16::deserialize(deserializer)?;
+        Self::new(number).ok_or_else(|| {
+            serde::de::Error::custom(format!("part number {number} is not in 1..={}", Self::MAX))
+        })
+    }
+}
+
 /// An entity tag exactly as S3 sent it, quotes included; opaque, since under SSE-KMS or for
 /// multipart objects it is not an MD5 and only equality means anything
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -140,6 +157,14 @@ impl fmt::Debug for ETag {
 impl Serialize for ETag {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ETag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -415,6 +440,207 @@ pub fn parse_list_parts(body: &[u8]) -> Result<S3Reply<ListPartsPage>> {
     })
 }
 
+/// A UTC instant to the millisecond, as S3 writes it (`2010-11-10T20:48:33.000Z`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct S3Timestamp(u64);
+
+impl S3Timestamp {
+    /// Milliseconds since the Unix epoch
+    pub const fn from_unix_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    /// Milliseconds since the Unix epoch
+    pub const fn unix_millis(self) -> u64 {
+        self.0
+    }
+
+    /// The current time; a clock before 1970 reads as the epoch
+    pub fn now() -> Self {
+        Self::from(SystemTime::now())
+    }
+
+    /// The instant `by` earlier, clamped at the epoch
+    pub fn saturating_sub(self, by: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_sub(u64::try_from(by.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    /// The instant `by` later, clamped at the largest representable one
+    pub fn saturating_add(self, by: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(u64::try_from(by.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+}
+
+impl From<SystemTime> for S3Timestamp {
+    fn from(time: SystemTime) -> Self {
+        let millis = time
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        Self(u64::try_from(millis).unwrap_or(u64::MAX))
+    }
+}
+
+impl FromStr for S3Timestamp {
+    type Err = eyre::Report;
+
+    /// Parses `YYYY-MM-DDTHH:MM:SS[.fff]Z`, the only form S3 lists times in
+    fn from_str(text: &str) -> Result<Self> {
+        let bad = || eyre!("timestamp {text:?} is not YYYY-MM-DDTHH:MM:SS[.fff]Z");
+        let rest = text.strip_suffix('Z').ok_or_else(bad)?;
+        let (date, time) = rest.split_once('T').ok_or_else(bad)?;
+        let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+        let field = |part: &str, len: usize| {
+            (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<u32>().ok())
+                .flatten()
+                .ok_or_else(bad)
+        };
+        let date: Vec<&str> = date.split('-').collect();
+        let clock: Vec<&str> = clock.split(':').collect();
+        let ([year, month, day], [hour, minute, second]) = (date.as_slice(), clock.as_slice())
+        else {
+            return Err(bad());
+        };
+        let (year, month, day) = (field(year, 4)?, field(month, 2)?, field(day, 2)?);
+        let (hour, minute, second) = (field(hour, 2)?, field(minute, 2)?, field(second, 2)?);
+        if !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
+            || hour > 23
+            || minute > 59
+            || second > 60
+            || fraction.len() > 9
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(bad());
+        }
+        let millis = fraction
+            .bytes()
+            .take(3)
+            .chain(std::iter::repeat(b'0'))
+            .take(3)
+            .fold(0u64, |acc, digit| acc * 10 + u64::from(digit - b'0'));
+        let days = days_from_civil(i64::from(year), month, day);
+        let secs =
+            days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+        let secs = u64::try_from(secs).map_err(|_| bad())?;
+        Ok(Self(secs * 1000 + millis))
+    }
+}
+
+impl fmt::Display for S3Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secs = self.0 / 1000;
+        let (year, month, day) = civil_from_days(i64::try_from(secs / 86_400).unwrap_or(0));
+        let rem = secs % 86_400;
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60,
+            self.0 % 1000
+        )
+    }
+}
+
+impl Serialize for S3Timestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for S3Timestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One in-progress multipart upload as `ListMultipartUploads` reports it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedUpload {
+    /// The object key the upload will create, as listed (it may not be addressable here)
+    pub key: String,
+    /// The upload ID, a capability
+    pub upload_id: UploadId,
+    /// When `CreateMultipartUpload` ran, on the store's clock
+    pub initiated: S3Timestamp,
+}
+
+/// Where the next `ListMultipartUploads` page starts
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadsMarker {
+    /// `key-marker`
+    pub key: String,
+    /// `upload-id-marker`
+    pub upload_id: UploadId,
+}
+
+/// One `ListMultipartUploads` page
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListUploadsPage {
+    /// The uploads on this page, sorted by key and then by initiation
+    pub uploads: Vec<ListedUpload>,
+    /// Where the next page starts, when the listing is truncated
+    pub next: Option<UploadsMarker>,
+}
+
+/// Parses a `ListMultipartUploadsResult` page strictly: `IsTruncated` must be `true` or
+/// `false`, and a truncated page must carry uploads and both `NextKeyMarker` and
+/// `NextUploadIdMarker`, so a cut-off listing never passes for a complete one
+/// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>)
+pub fn parse_list_multipart_uploads(body: &[u8]) -> Result<S3Reply<ListUploadsPage>> {
+    parse_reply(body, "ListMultipartUploadsResult", |root| {
+        let uploads = root
+            .children_named("Upload")
+            .map(|upload| {
+                Ok(ListedUpload {
+                    key: upload.required_exact("Key")?.to_string(),
+                    upload_id: upload.required("UploadId")?.parse()?,
+                    initiated: upload.required("Initiated")?.parse()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let truncated = match root.required("IsTruncated")? {
+            "true" => true,
+            "false" => false,
+            other => bail!("bad IsTruncated {other:?} in ListMultipartUploads"),
+        };
+        let next = if truncated {
+            if uploads.is_empty() {
+                bail!("ListMultipartUploads is truncated but lists no uploads");
+            }
+            let key = root
+                .optional_exact("NextKeyMarker")?
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    eyre!("ListMultipartUploads is truncated but has no NextKeyMarker")
+                })?;
+            let upload_id = root
+                .optional("NextUploadIdMarker")?
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    eyre!("ListMultipartUploads is truncated but has no NextUploadIdMarker")
+                })?
+                .parse()?;
+            Some(UploadsMarker {
+                key: key.to_string(),
+                upload_id,
+            })
+        } else {
+            None
+        };
+        Ok(ListUploadsPage { uploads, next })
+    })
+}
+
 /// A part as listed in a `CompleteMultipartUpload` request
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletePart {
@@ -600,6 +826,24 @@ impl Element {
 
     fn required<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         self.optional(name)?
+            .ok_or_else(|| eyre!("<{}> has no <{name}>", self.name))
+    }
+
+    /// The text of child `name` exactly as sent, for object keys, which may begin or end with
+    /// whitespace
+    fn optional_exact<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>> {
+        let mut matches = self.children_named(name);
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            bail!("<{}> has more than one <{name}>", self.name);
+        }
+        Ok(Some(&first.text))
+    }
+
+    fn required_exact<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        self.optional_exact(name)?
             .ok_or_else(|| eyre!("<{}> has no <{name}>", self.name))
     }
 }
@@ -801,6 +1045,117 @@ mod tests {
             let body = page(&parts, &tail);
             assert!(parse_list_parts(body.as_bytes()).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn list_multipart_uploads_pages_and_refuses_cut_off_pages() {
+        let upload = |key: &str, id: &str, at: &str| {
+            format!(
+                "<Upload><Key>{key}</Key><UploadId>{id}</UploadId><Initiator><ID>i</ID></Initiator><Owner><ID>o</ID></Owner><StorageClass>STANDARD</StorageClass><Initiated>{at}</Initiated></Upload>"
+            )
+        };
+        let page = |uploads: &str, tail: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult {NS}><Bucket>b</Bucket><KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker>{tail}<MaxUploads>2</MaxUploads>{uploads}</ListMultipartUploadsResult>"
+            )
+        };
+        let first = page(
+            &format!(
+                "{}{}",
+                upload("a &amp; b", "U1", "2010-11-10T20:48:33.000Z"),
+                upload(" padded key ", "U2", "2010-11-10T20:49:33.250Z")
+            ),
+            "<NextKeyMarker> padded key </NextKeyMarker><NextUploadIdMarker>U2</NextUploadIdMarker><IsTruncated>true</IsTruncated>",
+        );
+        let S3Reply::Success(listed) = parse_list_multipart_uploads(first.as_bytes()).unwrap()
+        else {
+            panic!("expected a page");
+        };
+        assert_eq!(listed.uploads.len(), 2);
+        assert_eq!(listed.uploads[0].key, "a & b");
+        assert_eq!(listed.uploads[0].upload_id.as_str(), "U1");
+        assert_eq!(listed.uploads[0].initiated.unix_millis(), 1_289_422_113_000);
+        assert_eq!(listed.uploads[1].initiated.unix_millis(), 1_289_422_173_250);
+        assert_eq!(
+            listed.uploads[1].initiated.to_string(),
+            "2010-11-10T20:49:33.250Z"
+        );
+        let next = listed.next.unwrap();
+        // keys keep their whitespace, so an exact-key match and the next page still work
+        assert_eq!(listed.uploads[1].key, " padded key ");
+        assert_eq!(
+            (next.key.as_str(), next.upload_id.as_str()),
+            (" padded key ", "U2")
+        );
+
+        // the last page, empty markers and all
+        let last = page(
+            "",
+            "<NextKeyMarker/><NextUploadIdMarker/><IsTruncated>false</IsTruncated>",
+        );
+        let S3Reply::Success(listed) = parse_list_multipart_uploads(last.as_bytes()).unwrap()
+        else {
+            panic!("expected a page");
+        };
+        assert!(listed.uploads.is_empty() && listed.next.is_none());
+
+        let one = upload("k", "U1", "2010-11-10T20:48:33.000Z");
+        for (uploads, tail) in [
+            // truncated without markers
+            (one.clone(), "<IsTruncated>true</IsTruncated>"),
+            (
+                one.clone(),
+                "<NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker></NextUploadIdMarker><IsTruncated>true</IsTruncated>",
+            ),
+            // truncated without uploads
+            (
+                String::new(),
+                "<NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker>U1</NextUploadIdMarker><IsTruncated>true</IsTruncated>",
+            ),
+            // no IsTruncated
+            (one.clone(), ""),
+            // a bad time
+            (
+                upload("k", "U1", "2010-11-10 20:48:33Z"),
+                "<IsTruncated>false</IsTruncated>",
+            ),
+        ] {
+            let body = page(&uploads, tail);
+            assert!(
+                parse_list_multipart_uploads(body.as_bytes()).is_err(),
+                "{body}"
+            );
+        }
+        let denied = b"<Error><Code>AccessDenied</Code></Error>";
+        assert!(matches!(
+            parse_list_multipart_uploads(denied).unwrap(),
+            S3Reply::Error(_)
+        ));
+    }
+
+    #[test]
+    fn timestamps_round_trip_and_refuse_other_forms() {
+        let at: S3Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        assert_eq!(at.to_string(), "2026-12-01T00:00:00.000Z");
+        assert_eq!(at.to_string().parse::<S3Timestamp>().unwrap(), at);
+        let json = serde_json::to_string(&at).unwrap();
+        assert_eq!(serde_json::from_str::<S3Timestamp>(&json).unwrap(), at);
+        for bad in [
+            "2026-12-01T00:00:00",
+            "2026-13-01T00:00:00Z",
+            "2026-12-01 00:00:00Z",
+            "26-12-01T00:00:00Z",
+            "2026-12-01T00:00:00.x Z",
+            "",
+        ] {
+            assert!(bad.parse::<S3Timestamp>().is_err(), "{bad}");
+        }
+        assert_eq!(
+            S3Timestamp::from_unix_millis(5_000)
+                .saturating_sub(Duration::from_secs(10))
+                .unix_millis(),
+            0
+        );
     }
 
     #[test]

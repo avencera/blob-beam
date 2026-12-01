@@ -18,12 +18,13 @@ use eyre::{Result, WrapErr, bail};
 const LOCK_ATTEMPTS: usize = 8;
 
 /// Opens `path` for reading and writing (creating it, never truncating it) without following a
-/// symlink, then takes an exclusive `flock` on it
+/// symlink, then takes an exclusive `flock` on it; `holder` names what another holder would be
+/// in the "locked" error (`"download of the same file"`)
 ///
 /// After locking, the path must still name the locked file: a previous holder may have renamed
 /// it into place or removed it between our open and our lock, and locking that inode would let
 /// this run truncate a finished file
-pub(crate) fn open_locked(path: &Path) -> Result<File> {
+pub(crate) fn open_locked(path: &Path, holder: &str) -> Result<File> {
     for _ in 0..LOCK_ATTEMPTS {
         let file = OpenOptions::new()
             .read(true)
@@ -42,10 +43,7 @@ pub(crate) fn open_locked(path: &Path) -> Result<File> {
         if locked != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                bail!(
-                    "{} is locked by another blob-beam download of the same file",
-                    path.display()
-                );
+                bail!("{} is locked by another blob-beam {holder}", path.display());
             }
             return Err(err).wrap_err_with(|| format!("locking {}", path.display()));
         }
@@ -60,7 +58,7 @@ pub(crate) fn open_locked(path: &Path) -> Result<File> {
         }
     }
     bail!(
-        "{} kept being replaced while locking it; is another download writing it?",
+        "{} kept being replaced while locking it; is another blob-beam {holder} running?",
         path.display()
     )
 }
@@ -74,19 +72,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.blob-beam.part");
         std::fs::write(&path, b"keep").unwrap();
-        let first = open_locked(&path).unwrap();
+        let first = open_locked(&path, "test").unwrap();
         // never truncated by opening
         assert_eq!(first.metadata().unwrap().len(), 4);
-        let err = open_locked(&path).unwrap_err();
+        let err = open_locked(&path, "test").unwrap_err();
         assert!(format!("{err:#}").contains("locked"), "{err:#}");
         drop(first);
-        assert!(open_locked(&path).is_ok());
+        assert!(open_locked(&path, "test").is_ok());
 
         let target = dir.path().join("elsewhere");
         std::fs::write(&target, b"precious").unwrap();
         let link = dir.path().join("b.blob-beam.part");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(open_locked(&link).is_err());
+        assert!(open_locked(&link, "test").is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
     }
 }

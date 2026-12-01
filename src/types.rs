@@ -530,7 +530,7 @@ impl FromStr for ByteSize {
     }
 }
 
-/// A duration parsed from `45`, `45s`, `500ms` or `2m`
+/// A duration parsed from `45`, `45s`, `500ms`, `2m`, `24h` or `7d`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurationArg(pub std::time::Duration);
 
@@ -548,6 +548,8 @@ impl FromStr for DurationArg {
             "" | "s" => std::time::Duration::from_secs(value),
             "ms" => std::time::Duration::from_millis(value),
             "m" => std::time::Duration::from_secs(value.saturating_mul(60)),
+            "h" => std::time::Duration::from_secs(value.saturating_mul(3600)),
+            "d" => std::time::Duration::from_secs(value.saturating_mul(86_400)),
             other => bail!("unknown duration unit {other:?} in {text:?}"),
         };
         if duration.is_zero() {
@@ -718,6 +720,9 @@ mod tests {
         assert!("1.5G".parse::<ByteSize>().is_err());
         assert_eq!("45s".parse::<DurationArg>().unwrap().0.as_secs(), 45);
         assert_eq!("250ms".parse::<DurationArg>().unwrap().0.as_millis(), 250);
+        assert_eq!("24h".parse::<DurationArg>().unwrap().0.as_secs(), 86_400);
+        assert_eq!("7d".parse::<DurationArg>().unwrap().0.as_secs(), 604_800);
+        assert!("3w".parse::<DurationArg>().is_err());
         assert!("0".parse::<DurationArg>().is_err());
     }
 }

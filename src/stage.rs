@@ -357,7 +357,7 @@ pub async fn pull_stage(
 /// Writes `data` to a locked `<path>.blob-beam.partial`, syncs it and renames it into place
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = with_suffix(path, PARTIAL_SUFFIX);
-    let mut file = open_locked(&tmp)?;
+    let mut file = open_locked(&tmp, "download of the same file")?;
     file.set_len(0)
         .and_then(|()| file.write_all(data))
         .and_then(|()| file.sync_data())

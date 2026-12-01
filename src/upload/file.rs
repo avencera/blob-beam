@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail, eyre};
+use serde::{Deserialize, Serialize};
 
 use crate::cache::drop_page_cache;
 
@@ -31,7 +32,8 @@ pub struct LocalRange {
 /// Writing through any descriptor moves `mtime` and `ctime`, and `ctime` cannot be set back, so
 /// a file that compares equal has not been written in between (to the timestamp resolution of
 /// the filesystem)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     /// The device
     pub dev: u64,
@@ -66,6 +68,8 @@ impl FileIdentity {
 pub struct UploadSource {
     file: Arc<File>,
     path: PathBuf,
+    canonical: PathBuf,
+    whole: bool,
     offset: u64,
     len: u64,
     identity: FileIdentity,
@@ -91,6 +95,8 @@ impl UploadSource {
             bail!("{} is not a regular file", path.display());
         }
         let identity = FileIdentity::of(&meta);
+        let canonical = std::fs::canonicalize(path)
+            .wrap_err_with(|| format!("resolving {}", path.display()))?;
         let LocalRange { offset, len } = range.unwrap_or(LocalRange {
             offset: 0,
             len: identity.size,
@@ -108,6 +114,8 @@ impl UploadSource {
         Ok(Self {
             file: Arc::new(file),
             path: path.to_path_buf(),
+            canonical,
+            whole: range.is_none(),
             offset,
             len,
             identity,
@@ -117,6 +125,18 @@ impl UploadSource {
     /// The path the file was opened from
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The path with symlinks and `..` resolved when the file was opened; an upload's journal is
+    /// keyed by it, so two spellings of one path resume the same upload
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical
+    }
+
+    /// Whether this is the whole file (opened with [`UploadSource::open`]) rather than a range
+    /// of it; a whole file's journal is found again after the file changes length
+    pub fn is_whole_file(&self) -> bool {
+        self.whole
     }
 
     /// Where the range starts in the file

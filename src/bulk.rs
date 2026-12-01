@@ -313,7 +313,7 @@ pub fn join_parts(
     }
     let partial = with_suffix(dest, PARTIAL_SUFFIX);
     // held until the rename, so two joins of the same file never write one partial
-    let mut out = open_locked(&partial)?;
+    let mut out = open_locked(&partial, "download of the same file")?;
     out.set_len(0)?;
     let mut hasher = verification.digest().map(StreamHasher::like);
     let mut buffer = vec![0u8; JOIN_BUFFER];

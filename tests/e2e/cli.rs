@@ -1,12 +1,14 @@
-//! CLI tests: signed-URL redaction in every output, `pull-stage` / `stage-sign` end to end, and
-//! `put` against the mock S3
+//! CLI tests: signed-URL redaction in every output, `pull-stage` / `stage-sign` end to end,
+//! and `put` (with a killed run resumed) and `uploads list|abort` against the mock S3
 
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 
 use blob_beam::types::Blake3Hex;
 
 use crate::crc64::{crc64nvme, to_header};
-use crate::mock_s3::{MockS3, Op};
+use crate::mock_s3::{Fault as S3Fault, MockS3, Op};
 use crate::server::{Fault, TestServer};
 use crate::stage::{DOMAIN, KEY_PAIR, RUN, fixture, staged_run};
 use crate::support::{CHUNK, data};
@@ -14,28 +16,36 @@ use crate::write::{REGION, credentials};
 
 const SECRET_QUERY: &str = "Policy=eyJTRUNSRVQifQ__&Signature=SECRETSIG-_~abc&Key-Pair-Id=K1&X-Amz-Credential=AKIA%2F20250101%2Fus-east-1&X-Amz-Security-Token=SECRETTOKEN%3D%3D";
 
-/// Runs the binary with a clean AWS/STAGE environment
+/// The binary with a clean AWS/STAGE environment, and upload journals kept out of the
+/// user's own state directory
+fn command(args: &[String], env: &[(&'static str, String)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blob-beam"));
+    command
+        .args(args)
+        .env("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
+        .env("NO_COLOR", "1")
+        .env(
+            "XDG_STATE_HOME",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-state"),
+        );
+    for (name, _) in std::env::vars() {
+        if name.starts_with("AWS_") && name != "AWS_SHARED_CREDENTIALS_FILE"
+            || name.starts_with("STAGE_")
+        {
+            command.env_remove(name);
+        }
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+}
+
+/// Runs the binary to completion
 async fn run(args: Vec<String>, env: Vec<(&'static str, String)>) -> Output {
-    tokio::task::spawn_blocking(move || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_blob-beam"));
-        command
-            .args(&args)
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
-            .env("NO_COLOR", "1");
-        for (name, _) in std::env::vars() {
-            if name.starts_with("AWS_") && name != "AWS_SHARED_CREDENTIALS_FILE"
-                || name.starts_with("STAGE_")
-            {
-                command.env_remove(name);
-            }
-        }
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        command.output().unwrap()
-    })
-    .await
-    .unwrap()
+    tokio::task::spawn_blocking(move || command(&args, &env).output().unwrap())
+        .await
+        .unwrap()
 }
 
 fn text(output: &Output) -> String {
@@ -349,4 +359,310 @@ async fn put_round_trips_with_json() {
     assert!(stderr.contains("nothing was written"), "{stderr}");
     assert!(!text(&output).contains("mock-upload-"), "{}", text(&output));
     assert_eq!(mock.open_uploads(), 0);
+}
+
+fn upload_env() -> Vec<(&'static str, String)> {
+    vec![
+        ("AWS_ACCESS_KEY_ID", "AKIDUPLOAD".to_string()),
+        ("AWS_SECRET_ACCESS_KEY", "UPLOADSECRET".to_string()),
+        ("AWS_SESSION_TOKEN", "UPLOADTOKEN".to_string()),
+    ]
+}
+
+/// The mock S3 endpoint flags, with journals in `state`
+fn s3_flags(mock: &MockS3, state: &Path) -> Vec<String> {
+    [
+        "--endpoint-url",
+        &mock.base(),
+        "--region",
+        REGION,
+        "--path-style",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// `put FILE s3://bucket/KEY` in 5 MiB parts, two at a time
+fn put_args(mock: &MockS3, state: &Path, file: &Path, key: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--connections",
+        "2",
+        "put",
+        file.to_str().unwrap(),
+        &format!("s3://bucket/{key}"),
+        "--provider",
+        "aws",
+        "--part-size",
+        "5MiB",
+        "--memory",
+        "10MiB",
+        "--single-put-max",
+        "1MiB",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(s3_flags(mock, state));
+    args
+}
+
+/// The most acknowledged parts any journal in `state` holds
+fn journaled_parts(state: &Path) -> usize {
+    journals(state)
+        .iter()
+        .map(|journal| journal["stage"]["parts"].as_array().map_or(0, Vec::len))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Journals in `state`, parsed
+fn journals(state: &Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect()
+}
+
+/// Whether every part in `held` (whose replies are held back) has reached the mock
+fn held_arrived(mock: &MockS3, held: &[u16]) -> bool {
+    let seen = mock.part_requests_since(0);
+    held.iter().all(|part| seen.contains_key(part))
+}
+
+/// Starts `put`, waits until `until` holds, then kills it
+async fn put_killed(mock: &MockS3, state: &Path, file: &Path, key: &str, until: impl Fn() -> bool) {
+    let mut child = command(&put_args(mock, state, file, key), &upload_env())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !until() {
+        assert!(child.try_wait().unwrap().is_none(), "put exited early");
+        assert!(std::time::Instant::now() < deadline, "put never got there");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_put_resumes_with_only_the_missing_parts() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let file = dir.path().join("k.bin");
+    let body = data((20 << 20) + 9, 61);
+    std::fs::write(&file, &body).unwrap();
+    // parts 3 and 4 are stored but never answered
+    for part in 3..=4 {
+        mock.fault(
+            Op::UploadPart,
+            Some(part),
+            S3Fault::DelayResponse(Duration::from_secs(120)),
+            1,
+        );
+    }
+    put_killed(&mock, &state, &file, "run/k.bin", || {
+        journaled_parts(&state) >= 2 && held_arrived(&mock, &[3, 4])
+    })
+    .await;
+
+    let mark = mock.mark();
+    let mut args = put_args(&mock, &state, &file, "run/k.bin");
+    args.insert(0, "--json".into());
+    let output = run(args, upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(mock.object("/bucket/run/k.bin").unwrap().data, body);
+    assert_eq!(
+        mock.part_requests_since(mark),
+        [(3, 1), (4, 1), (5, 1)].into()
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["parts_resumed"], 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("resuming"), "{stderr}");
+    assert!(!text(&output).contains("mock-upload-"), "{}", text(&output));
+    assert_eq!(mock.open_uploads(), 0);
+    assert!(std::fs::read_dir(&state).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_blake3_prints_the_objects_blake3() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let file = dir.path().join("b.bin");
+    let body = data((17 << 20) + 3, 62);
+    std::fs::write(&file, &body).unwrap();
+    let expected = blake3::hash(&body).to_hex().to_string();
+
+    let mut args = put_args(&mock, &state, &file, "b.bin");
+    args.push("--blake3".into());
+    let output = run(args.clone(), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains(&format!("BLAKE3 {expected}")),
+        "{}",
+        stdout(&output)
+    );
+    // 8 MiB power-of-two parts, not the 5 MiB asked for
+    assert!(stdout(&output).contains("3 parts"), "{}", stdout(&output));
+
+    args.insert(0, "--json".into());
+    let output = run(args, upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["blake3"], expected.as_str());
+    assert_eq!(report["method"]["part_size"], 8 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_list_and_abort_stay_inside_their_scope() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    let old = mock.open_upload("/bucket/dir/old", two_days_ago);
+    mock.open_upload("/bucket/dir/sub/old", two_days_ago);
+    let recent = mock.open_upload("/bucket/dir/recent", SystemTime::now());
+    let outside = mock.open_upload("/bucket/other/old", two_days_ago);
+    // a killed put leaves an upload its journal will resume
+    let file = dir.path().join("j.bin");
+    let body = data((10 << 20) + 1, 63);
+    std::fs::write(&file, &body).unwrap();
+    mock.fault(
+        Op::UploadPart,
+        Some(2),
+        S3Fault::DelayResponse(Duration::from_secs(120)),
+        1,
+    );
+    put_killed(&mock, &state, &file, "dir/journaled", || {
+        journaled_parts(&state) >= 1 && held_arrived(&mock, &[2])
+    })
+    .await;
+    let journaled = mock.uploads_of("/bucket/dir/journaled");
+    assert_eq!(journaled.len(), 1);
+
+    let uploads = |action: &str, prefix: &str, extra: &[&str]| {
+        let mut args: Vec<String> = vec!["uploads".into(), action.into(), prefix.into()];
+        args.extend(extra.iter().map(|arg| (*arg).to_string()));
+        args.extend(s3_flags(&mock, &state));
+        run(args, upload_env())
+    };
+
+    let output = uploads("list", "s3://bucket/dir/", &[]).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let listed = stdout(&output);
+    for key in ["dir/old", "dir/sub/old", "dir/recent", "dir/journaled"] {
+        assert!(listed.contains(key), "{key}: {listed}");
+    }
+    assert!(!listed.contains("other/old"), "{listed}");
+    assert!(!listed.contains("mock-upload-"), "{listed}");
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.ends_with("dir/journaled  (journaled here)")),
+        "{listed}"
+    );
+    assert!(listed.contains("4 open multipart uploads"), "{listed}");
+
+    let output = uploads("list", "s3://bucket/dir/", &["--show-ids", "--json"]).await;
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["upload"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&old.as_str()), "{rows}");
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["journaled"] == true)
+            .count(),
+        1
+    );
+
+    // never across a whole bucket by age alone
+    let output = uploads("abort", "s3://bucket/", &["--older-than", "1d"]).await;
+    assert!(!output.status.success());
+    assert!(text(&output).contains("needs --key"), "{}", text(&output));
+    let output = uploads("abort", "s3://bucket/dir/", &["--key", "other/old"]).await;
+    assert!(!output.status.success());
+    assert_eq!(mock.open_uploads(), 5);
+
+    let output = uploads("abort", "s3://bucket/dir/", &["--older-than", "1d"]).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(stdout(&output).contains("2 aborted"), "{}", stdout(&output));
+    assert!(mock.uploads_of("/bucket/dir/old").is_empty());
+    assert!(mock.uploads_of("/bucket/dir/sub/old").is_empty());
+    assert_eq!(mock.uploads_of("/bucket/dir/recent"), [recent]);
+    assert_eq!(mock.uploads_of("/bucket/other/old"), [outside]);
+
+    // the journaled upload is kept unless asked for
+    let output = uploads("abort", "s3://bucket/dir/", &[]).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains("1 aborted, 0 already gone, 1 journaled and kept"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(mock.uploads_of("/bucket/dir/recent").is_empty());
+    assert_eq!(mock.uploads_of("/bucket/dir/journaled"), journaled);
+    let output = uploads(
+        "abort",
+        "s3://bucket/dir/",
+        &["--key", "dir/journaled", "--include-journaled"],
+    )
+    .await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(mock.uploads_of("/bucket/dir/journaled").is_empty());
+    assert!(!text(&output).contains("mock-upload-"), "{}", text(&output));
+
+    // the next put finds its upload gone and starts over
+    let output = run(
+        put_args(&mock, &state, &file, "dir/journaled"),
+        upload_env(),
+    )
+    .await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(mock.object("/bucket/dir/journaled").unwrap().data, body);
+    assert_eq!(mock.uploads_of("/bucket/other/old").len(), 1);
+
+    // a put killed while its Create was in flight has no upload ID journaled yet, so every
+    // upload of its key may be its own and is kept
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        S3Fault::DelayResponse(Duration::from_secs(120)),
+        1,
+    );
+    let creates = mock.requests_of(Op::CreateMultipartUpload).len();
+    put_killed(&mock, &state, &file, "dir/creating", || {
+        mock.requests_of(Op::CreateMultipartUpload).len() > creates
+            && journals(&state)
+                .iter()
+                .any(|journal| journal["stage"]["state"] == "creating")
+    })
+    .await;
+    assert_eq!(mock.uploads_of("/bucket/dir/creating").len(), 1);
+    let output = uploads("abort", "s3://bucket/dir/", &[]).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains("0 aborted, 0 already gone, 1 journaled and kept"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(mock.uploads_of("/bucket/dir/creating").len(), 1);
 }
