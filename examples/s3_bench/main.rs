@@ -1,0 +1,126 @@
+//! `s3-bench`: the real-S3 upload benchmark driver (P4), run by `bench/p4-job.sh`
+//!
+//! - `gen` writes the release-shaped input tree and its manifest
+//! - `upload` stages the tree through one `Uploader::upload_plan` in spark-pm's staged format
+//! - `netsample` runs any uploader and samples its TCP connections
+//! - `verify` lists a run's prefix and HEADs its objects against the manifest
+//! - `delete` empties a prefix
+//! - `drop-cache` evicts a tree from the page cache
+//!
+//! Build with `cargo build --release --example s3-bench`; see `bench/README.md`
+
+mod netsample;
+mod remote;
+mod stats;
+mod tree;
+mod upload;
+
+use std::path::PathBuf;
+
+use blob_beam::cache::drop_page_cache;
+use blob_beam::upload::walk_tree;
+use clap::{Parser, Subcommand};
+use eyre::{Result, bail};
+use serde::Serialize;
+
+#[derive(Parser)]
+#[command(
+    name = "s3-bench",
+    about = "blob-beam's real-S3 upload benchmark driver"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Write the release-shaped input tree and its manifest
+    Gen(tree::GenArgs),
+    /// Upload a tree in spark-pm's staged format through one upload plan
+    Upload(upload::UploadArgs),
+    /// Run a command while sampling its TCP connections
+    Netsample(netsample::NetArgs),
+    /// Check a run's objects against the manifest
+    Verify(remote::VerifyArgs),
+    /// Delete every object under a prefix
+    Delete(remote::DeleteArgs),
+    /// Drop every file under a directory from the page cache
+    DropCache {
+        /// The directory
+        dir: PathBuf,
+    },
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn main() -> Result<()> {
+    color_eyre::install()?;
+    match Cli::parse().command {
+        Cmd::Gen(args) => {
+            let manifest = tree::generate(&args)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "files": manifest.files,
+                    "objects": manifest.objects.len(),
+                    "total_bytes": manifest.total_bytes,
+                    "split_bytes": manifest.split_bytes,
+                    "seed": manifest.seed,
+                })
+            );
+        }
+        Cmd::Upload(args) => {
+            let result = runtime()?.block_on(upload::upload(&args))?;
+            print_json(&result)?;
+        }
+        Cmd::Netsample(args) => {
+            let result = netsample::run(&args)?;
+            std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
+            if result.exit_code != Some(0) {
+                bail!("{:?} exited with {:?}", args.command, result.exit_code);
+            }
+        }
+        Cmd::Verify(args) => {
+            let report = runtime()?.block_on(remote::verify(&args))?;
+            if let Some(out) = &args.out {
+                std::fs::write(out, serde_json::to_vec(&report)?)?;
+            }
+            print_json(&report)?;
+            if !report.ok {
+                bail!("{} failed verification", report.prefix);
+            }
+        }
+        Cmd::Delete(args) => {
+            let report = runtime()?.block_on(remote::delete(&args))?;
+            print_json(&report)?;
+            if report.remaining > 0 {
+                bail!(
+                    "{} objects remain under {}",
+                    report.remaining,
+                    report.prefix
+                );
+            }
+        }
+        Cmd::DropCache { dir } => {
+            let files = walk_tree(&dir)?;
+            for file in &files {
+                let handle = std::fs::File::open(&file.path)?;
+                // dirty pages are not dropped, so write them out first
+                handle.sync_all()?;
+                drop_page_cache(&handle, 0, 0);
+            }
+            eprintln!("drop-cache: {} files under {}", files.len(), dir.display());
+        }
+    }
+    Ok(())
+}

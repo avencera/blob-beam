@@ -1,0 +1,293 @@
+//! `netsample`: runs any uploader as a child and samples its TCP connections with `ss`, so the
+//! reference and blob-beam are measured by the same tool-independent counter
+//!
+//! Every period it reads `bytes_acked` of each established connection to `--port` that the
+//! child opened (connections that existed before it started are left out). A connection is
+//! active in a period when its acknowledged bytes grew. Per connection and per peer address it
+//! reports the rate while active, which shows whether some S3 front ends are slower than
+//! others (what an IP-rotating resolver or hedging would fix)
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use eyre::{Result, WrapErr, bail};
+use serde::Serialize;
+
+use crate::stats::{RateStats, StreamStats};
+
+/// `netsample` arguments
+#[derive(Args, Debug)]
+pub struct NetArgs {
+    /// Name of this run in the results
+    #[arg(long)]
+    pub label: String,
+    /// Remote port of the connections to sample
+    #[arg(long, default_value_t = 443)]
+    pub port: u16,
+    /// Sampling period in milliseconds
+    #[arg(long, default_value_t = 250)]
+    pub interval_ms: u64,
+    /// Where the JSON result goes
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Where the child's stdout and stderr go
+    #[arg(long)]
+    pub log: PathBuf,
+    /// The command to run
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
+}
+
+/// One connection's socket line and its acknowledged bytes
+struct Socket {
+    key: String,
+    peer: String,
+    acked: u64,
+}
+
+/// Parses `ss -tinH state established` output: a socket line, then its indented info line
+fn parse_ss(text: &str) -> Vec<Socket> {
+    let mut sockets = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.lines() {
+        if line.starts_with(char::is_whitespace) {
+            if let Some((key, peer)) = current.take() {
+                let acked = line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("bytes_acked:"))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                sockets.push(Socket { key, peer, acked });
+            }
+        } else {
+            // Recv-Q Send-Q Local:Port Peer:Port
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 4 {
+                let peer = fields[3]
+                    .rsplit_once(':')
+                    .map_or(fields[3], |(host, _)| host)
+                    .trim_matches(['[', ']'])
+                    .to_string();
+                current = Some((format!("{} {}", fields[2], fields[3]), peer));
+            }
+        }
+    }
+    sockets
+}
+
+fn snapshot(port: u16) -> Result<Vec<Socket>> {
+    let filter = format!("( dport = :{port} )");
+    let output = Command::new("ss")
+        .args(["-tinH", "state", "established", &filter])
+        .output()
+        .wrap_err("running ss")?;
+    if !output.status.success() {
+        bail!("ss failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(parse_ss(&String::from_utf8_lossy(&output.stdout)))
+}
+
+#[derive(Default)]
+struct Conn {
+    peer: String,
+    bytes: u64,
+    active_periods: u64,
+}
+
+/// One peer address's share of the run
+#[derive(Debug, Serialize)]
+pub struct PeerStats {
+    peer: String,
+    connections: usize,
+    bytes: u64,
+    /// Bytes over the periods its connections were active, per connection
+    mb_per_sec_active: f64,
+}
+
+/// What `netsample` measured
+#[derive(Debug, Serialize)]
+pub struct NetResult {
+    label: String,
+    command: Vec<String>,
+    pub exit_code: Option<i32>,
+    wall_secs: f64,
+    interval_ms: u64,
+    /// Bytes acknowledged on the child's connections
+    bytes_acked: u64,
+    gb_per_sec: f64,
+    /// Connections the child opened
+    connections: usize,
+    /// Distinct peer addresses
+    peers: usize,
+    /// Connections whose acknowledged bytes grew, every sample
+    active_streams: StreamStats,
+    /// Established connections of the child, every sample
+    established: StreamStats,
+    /// MB/s of each connection that moved at least 8 MiB, over its active periods
+    per_connection_mb_per_sec: RateStats,
+    /// MB/s per connection of each peer address that moved at least 64 MiB
+    per_peer_mb_per_sec: RateStats,
+    /// The busiest peers
+    top_peers: Vec<PeerStats>,
+    /// Log lines mentioning a retry
+    retry_lines: usize,
+    /// Log lines mentioning `503` or `SlowDown`
+    slowdown_lines: usize,
+    /// `[ms, established, active, bytes acked in the period]`
+    timeline: Vec<(u64, usize, usize, u64)>,
+}
+
+/// Runs the command, sampling until it exits
+pub fn run(args: &NetArgs) -> Result<NetResult> {
+    let before: HashSet<String> = snapshot(args.port)?.into_iter().map(|s| s.key).collect();
+    let log =
+        File::create(&args.log).wrap_err_with(|| format!("creating {}", args.log.display()))?;
+    let started = Instant::now();
+    let mut child = Command::new(&args.command[0])
+        .args(&args.command[1..])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
+        .wrap_err_with(|| format!("starting {:?}", args.command))?;
+    let period = Duration::from_millis(args.interval_ms.max(10));
+    let mut conns: HashMap<String, Conn> = HashMap::new();
+    let mut last: HashMap<String, u64> = HashMap::new();
+    let mut timeline = Vec::new();
+    let mut beat = (Instant::now(), 0u64);
+    let mut total = 0u64;
+    let status = loop {
+        let tick = Instant::now();
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let mut active = 0;
+        let mut established = 0;
+        let mut moved = 0;
+        for socket in snapshot(args.port)? {
+            if before.contains(&socket.key) {
+                continue;
+            }
+            established += 1;
+            let delta = socket
+                .acked
+                .saturating_sub(last.get(&socket.key).copied().unwrap_or(0));
+            last.insert(socket.key.clone(), socket.acked);
+            let conn = conns.entry(socket.key).or_default();
+            conn.peer = socket.peer;
+            if delta > 0 {
+                active += 1;
+                moved += delta;
+                conn.bytes += delta;
+                conn.active_periods += 1;
+            }
+        }
+        total += moved;
+        timeline.push((
+            started.elapsed().as_millis() as u64,
+            established,
+            active,
+            moved,
+        ));
+        if beat.0.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "netsample {}: {:.0}s {active} active of {established} connections, {:.2} GB/s, {:.1} GiB acked",
+                args.label,
+                started.elapsed().as_secs_f64(),
+                (total - beat.1) as f64 / 1e9 / beat.0.elapsed().as_secs_f64(),
+                total as f64 / (1u64 << 30) as f64,
+            );
+            beat = (Instant::now(), total);
+        }
+        std::thread::sleep(period.saturating_sub(tick.elapsed()));
+    };
+    let wall_secs = started.elapsed().as_secs_f64();
+
+    let period_secs = period.as_secs_f64();
+    let per_connection: Vec<f64> = conns
+        .values()
+        .filter(|conn| conn.bytes >= 8 << 20 && conn.active_periods > 0)
+        .map(|conn| conn.bytes as f64 / 1e6 / (conn.active_periods as f64 * period_secs))
+        .collect();
+    let mut peers: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+    for conn in conns.values() {
+        let entry = peers.entry(&conn.peer).or_default();
+        entry.0 += 1;
+        entry.1 += conn.bytes;
+        entry.2 += conn.active_periods;
+    }
+    let mut peer_stats: Vec<PeerStats> = peers
+        .iter()
+        .map(|(peer, &(connections, bytes, periods))| PeerStats {
+            peer: (*peer).to_string(),
+            connections,
+            bytes,
+            mb_per_sec_active: if periods > 0 {
+                bytes as f64 / 1e6 / (periods as f64 * period_secs)
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    let per_peer: Vec<f64> = peer_stats
+        .iter()
+        .filter(|peer| peer.bytes >= 64 << 20)
+        .map(|peer| peer.mb_per_sec_active)
+        .collect();
+    peer_stats.sort_by_key(|peer| std::cmp::Reverse(peer.bytes));
+    peer_stats.truncate(20);
+
+    let (mut retry_lines, mut slowdown_lines) = (0, 0);
+    for line in BufReader::new(File::open(&args.log)?).lines() {
+        let line = line.unwrap_or_default();
+        if line.to_ascii_lowercase().contains("retry") {
+            retry_lines += 1;
+        }
+        if line.contains("503") || line.contains("SlowDown") {
+            slowdown_lines += 1;
+        }
+    }
+    let active: Vec<usize> = timeline.iter().map(|s| s.2).collect();
+    let established: Vec<usize> = timeline.iter().map(|s| s.1).collect();
+    Ok(NetResult {
+        label: args.label.clone(),
+        command: args.command.clone(),
+        exit_code: status.code(),
+        wall_secs,
+        interval_ms: args.interval_ms,
+        bytes_acked: total,
+        gb_per_sec: total as f64 / 1e9 / wall_secs,
+        connections: conns.len(),
+        peers: peers.len(),
+        active_streams: StreamStats::of(&active),
+        established: StreamStats::of(&established),
+        per_connection_mb_per_sec: RateStats::of(&per_connection),
+        per_peer_mb_per_sec: RateStats::of(&per_peer),
+        top_peers: peer_stats,
+        retry_lines,
+        slowdown_lines,
+        timeline,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_socket_and_info_lines() {
+        let text = "0      0     10.0.0.5:51826    52.216.1.2:443\n\t cubic wscale:8,10 bytes_sent:2268 bytes_acked:2269 bytes_received:4275\n0 1234 10.0.0.5:60076 [2600:1f18::1]:443\n\t cubic bytes_acked:697265 delivered:510\n";
+        let sockets = parse_ss(text);
+        assert_eq!(sockets.len(), 2);
+        assert_eq!(sockets[0].peer, "52.216.1.2");
+        assert_eq!(sockets[0].acked, 2269);
+        assert_eq!(sockets[1].peer, "2600:1f18::1");
+        assert_eq!(sockets[1].acked, 697_265);
+        assert_eq!(sockets[1].key, "10.0.0.5:60076 [2600:1f18::1]:443");
+    }
+}

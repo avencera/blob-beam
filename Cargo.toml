@@ -13,6 +13,7 @@ exclude = [
     "/.github/",
     "/.gitignore",
     "/justfile",
+    "/bench/",
     "/_scratch/",
     "/tests/fixtures/sigv4-put-vector.py",
 ]
@@ -34,6 +35,13 @@ http2 = ["reqwest/http2"]
 name = "blob-beam"
 path = "src/main.rs"
 required-features = ["cli"]
+
+# the real-S3 upload benchmark driver (bench/README.md); its unit tests run with `cargo test`
+[[example]]
+name = "s3-bench"
+path = "examples/s3_bench/main.rs"
+required-features = ["cli"]
+test = true
 
 [dependencies]
 base64 = "0.22"
