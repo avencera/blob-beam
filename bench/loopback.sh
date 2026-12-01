@@ -23,6 +23,8 @@
 #   OUT         JSON lines output                 [$DATA_DIR/results.jsonl]
 #   LABEL       a tag stored with every result    [local]
 #   PERF        set to 1 to wrap blob-beam runs in `perf record -g` (one profile per cell)
+#   STAT        set to 0 to skip counting retired instructions with `perf stat` [1 when perf
+#               is installed]; instruction counts do not move when other work shares the CPU
 set -euo pipefail
 
 SIZES=${SIZES:-"104857600 1073741824"}
@@ -37,6 +39,7 @@ DATA_DIR=${DATA_DIR:-target/bench-data}
 OUT=${OUT:-$DATA_DIR/results.jsonl}
 LABEL=${LABEL:-local}
 PERF=${PERF:-0}
+STAT=${STAT:-$(command -v perf >/dev/null && echo 1 || echo 0)}
 read -r -a BB_ARGS_ARR <<<"${BB_ARGS:-}"
 read -r -a BB_GET_ARR <<<"${BB_GET_ARGS:-}"
 read -r -a BB_PUT_ARR <<<"${BB_PUT_ARGS:-}"
@@ -100,14 +103,27 @@ timed() {
 }
 
 declare -A results
+# retired instructions in billions, user and kernel, from the last `perf stat` (0 without one)
+instructions() {
+    local kind=$1
+    [[ -s $DATA_DIR/stat.txt ]] || {
+        echo 0
+        return
+    }
+    awk -F, -v kind="instructions/$kind" '$3 ~ kind && $1 ~ /^[0-9]+$/ { n += $1 } END { printf "%.3f", n / 1e9 }' "$DATA_DIR/stat.txt"
+}
+
 record() {
     local tool=$1 op=$2 size=$3 rep=$4 elapsed=$5 rss_kb=$6 cpu=$7 user=$8 sys=$9 ok=${10} sync_secs=${11}
-    local mbps gbps
+    local mbps gbps insn_u insn_k
+    insn_u=$(instructions u)
+    insn_k=$(instructions k)
     mbps=$(awk -v s="$size" -v t="$elapsed" 'BEGIN { printf "%.1f", (t > 0 ? s / 1e6 / t : 0) }')
     gbps=$(awk -v s="$size" -v t="$elapsed" 'BEGIN { printf "%.2f", (t > 0 ? s * 8 / 1e9 / t : 0) }')
-    printf '{"label":"%s","tool":"%s","op":"%s","size":%s,"rep":%s,"ttfb_ms":%s,"conn_mbps":%s,"elapsed_secs":%s,"mb_per_sec":%s,"gbps":%s,"peak_rss_mb":%s,"cpu_pct":%s,"user_secs":%s,"sys_secs":%s,"sync_secs":%s,"ok":%s}\n' \
+    printf '{"label":"%s","tool":"%s","op":"%s","size":%s,"rep":%s,"ttfb_ms":%s,"conn_mbps":%s,"elapsed_secs":%s,"mb_per_sec":%s,"gbps":%s,"peak_rss_mb":%s,"cpu_pct":%s,"user_secs":%s,"sys_secs":%s,"sync_secs":%s,"insn_user_g":%s,"insn_kernel_g":%s,"ok":%s}\n' \
         "$LABEL" "$tool" "$op" "$size" "$rep" "$TTFB_MS" "$CONN_MBPS" "$elapsed" "$mbps" "$gbps" \
-        "$(awk -v k="$rss_kb" 'BEGIN { printf "%.0f", k / 1024 }')" "${cpu:-0}" "$user" "$sys" "$sync_secs" "$ok" >>"$OUT"
+        "$(awk -v k="$rss_kb" 'BEGIN { printf "%.0f", k / 1024 }')" "${cpu:-0}" "$user" "$sys" "$sync_secs" \
+        "$insn_u" "$insn_k" "$ok" >>"$OUT"
     results["$tool|$op|$size"]+="$elapsed:$mbps:$cpu:$(awk -v k="$rss_kb" 'BEGIN { printf "%.0f", k / 1024 }'):$ok "
 }
 
@@ -115,8 +131,11 @@ run_one() {
     local tool=$1 op=$2 size=$3 rep=$4 src dest key elapsed rss cpu user sys status ok=true sync_secs=0
     src=$(source_file "$size")
     local perf=()
+    rm -f "$DATA_DIR/stat.txt"
     if [[ $PERF == 1 && $tool == blob-beam && $rep == 1 ]]; then
         perf=(perf record -g -o "$DATA_DIR/perf-$op-$size.data" --)
+    elif [[ $STAT == 1 ]]; then
+        perf=(perf stat "-x," -e "instructions:u,instructions:k" -o "$DATA_DIR/stat.txt" --)
     fi
     if [[ $op == get ]]; then
         dest="$DATA_DIR/dl-$tool-$size"
@@ -127,7 +146,7 @@ run_one() {
                 read -r elapsed rss cpu user sys status < <(timed "${perf[@]}" "$BB" get "s3://bench/synth-$size" "$dest" \
                     --endpoint-url "$endpoint" --quiet "${BB_ARGS_ARR[@]}" "${BB_GET_ARR[@]}") ;;
             s5cmd)
-                read -r elapsed rss cpu user sys status < <(timed s5cmd --endpoint-url "$endpoint" \
+                read -r elapsed rss cpu user sys status < <(timed "${perf[@]}" s5cmd --endpoint-url "$endpoint" \
                     cp "${S5_ARGS_ARR[@]}" "s3://bench/synth-$size" "$dest") ;;
         esac
         sync_secs=$( { /usr/bin/time -f '%e' sync -f "$dest" ; } 2>&1 | tail -1)
@@ -145,7 +164,7 @@ run_one() {
                     --endpoint-url "$endpoint" --provider aws --quiet --state-dir "$DATA_DIR/state" \
                     "${BB_ARGS_ARR[@]}" "${BB_PUT_ARR[@]}") ;;
             s5cmd)
-                read -r elapsed rss cpu user sys status < <(timed s5cmd --endpoint-url "$endpoint" \
+                read -r elapsed rss cpu user sys status < <(timed "${perf[@]}" s5cmd --endpoint-url "$endpoint" \
                     cp "${S5_ARGS_ARR[@]}" "$src" "s3://bench/$key") ;;
         esac
         local crc
