@@ -35,7 +35,8 @@ pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
 /// live in [`TransportConfig`]
 #[derive(Clone, Copy, Debug)]
 pub struct FetchConfig {
-    /// Range workers per file
+    /// Range workers per file (64 by default: one S3 connection moves about 100 MB/s, so it
+    /// takes about that many to fill a 25 Gbit/s link)
     pub concurrency: NonZeroUsize,
     /// The largest range one request covers
     pub chunk_size: NonZeroU64,
@@ -54,7 +55,7 @@ pub struct FetchConfig {
 impl Default for FetchConfig {
     fn default() -> Self {
         Self {
-            concurrency: NonZeroUsize::new(16).expect("non-zero"),
+            concurrency: NonZeroUsize::new(64).expect("non-zero"),
             chunk_size: NonZeroU64::new(16 << 20).expect("non-zero"),
             min_parallel_size: 4 << 20,
             retry: RetryPolicy::default(),
@@ -1371,10 +1372,10 @@ mod tests {
         let config = FetchConfig::default();
         assert_eq!(config.chunk_size_for(0), 1);
         assert_eq!(config.chunk_size_for(4 << 20), 4 << 20);
-        // 20 MiB over 16 workers: ceil = 1.25 MiB, floored at 2 MiB
+        // 20 MiB over 64 workers: ceil = 320 KiB, floored at 2 MiB
         assert_eq!(config.chunk_size_for(20 << 20), 2 << 20);
-        // 128 MiB over 16 workers: 8 MiB chunks
-        assert_eq!(config.chunk_size_for(128 << 20), 8 << 20);
+        // 512 MiB over 64 workers: 8 MiB chunks
+        assert_eq!(config.chunk_size_for(512 << 20), 8 << 20);
         assert_eq!(config.chunk_size_for(1 << 30), 16 << 20);
         let plan = ChunkPlan {
             total: 10,

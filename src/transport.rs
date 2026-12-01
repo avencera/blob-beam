@@ -38,7 +38,7 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
-            connections: NonZeroUsize::new(16).expect("non-zero"),
+            connections: NonZeroUsize::new(64).expect("non-zero"),
             stall_timeout: Duration::from_secs(45),
             http2: false,
         }

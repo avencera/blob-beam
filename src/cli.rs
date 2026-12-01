@@ -63,7 +63,7 @@ pub struct Cli {
 #[derive(Args)]
 struct EngineArgs {
     /// Range workers per file
-    #[arg(long, global = true, default_value = "16")]
+    #[arg(long, global = true, default_value = "64")]
     concurrency: NonZeroUsize,
     /// Requests in flight across all files [default: max(concurrency, 32)]
     #[arg(long, global = true)]

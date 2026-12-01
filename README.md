@@ -170,7 +170,7 @@ fn main() -> blob_beam::cli::Result<()> {
    `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB).
    A file smaller than `concurrency × chunk` uses smaller chunks
    (`max(2 MiB, size / concurrency)`) so it still parallelizes.
-4. **Fetch.** `--concurrency` workers (16) pull chunks from a shared queue, each over its own
+4. **Fetch.** `--concurrency` workers (64) pull chunks from a shared queue, each over its own
    HTTP/1.1 connection; `--http2` turns that off.
    - Every request holds a permit from the global `--connections` budget, which defaults to
      `max(concurrency, 32)` and is shared across all files.
