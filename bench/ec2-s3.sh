@@ -36,7 +36,9 @@
 #
 # Output: a markdown table on stdout and in $OUT_DIR/summary.md, one JSON object per run in
 # $OUT_DIR/results.jsonl (mb_per_sec, gbps, elapsed_secs, peak_rss_mb, cpu_pct, ...), and the
-# medians in $OUT_DIR/summary.json
+# medians in $OUT_DIR/summary.json. Gets also report the time to fsync the downloaded file
+# afterwards (sync_secs, durable_mb_per_sec): blob-beam syncs before it finishes, the others
+# leave dirty pages behind
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -137,7 +139,7 @@ install_tools() {
     if ! command -v unzip >/dev/null || ! command -v curl >/dev/null; then
         as_root apt-get update -qq && as_root apt-get install -y -qq unzip curl >/dev/null
     fi
-    if [[ " $TOOLS " == *" aws-"* || $VERIFY_PUT == 1 ]] && ! aws --version 2>/dev/null | grep -q 'aws-cli/2'; then
+    if [[ " $TOOLS " == *" aws-"* ]] && ! aws --version 2>/dev/null | grep -q 'aws-cli/2'; then
         say "installing the AWS CLI v2"
         curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$arch.zip" -o "$tmp/awscli.zip"
         unzip -q "$tmp/awscli.zip" -d "$tmp"
@@ -148,7 +150,8 @@ install_tools() {
             export PATH=$HOME/.local/bin:$PATH
         fi
     fi
-    if [[ " $TOOLS " == *" s5cmd "* ]] && ! command -v s5cmd >/dev/null; then
+    # s5cmd also deletes the test objects when the AWS CLI is not installed
+    if ! command -v s5cmd >/dev/null && { [[ " $TOOLS " == *" s5cmd "* ]] || ! command -v aws >/dev/null; }; then
         say "installing s5cmd"
         local s5arch=64bit
         [[ $arch == aarch64 ]] && s5arch=arm64
@@ -221,6 +224,17 @@ mkdir -p "$aws_dir"
 aws_env=(env "AWS_CONFIG_FILE=$aws_dir/config" AWS_SHARED_CREDENTIALS_FILE=/dev/null)
 aws_cli() { "${aws_env[@]}" aws "$@"; }
 
+# deletes one test object, with whichever client is installed
+delete_key() {
+    if command -v aws >/dev/null; then
+        aws_cli --profile classic "${endpoint_args[@]}" s3api delete-object --bucket "$bucket" --key "$1" >/dev/null 2>&1
+    else
+        s5cmd "${endpoint_args[@]}" rm "s3://$bucket/$1" >/dev/null 2>&1
+    fi
+}
+command -v aws >/dev/null || command -v s5cmd >/dev/null ||
+    die "deleting the test objects needs the AWS CLI or s5cmd (run with INSTALL=1)"
+
 keys_file=$work/uploaded-keys
 : >"$keys_file"
 cleanup() {
@@ -228,27 +242,26 @@ cleanup() {
     if [[ -s $keys_file ]]; then
         say "deleting $(wc -l <"$keys_file") test objects under s3://$bucket/$prefix/"
         while read -r key; do
-            aws_cli --profile classic "${endpoint_args[@]}" s3api delete-object --bucket "$bucket" --key "$key" >/dev/null 2>&1 ||
-                say "could not delete s3://$bucket/$key"
+            delete_key "$key" || say "could not delete s3://$bucket/$key"
         done <"$keys_file"
     fi
-    # multipart uploads a killed run left open under the run prefix
-    aws_cli --profile classic "${endpoint_args[@]}" s3api list-multipart-uploads --bucket "$bucket" --prefix "$prefix/" \
-        --query 'Uploads[].[Key,UploadId]' --output text 2>/dev/null |
-        while read -r key upload; do
-            [[ -n $upload && $key != None ]] || continue
-            aws_cli --profile classic "${endpoint_args[@]}" s3api abort-multipart-upload --bucket "$bucket" --key "$key" \
-                --upload-id "$upload" >/dev/null 2>&1 || true
-        done
+    # multipart uploads a killed run left open under the run prefix (by any tool); an empty
+    # journal directory, so blob-beam skips none of them as resumable
+    mkdir -p "$work/no-journals"
+    "$BB" uploads abort "s3://$bucket/$prefix/" --state-dir "$work/no-journals" --quiet \
+        "${endpoint_args[@]}" >/dev/null 2>&1 || say "could not abort open uploads under s3://$bucket/$prefix/"
     rm -rf "$work"
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# a container can have root yet no write access to drop_caches, so try it once
+can_drop=0
+can_root && sync && echo 3 | as_root tee /proc/sys/vm/drop_caches >/dev/null 2>&1 && can_drop=1
 drop_caches() {
     sync
-    if can_root; then
+    if [[ $can_drop == 1 ]]; then
         echo 3 | as_root tee /proc/sys/vm/drop_caches >/dev/null
     fi
 }
@@ -344,15 +357,26 @@ run_put() {
 results=$OUT_DIR/results.jsonl
 : >"$results"
 declare -A cells
+# seconds to fsync a downloaded file: blob-beam syncs before it renames the file into place,
+# while the other tools leave dirty pages behind, so a fair get time includes this
+sync_time() {
+    local start end
+    start=$(date +%s%N)
+    sync "$1"
+    end=$(date +%s%N)
+    awk -v ns=$((end - start)) 'BEGIN { printf "%.4f", ns / 1e9 }'
+}
+
 record() {
-    local tool=$1 op=$2 size=$3 rep=$4 elapsed=$5 rss_kb=$6 cpu=$7 user=$8 sys=$9 ok=${10}
-    local line
+    local tool=$1 op=$2 size=$3 rep=$4 elapsed=$5 rss_kb=$6 cpu=$7 user=$8 sys=$9 ok=${10} sync_secs=${11}
+    local line durable
+    durable=$(awk -v t="$elapsed" -v s="$sync_secs" 'BEGIN { printf "%.4f", t + s }')
     line=$(awk -v tool="$tool" -v op="$op" -v size="$size" -v rep="$rep" -v t="$elapsed" -v rss="$rss_kb" \
-        -v cpu="${cpu:-0}" -v user="$user" -v sys="$sys" -v ok="$ok" -v run="$run_id" 'BEGIN {
-        printf "{\"run\":\"%s\",\"tool\":\"%s\",\"op\":\"%s\",\"size\":%s,\"rep\":%s,\"elapsed_secs\":%s,\"mb_per_sec\":%.1f,\"gbps\":%.3f,\"peak_rss_mb\":%.0f,\"cpu_pct\":%s,\"user_secs\":%s,\"sys_secs\":%s,\"ok\":%s}\n",
-            run, tool, op, size, rep, t, (t > 0 ? size / 1e6 / t : 0), (t > 0 ? size * 8 / 1e9 / t : 0), rss / 1024, cpu, user, sys, ok }')
+        -v cpu="${cpu:-0}" -v user="$user" -v sys="$sys" -v ok="$ok" -v run="$run_id" -v sync="$sync_secs" -v d="$durable" 'BEGIN {
+        printf "{\"run\":\"%s\",\"tool\":\"%s\",\"op\":\"%s\",\"size\":%s,\"rep\":%s,\"elapsed_secs\":%s,\"mb_per_sec\":%.1f,\"gbps\":%.3f,\"sync_secs\":%s,\"durable_mb_per_sec\":%.1f,\"peak_rss_mb\":%.0f,\"cpu_pct\":%s,\"user_secs\":%s,\"sys_secs\":%s,\"ok\":%s}\n",
+            run, tool, op, size, rep, t, (t > 0 ? size / 1e6 / t : 0), (t > 0 ? size * 8 / 1e9 / t : 0), sync, (d > 0 ? size / 1e6 / d : 0), rss / 1024, cpu, user, sys, ok }')
     echo "$line" >>"$results"
-    cells["$tool|$op|$size"]+="$elapsed:$cpu:$((rss_kb / 1024)):$ok "
+    cells["$tool|$op|$size"]+="$elapsed:$cpu:$((rss_kb / 1024)):$ok:$durable "
 }
 
 {
@@ -363,7 +387,7 @@ record() {
     echo "- kernel: $(uname -r); scratch: $(findmnt -no SOURCE,FSTYPE --target "$SCRATCH" | tr -s ' ')"
     echo "- region: $AWS_REGION; target: s3://$bucket/$prefix/ ${ENDPOINT_URL:+(endpoint $ENDPOINT_URL)}"
     echo "- blob-beam: $("$BB" --version 2>/dev/null) ($(cd "$repo" && git rev-parse --short HEAD 2>/dev/null || echo unknown)); aws: $(aws --version 2>/dev/null | cut -d' ' -f1); s5cmd: $(s5cmd version 2>/dev/null || echo none)"
-    echo "- page cache: $(can_root && echo 'dropped before every run' || echo 'not droppable (no root); sources evicted per file')"
+    echo "- page cache: $([[ $can_drop == 1 ]] && echo 'dropped before every run' || echo 'not droppable (no root, or a container); sources evicted per file')"
 } | tee "$OUT_DIR/summary.md" >&2
 
 for size in $SIZES; do
@@ -373,6 +397,7 @@ for size in $SIZES; do
         for rep in $(seq "$REPS"); do
             for tool in $TOOLS; do
                 ok=true
+                sync_secs=0
                 if [[ $op == put ]]; then
                     key=$prefix/put-$tool-$size-$rep
                     echo "$key" >>"$keys_file"
@@ -388,17 +413,18 @@ for size in $SIZES; do
                         rm -f "$work/verify"
                     fi
                     # each tool leaves its object behind only until the next cell
-                    aws_cli --profile classic "${endpoint_args[@]}" s3api delete-object --bucket "$bucket" --key "$key" >/dev/null 2>&1 || true
+                    delete_key "$key" || true
                 else
                     read -r elapsed rss cpu user sys status < <(run_get "$tool" "$size")
+                    [[ -f $work/dl ]] && sync_secs=$(sync_time "$work/dl")
                     if [[ $status != 0 || $(digest "$work/dl") != "${src_digest[$size]}" ]]; then
                         ok=false
                     fi
                     rm -f "$work/dl"
                 fi
                 [[ $ok == true ]] || say "FAILED $tool $op $size rep $rep (exit $status): $(tail -2 "$work/cmd.err" | tr '\n' ' ')"
-                record "$tool" "$op" "$size" "$rep" "$elapsed" "$rss" "$cpu" "$user" "$sys" "$ok"
-                say "$tool $op $size rep $rep: ${elapsed}s ok=$ok"
+                record "$tool" "$op" "$size" "$rep" "$elapsed" "$rss" "$cpu" "$user" "$sys" "$ok" "$sync_secs"
+                say "$tool $op $size rep $rep: ${elapsed}s (+${sync_secs}s sync) ok=$ok"
             done
         done
     done
@@ -411,8 +437,8 @@ field() { tr ' ' '\n' <<<"$1" | grep -v '^$' | cut -d: -f"$2" | median; }
 
 {
     echo
-    echo "| op | size | tool | secs (median of $REPS) | MB/s | Gbit/s | CPU % | peak RSS MB | ok |"
-    echo "|---|---|---|---|---|---|---|---|---|"
+    echo "| op | size | tool | secs (median of $REPS) | MB/s | Gbit/s | secs incl. sync | MB/s incl. sync | CPU % | peak RSS MB | ok |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|"
 } | tee -a "$OUT_DIR/summary.md"
 echo "[" >"$OUT_DIR/summary.json"
 first=1
@@ -424,14 +450,16 @@ for op in $OPS; do
             secs=$(field "$cell" 1)
             cpu=$(field "$cell" 2)
             rss=$(field "$cell" 3)
+            durable=$(field "$cell" 5)
             ok=$([[ $cell == *false* ]] && echo false || echo true)
-            read -r mbps gbps < <(awk -v s="$size" -v t="$secs" 'BEGIN { printf "%.1f %.3f\n", (t > 0 ? s / 1e6 / t : 0), (t > 0 ? s * 8 / 1e9 / t : 0) }')
-            echo "| $op | $(awk -v s="$size" 'BEGIN { printf (s >= 1073741824 ? "%g GiB" : "%g MiB"), (s >= 1073741824 ? s / 1073741824 : s / 1048576) }') | $tool | $secs | $mbps | $gbps | $cpu | $rss | $ok |" |
+            read -r mbps gbps durable_mbps < <(awk -v s="$size" -v t="$secs" -v d="$durable" \
+                'BEGIN { printf "%.1f %.3f %.1f\n", (t > 0 ? s / 1e6 / t : 0), (t > 0 ? s * 8 / 1e9 / t : 0), (d > 0 ? s / 1e6 / d : 0) }')
+            echo "| $op | $(awk -v s="$size" 'BEGIN { printf (s >= 1073741824 ? "%g GiB" : "%g MiB"), (s >= 1073741824 ? s / 1073741824 : s / 1048576) }') | $tool | $secs | $mbps | $gbps | $durable | $durable_mbps | $cpu | $rss | $ok |" |
                 tee -a "$OUT_DIR/summary.md"
             ((first)) || echo "," >>"$OUT_DIR/summary.json"
             first=0
-            printf '{"op":"%s","size":%s,"tool":"%s","elapsed_secs":%s,"mb_per_sec":%s,"gbps":%s,"cpu_pct":%s,"peak_rss_mb":%s,"ok":%s}' \
-                "$op" "$size" "$tool" "$secs" "$mbps" "$gbps" "$cpu" "$rss" "$ok" >>"$OUT_DIR/summary.json"
+            printf '{"op":"%s","size":%s,"tool":"%s","elapsed_secs":%s,"mb_per_sec":%s,"gbps":%s,"durable_secs":%s,"durable_mb_per_sec":%s,"cpu_pct":%s,"peak_rss_mb":%s,"ok":%s}' \
+                "$op" "$size" "$tool" "$secs" "$mbps" "$gbps" "$durable" "$durable_mbps" "$cpu" "$rss" "$ok" >>"$OUT_DIR/summary.json"
         done
     done
 done

@@ -275,7 +275,7 @@ async fn handle(
             read(&parts.method, &path, &parts.headers, &state, limits).await
         }
         Method::PUT => match receive(body, &parts.headers, &state, limits).await {
-            Err(response) => response,
+            Err(response) => *response,
             Ok(stored) => {
                 if let (Some(number), Some(id)) = (query.get("partNumber"), query.get("uploadId")) {
                     let Ok(number) = number.parse::<u32>() else {
@@ -329,6 +329,32 @@ async fn handle(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>bench</Bucket><Key>{key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
                 ),
             )
+        }
+        Method::POST if query.contains_key("delete") => {
+            // DeleteObjects (what `s5cmd rm` sends): every listed key under this bucket goes
+            match body.collect().await {
+                Err(_) => s3_error(StatusCode::BAD_REQUEST, "IncompleteBody", "body"),
+                Ok(body) => {
+                    let text = String::from_utf8_lossy(&body.to_bytes()).into_owned();
+                    let bucket = path.trim_end_matches('/');
+                    let mut deleted = String::new();
+                    let mut objects = state.objects.lock().expect("lock");
+                    for key in text
+                        .split("<Key>")
+                        .skip(1)
+                        .filter_map(|rest| rest.split("</Key>").next())
+                    {
+                        objects.remove(&format!("{bucket}/{key}"));
+                        deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                    }
+                    full(
+                        StatusCode::OK,
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
+                        ),
+                    )
+                }
+            }
         }
         Method::POST if query.contains_key("uploadId") => {
             let body = body.collect().await.map(|body| body.to_bytes());
@@ -469,7 +495,7 @@ async fn receive(
     headers: &HeaderMap,
     state: &Arc<State>,
     limits: Limits,
-) -> Result<Stored, Response<ResponseBody>> {
+) -> Result<Stored, Box<Response<ResponseBody>>> {
     let mut crc: Option<Crc64Nvme> = None;
     let mut size = 0u64;
     let mut pacer = Pacer::new(limits.rate);
@@ -497,23 +523,27 @@ async fn receive(
     if let Some(length) = header(headers, "content-length").and_then(|v| v.parse::<u64>().ok())
         && length != size
     {
-        return Err(s3_error(
+        return Err(Box::new(s3_error(
             StatusCode::BAD_REQUEST,
             "IncompleteBody",
             "length",
-        ));
+        )));
     }
     let sent = header(headers, "x-amz-checksum-crc64nvme");
     if let Some(sent) = sent {
         let Ok(sent) = Crc64Nvme::from_base64(sent) else {
-            return Err(s3_error(StatusCode::BAD_REQUEST, "InvalidDigest", "crc"));
+            return Err(Box::new(s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidDigest",
+                "crc",
+            )));
         };
         if sent != crc {
-            return Err(s3_error(
+            return Err(Box::new(s3_error(
                 StatusCode::BAD_REQUEST,
                 "BadDigest",
                 "the CRC64NVME you specified did not match the calculated checksum",
-            ));
+            )));
         }
     }
     Ok(Stored {
