@@ -1,12 +1,17 @@
 # blob-beam
 
-A resumable, parallel blob downloader, as a Rust library and the `blob-beam` CLI. Sources:
+Resumable, parallel blob downloads and checksummed S3 uploads, as a Rust library and the
+`blob-beam` CLI. Downloads come from:
 
 - AWS S3 (`s3://`)
 - S3-compatible stores: Cloudflare R2, Backblaze B2, MinIO, Wasabi, Tigris and GCS S3 interop
 - CloudFront signed URLs, including cloudlease BLAKE3 staging runs
 - GCS (`gs://`)
 - Plain or presigned HTTPS
+
+Uploads (`put`) send one local file, or a byte range of one, to one S3 or S3-compatible object,
+with CRC-64/NVME checked end to end on AWS and conditional writes (`--if-absent`,
+`--if-match`).
 
 It has no AWS SDK: SigV4 and CloudFront RSA signing are pure Rust (`ring`, `sha2`). It runs on
 Unix (Linux and macOS).
@@ -73,13 +78,45 @@ let transport = Transport::new(TransportConfig {
 let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
 ```
 
+Uploads go through an `Uploader`, which checks a job before anything is sent:
+
+```rust
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+use blob_beam::upload::{
+    ObjectMetadata, Overwrite, S3ObjectTarget, UploadConfig, UploadJob, UploadOutcome,
+    UploadSource, Uploader,
+};
+
+let uploader = Uploader::with_transport(transport, UploadConfig::default(), blob_beam::upload::silent());
+let prepared = uploader.prepare(UploadJob {
+    source: UploadSource::open("/data/x.bin")?,
+    target: S3ObjectTarget::new(
+        S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
+        "my-bucket".parse()?,
+        "data/x.bin".parse()?,
+        S3Auth::Unsigned,
+    ),
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+})?;
+match uploader.upload(&prepared).await?.outcome {
+    UploadOutcome::Uploaded { etag, crc64nvme, .. } => println!("{etag} {crc64nvme:?}"),
+    UploadOutcome::Conflict => println!("the key already exists; nothing was written"),
+    UploadOutcome::Unknown { reason } => println!("a reply was lost and HEAD could not settle it: {reason}"),
+}
+```
+
+`Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
+type, version ID, user metadata), or `None`.
+
 | Module | Use |
 |---|---|
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadSource` (one open file, optionally a range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`), `Overwrite`, `ObjectMetadata`, `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`, `Uploader::head` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
-| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload` and `ListParts` reply parsers |
+| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload` and `ListParts` reply parsers |
 | `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
 | `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
 | `bulk` | `run_bulk`: many files under one connection budget, then part joins |
@@ -220,6 +257,59 @@ request budget. It is the building block for S3 uploads, and it differs from the
 `200 OK` and then an `<Error>` document (after whitespace) parses as an error, and
 `InternalError`, `SlowDown`, `ServiceUnavailable` and `RequestTimeout` count as transient.
 
+## How an upload runs
+
+1. **Prepare.** `Uploader::prepare` refuses a job that cannot run before sending anything:
+   - `--if-absent`/`--if-match` on a provider whose conditional writes are not known to work.
+     AWS, R2 and MinIO are known; any other endpoint is `other` until it is tested (`--provider`
+     overrides the guess from the host).
+   - A part size outside 5 MiB to 5 GiB, a memory budget smaller than one part, or an object
+     that needs parts larger than the memory budget to stay within 10,000 parts.
+
+   A file up to `--single-put-max` (64 MiB) that fits the memory budget goes as one
+   `PutObject`. Anything else is a multipart upload of `--part-size` parts (64 MiB, grown to
+   the next whole MiB when 10,000 would not cover the file), all the same size but the last.
+2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
+   so a path renamed or replaced mid-upload cannot mix two files. Its device, inode, size,
+   `mtime` and `ctime` are recorded at open and checked again before the `PutObject` or
+   `CompleteMultipartUpload`; any change fails the upload and nothing is committed.
+3. **Buffers.** Part buffers come from one pool of `--memory` bytes (4 GiB), reused across parts
+   and uploads. A buffer goes back to the pool only when the last reference to its bytes drops,
+   so a body still owned by a connection is never overwritten. Each part is read and
+   checksummed on the blocking pool before it waits for a request slot, so disk reads never hold
+   a connection and reading one part overlaps sending others. Parts of one object run
+   concurrently: up to `min(connections, memory / part size)` sending and, memory allowing,
+   as many again read ahead.
+4. **Send.** Each part, or the single `PutObject`, carries its CRC-64/NVME as
+   `x-amz-checksum-crc64nvme` (`--checksum crc64nvme`, the default on AWS; `none` elsewhere
+   until tested). The multipart upload is created with `x-amz-checksum-algorithm: CRC64NVME` and
+   `x-amz-checksum-type: FULL_OBJECT`, and completed with the whole-object CRC, combined from the
+   part CRCs without reading the file again, so the store checks the assembled object end to
+   end. Every new object carries `x-amz-meta-blob-beam-write: <uuid>`, a marker unique to this
+   write. Retries, backoff, `Retry-After` and stall detection are those of downloads; a part's
+   retry count restarts only once the part is acknowledged. Acknowledged ranges are dropped from
+   the page cache with `--drop-page-cache`.
+5. **Complete.** The `CompleteMultipartUpload` reply is parsed as XML; a `200 OK` whose body is
+   an `<Error>` is retried when transient (`InternalError`, `SlowDown`). Then:
+   - `InvalidPart`: one `ListParts` pass, which resends every part whose size, ETag or CRC does
+     not match what was acknowledged, then completes again.
+   - `409 ConditionalRequestConflict`: the upload is aborted and started over with a new upload
+     ID, up to 3 times, as long as the condition still holds.
+   - `412`, or `404` for `--if-match` on a missing key: the outcome is `conflict`, and the
+     upload is aborted.
+6. **Ambiguous replies.** A retry can meet its own earlier attempt: a lost Complete reply turns
+   the retry into `NoSuchUpload`, and a lost conditional `PutObject` reply turns it into `412`.
+   Then `HeadObject` with `x-amz-checksum-mode: ENABLED` decides: the object counts as uploaded
+   only if it carries this write's marker, the source size and (with checksums) the
+   `FULL_OBJECT` CRC. Otherwise the outcome is `unknown`, never a success.
+7. **Failure.** A fatal error stops scheduling parts and aborts the multipart upload. If the
+   abort itself fails, the error says so and `blob-beam put` prints the upload ID (the one place
+   it is shown; it is a capability and appears in no URL, event or other error).
+
+There is no upload journal yet: a process killed mid-upload leaves its multipart upload open,
+holding its parts. Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket so such
+uploads are removed. Resume across runs comes later.
+
 ## Single files
 
 ```sh
@@ -259,6 +349,40 @@ Requests are signed with `x-amz-content-sha256: UNSIGNED-PAYLOAD`. When S3 answe
 
 `get` prints bytes, elapsed time, MB/s, chunks, resumed chunks and retries. `--json` prints the
 same report as JSON. Progress lines go to stderr every 10 s; `-q` silences them.
+
+## Uploads: `put`
+
+```sh
+# AWS: CRC-64/NVME end to end by default
+blob-beam put ./x.parquet s3://my-bucket/data/x.parquet
+
+# only create; if the key exists nothing is written and the exit status is 1
+blob-beam put ./x.parquet s3://my-bucket/data/x.parquet --if-absent --meta run=2026-12-01 --json
+
+# only replace a known version
+blob-beam put ./x.parquet s3://my-bucket/data/x.parquet --if-match '"3858f62230ac3c915f300c664312c11f-9"'
+
+# R2 (no checksum by default; --checksum crc64nvme to ask for it), home link sizing
+blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.cloudflarestorage.com \
+  --region auto --part-size 16MiB --memory 512MiB
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--if-absent` | off | `If-None-Match: *` on the `PutObject` or `CompleteMultipartUpload` |
+| `--if-match <etag>` | off | `If-Match`; quotes are added when missing |
+| `--meta name=value` | none | user metadata (repeatable), lowercase names of `[a-z0-9._-]`, printable ASCII values, 2 KB in all |
+| `--part-size` | `64MiB` | multipart part size, 5 MiB to 5 GiB |
+| `--memory` | `4GiB` | part buffer memory; at least one part |
+| `--single-put-max` | `64MiB` | largest file sent as one `PutObject` |
+| `--checksum` | `crc64nvme` on AWS, `none` elsewhere | `crc64nvme` or `none` |
+| `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |
+
+The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
+`--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report
+gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, version ID, how
+success was confirmed (`reply` or `head`), bytes sent and acknowledged, parts, retries,
+restarts and resent parts. `conflict` and `unknown` print the report, then exit with status 1.
 
 ## cloudlease staging runs: `pull-stage`
 

@@ -11,6 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crc_fast::{CrcAlgorithm, checksum_combine, crc64_nvme};
 use eyre::{Result, bail, eyre};
+use serde::{Serialize, Serializer};
 
 /// The header carrying a CRC-64/NVME on `PutObject`, `UploadPart`, `CompleteMultipartUpload`
 /// and checksum-mode `HeadObject`
@@ -78,6 +79,12 @@ impl FromStr for Crc64Nvme {
 impl fmt::Display for Crc64Nvme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_base64())
+    }
+}
+
+impl Serialize for Crc64Nvme {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 

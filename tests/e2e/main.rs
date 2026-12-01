@@ -10,4 +10,5 @@ mod s3;
 mod server;
 mod stage;
 mod support;
+mod upload;
 mod write;

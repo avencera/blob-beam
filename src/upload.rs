@@ -1,0 +1,579 @@
+//! S3 uploads: one local file, or a byte range of one, to one object
+//!
+//! [`Uploader::prepare`] turns an [`UploadJob`] into a [`PreparedUpload`] only if it can run:
+//! provider limits, the provider's conditional-write support, and the part size against the
+//! memory budget are all checked there, and a single `PutObject` or a multipart plan is chosen.
+//! [`Uploader::upload`] then sends it and says what happened as an [`UploadOutcome`]: an
+//! upload whose reply was lost is proved with `HeadObject` before it counts as done.
+//!
+//! A part is read with `pread` from the source's one descriptor into a buffer from a pool sized
+//! by the [`UploadBudget`], checksummed on the blocking pool, and only then waits for a request
+//! slot on the shared [`Transport`], so disk reads never hold a connection and reading one part
+//! overlaps sending another. There is no journal yet: a process that dies mid-upload leaves its
+//! multipart upload open until an `AbortIncompleteMultipartUpload` lifecycle rule (or a manual
+//! abort) removes it.
+//!
+//! ```no_run
+//! use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+//! use blob_beam::upload::{
+//!     ObjectMetadata, Overwrite, S3ObjectTarget, UploadConfig, UploadJob, UploadOutcome,
+//!     UploadSource, Uploader,
+//! };
+//!
+//! # async fn example() -> eyre::Result<()> {
+//! let uploader = Uploader::new(UploadConfig::default(), blob_beam::upload::silent())?;
+//! let target = S3ObjectTarget::new(
+//!     S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
+//!     "my-bucket".parse()?,
+//!     "data/x.bin".parse()?,
+//!     S3Auth::Unsigned,
+//! );
+//! let mut metadata = ObjectMetadata::new();
+//! metadata.insert("run", "2026-12-01")?;
+//! let prepared = uploader.prepare(UploadJob {
+//!     source: UploadSource::open("/data/x.bin")?,
+//!     target,
+//!     metadata,
+//!     overwrite: Overwrite::IfAbsent,
+//! })?;
+//! let report = uploader.upload(&prepared).await?;
+//! match report.outcome {
+//!     UploadOutcome::Uploaded { etag, .. } => println!("uploaded, ETag {etag}"),
+//!     UploadOutcome::Conflict => println!("the key already exists"),
+//!     UploadOutcome::Unknown { reason } => println!("could not tell: {reason}"),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Wire protocol
+//!
+//! Pinned against the AWS API reference on 2026-12-01; the mock S3 in `tests/e2e/mock_s3.rs`
+//! enforces exactly this set.
+//!
+//! Every object-creating request carries `x-amz-meta-blob-beam-write: <uuid v4>` (on
+//! `PutObject` or `CreateMultipartUpload`; metadata on other verbs is ignored by S3) plus the
+//! caller's `x-amz-meta-*`. With [`ChecksumMode::Crc64Nvme`]:
+//!
+//! | Request | Checksum headers | Body |
+//! |---|---|---|
+//! | `PutObject` | `x-amz-checksum-crc64nvme: <b64>` (no `x-amz-checksum-type`: it is not a `PutObject` request header, and a single PUT is always `FULL_OBJECT`) | the bytes |
+//! | `CreateMultipartUpload` | `x-amz-checksum-algorithm: CRC64NVME`, `x-amz-checksum-type: FULL_OBJECT` | empty |
+//! | `UploadPart` | `x-amz-checksum-crc64nvme: <b64 of the part>` | the part |
+//! | `CompleteMultipartUpload` | `x-amz-checksum-crc64nvme: <b64 of the whole object>`, `x-amz-checksum-type: FULL_OBJECT` | `<Part><ChecksumCRC64NVME>…</ChecksumCRC64NVME><ETag>…</ETag><PartNumber>…</PartNumber></Part>` per part |
+//! | `HeadObject` | `x-amz-checksum-mode: ENABLED` | — |
+//!
+//! `<b64>` is standard base64 of the 8 checksum bytes, big-endian. `x-amz-sdk-checksum-algorithm`
+//! is never sent (it is for SDKs). Per-part `<ChecksumCRC64NVME>` in the Complete body is
+//! documented as optional; it is sent anyway, since no page says S3 accepts a `FULL_OBJECT`
+//! Complete without it. With [`ChecksumMode::None`] none of these checksum headers or elements
+//! is sent. Bodies go as `UNSIGNED-PAYLOAD`, except the small Complete body, which is signed.
+//!
+//! Conditions (`If-None-Match: *`, `If-Match: <etag>`) go only on `PutObject` and
+//! `CompleteMultipartUpload`, and are signed. A `412` is a failed condition; a `404` to
+//! `If-Match` means the object is gone; a `409 ConditionalRequestConflict` on Complete means the
+//! upload must start over with a new `CreateMultipartUpload`, and on `PutObject` that the
+//! request may be retried.
+//!
+//! Replies: `PutObject` returns `ETag`, `x-amz-checksum-crc64nvme`, `x-amz-checksum-type:
+//! FULL_OBJECT` and `x-amz-version-id` headers. `CompleteMultipartUploadResult` carries `ETag`,
+//! `ChecksumCRC64NVME` and `ChecksumType` elements (and `x-amz-version-id` as a header), and may
+//! arrive as `200 OK` whose body is an `<Error>`. `HeadObject` in checksum mode returns
+//! `x-amz-checksum-crc64nvme` and `x-amz-checksum-type`. `ListParts` lists each part's
+//! `PartNumber`, `ETag`, `Size` and `ChecksumCRC64NVME`. `AbortMultipartUpload` answers `204`,
+//! or `404 NoSuchUpload` for an upload that no longer exists (completed or aborted).
+//!
+//! Sources:
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompletedPart.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html> (part and object limits)
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html> (2 KB of user
+//!   metadata)
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use eyre::{Result, bail};
+use serde::Serialize;
+
+use crate::checksum::Crc64Nvme;
+use crate::retry::{GaveUp, RetryPolicy, retry};
+use crate::s3proto::{ETag, UploadId, VersionId};
+use crate::transport::{Transport, TransportConfig};
+use crate::types::RedactedUrl;
+
+mod file;
+mod limits;
+mod metadata;
+mod pool;
+mod session;
+mod target;
+
+pub use file::{FileIdentity, LocalRange, UploadSource};
+pub use limits::{
+    ChecksumMode, MAX_PART_SIZE, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART_SIZE, Overwrite, PartPlan,
+    PartSize, Provider, SinglePutMax, UploadBudget,
+};
+pub use metadata::{
+    META_PREFIX, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
+};
+pub use target::{RemoteObjectInfo, S3ObjectTarget};
+
+use limits::format_bytes;
+use pool::BufferPool;
+use target::ObjectUrls;
+
+/// How many times one upload starts over after `409 ConditionalRequestConflict` on Complete
+pub const MAX_RESTARTS: u32 = 3;
+
+/// Upload engine settings; client settings (connections, stall timeout, HTTP/2) live in
+/// [`TransportConfig`]
+#[derive(Clone, Copy, Debug)]
+pub struct UploadConfig {
+    /// Memory for part buffers and the part size aimed for
+    pub budget: UploadBudget,
+    /// Objects up to this size go as one `PutObject`
+    pub single_put_max: SinglePutMax,
+    /// The checksum to send; `None` uses the provider's default (CRC64NVME on AWS, none
+    /// elsewhere until tested)
+    pub checksum: Option<ChecksumMode>,
+    /// Retries per request (per part, counted since that part's last acknowledgment)
+    pub retry: RetryPolicy,
+    /// Drop acknowledged bytes of the source from the page cache
+    pub drop_page_cache: bool,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            budget: UploadBudget::default(),
+            single_put_max: SinglePutMax::default(),
+            checksum: None,
+            retry: RetryPolicy::default(),
+            drop_page_cache: true,
+        }
+    }
+}
+
+/// One upload as asked for; [`Uploader::prepare`] checks it can run
+#[derive(Clone, Debug)]
+pub struct UploadJob {
+    /// The local bytes
+    pub source: UploadSource,
+    /// The object to write
+    pub target: S3ObjectTarget,
+    /// User metadata for the new object
+    pub metadata: ObjectMetadata,
+    /// What the upload may replace
+    pub overwrite: Overwrite,
+}
+
+/// How a prepared upload sends its bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UploadMethod {
+    /// One `PutObject`
+    Single,
+    /// A multipart upload
+    Multipart {
+        /// The parts
+        #[serde(flatten)]
+        plan: PartPlan,
+    },
+}
+
+/// An upload that [`Uploader::prepare`] found feasible; the only thing
+/// [`Uploader::upload`] accepts
+#[derive(Clone, Debug)]
+pub struct PreparedUpload {
+    job: UploadJob,
+    method: UploadMethod,
+    checksum: ChecksumMode,
+    workers: usize,
+}
+
+impl PreparedUpload {
+    /// The job
+    pub fn job(&self) -> &UploadJob {
+        &self.job
+    }
+
+    /// Single `PutObject` or multipart, and the part layout
+    pub fn method(&self) -> UploadMethod {
+        self.method
+    }
+
+    /// The checksum that will be sent
+    pub fn checksum(&self) -> ChecksumMode {
+        self.checksum
+    }
+
+    /// Parts read or sent at once: one buffer per connection for sending plus as many read
+    /// ahead, within the memory budget
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+}
+
+/// How an upload was shown to have landed
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confirmation {
+    /// The store's own success reply
+    Reply,
+    /// A `HeadObject` after an ambiguous reply, matching this write's marker, size and checksum
+    Head,
+}
+
+/// What an upload achieved
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum UploadOutcome {
+    /// The object holds exactly the source bytes
+    Uploaded {
+        /// The object's ETag
+        etag: ETag,
+        /// The object's CRC-64/NVME, when the upload sent one
+        crc64nvme: Option<Crc64Nvme>,
+        /// The version ID, on a versioned bucket
+        version_id: Option<VersionId>,
+        /// What showed it landed
+        confirmed_by: Confirmation,
+    },
+    /// The condition (`If-None-Match: *` or `If-Match`) failed: the object exists, or is not the
+    /// one named, so nothing was written
+    Conflict,
+    /// A reply was lost and what is stored now could not be shown to be this write
+    Unknown {
+        /// What was seen
+        reason: String,
+    },
+}
+
+/// What one upload did
+#[derive(Clone, Debug, Serialize)]
+pub struct UploadReport {
+    /// The object URL
+    pub target: RedactedUrl,
+    /// The local file
+    pub source: PathBuf,
+    /// Where the range starts in the file
+    pub offset: u64,
+    /// The object size
+    pub size: u64,
+    /// The result
+    #[serde(flatten)]
+    pub outcome: UploadOutcome,
+    /// Single `PutObject` or multipart
+    pub method: UploadMethod,
+    /// The checksum sent
+    pub checksum: ChecksumMode,
+    /// Body bytes handed to connections, retries and resends included
+    pub sent_bytes: u64,
+    /// Bytes the store acknowledged (parts or the single PUT); resent parts count again
+    pub confirmed_bytes: u64,
+    /// Wall time
+    pub elapsed_secs: f64,
+    /// Requests retried
+    pub retries: u64,
+    /// Fresh multipart uploads after `409 ConditionalRequestConflict`
+    pub restarts: u32,
+    /// Parts sent again after an `InvalidPart` reconcile
+    pub resent_parts: u32,
+}
+
+impl UploadReport {
+    /// Megabytes per second over the source size
+    pub fn mb_per_sec(&self) -> f64 {
+        if self.elapsed_secs > 0.0 {
+            self.size as f64 / 1e6 / self.elapsed_secs
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Progress and problems reported while uploading; URLs are redacted and upload IDs never
+/// appear
+#[derive(Clone, Debug)]
+pub enum UploadEvent {
+    /// A request failed transiently and will be retried
+    Retrying {
+        /// The object
+        target: RedactedUrl,
+        /// The retry number since the last success of this request
+        attempt: u32,
+        /// The wait before it
+        delay: Duration,
+        /// Why
+        reason: String,
+    },
+    /// The multipart upload starts over with a new upload ID
+    Restarting {
+        /// The object
+        target: RedactedUrl,
+        /// Why
+        reason: String,
+    },
+    /// `CompleteMultipartUpload` said `InvalidPart`; parts that `ListParts` does not show as
+    /// acknowledged are sent again
+    Reconciling {
+        /// The object
+        target: RedactedUrl,
+        /// Parts sent again
+        resend: u32,
+    },
+    /// A reply was ambiguous; `HeadObject` decides whether this write landed
+    Confirming {
+        /// The object
+        target: RedactedUrl,
+        /// What was ambiguous
+        reason: String,
+    },
+}
+
+impl fmt::Display for UploadEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retrying {
+                target,
+                attempt,
+                delay,
+                reason,
+            } => write!(
+                f,
+                "retry {attempt} in {:.1}s for {target}: {reason}",
+                delay.as_secs_f64()
+            ),
+            Self::Restarting { target, reason } => write!(f, "restarting {target}: {reason}"),
+            Self::Reconciling { target, resend } => write!(
+                f,
+                "reconciling {target} after InvalidPart: resending {resend} parts"
+            ),
+            Self::Confirming { target, reason } => {
+                write!(f, "checking {target} with HEAD: {reason}")
+            }
+        }
+    }
+}
+
+/// A callback for [`UploadEvent`]s
+pub type UploadEventSink = Arc<dyn Fn(&UploadEvent) + Send + Sync>;
+
+/// An [`UploadEventSink`] that ignores everything
+pub fn silent() -> UploadEventSink {
+    Arc::new(|_| {})
+}
+
+/// A failed multipart upload that could not be aborted, so it still holds its parts
+///
+/// The upload ID is a capability, so it stays out of `Display` and `Debug`; read it with
+/// [`UploadLeftOpen::upload_id`] to abort the upload by hand
+pub struct UploadLeftOpen {
+    target: String,
+    upload_id: UploadId,
+    cause: String,
+}
+
+impl UploadLeftOpen {
+    /// The object, as `s3://bucket/key`
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// The open upload's ID, for `aws s3api abort-multipart-upload --upload-id`
+    pub fn upload_id(&self) -> &UploadId {
+        &self.upload_id
+    }
+}
+
+impl fmt::Display for UploadLeftOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}; the multipart upload for {} could not be aborted and still holds its parts. blob-beam keeps no upload journal yet, so abort it by hand (`aws s3api abort-multipart-upload` with the ID from UploadLeftOpen::upload_id, which `blob-beam put` prints) or let an AbortIncompleteMultipartUpload lifecycle rule remove it",
+            self.cause, self.target
+        )
+    }
+}
+
+impl fmt::Debug for UploadLeftOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadLeftOpen")
+            .field("target", &self.target)
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for UploadLeftOpen {}
+
+struct Inner {
+    transport: Transport,
+    config: UploadConfig,
+    pool: BufferPool,
+    events: UploadEventSink,
+    bytes_sent: AtomicU64,
+}
+
+/// The shared uploader: one [`Transport`] (HTTP client and request budget) and one buffer
+/// pool for every upload it runs
+#[derive(Clone)]
+pub struct Uploader {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Uploader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Uploader")
+            .field("transport", &self.inner.transport)
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Uploader {
+    /// Builds an uploader on its own transport with [`TransportConfig::default`]
+    pub fn new(config: UploadConfig, events: UploadEventSink) -> Result<Self> {
+        Ok(Self::with_transport(
+            Transport::new(TransportConfig::default())?,
+            config,
+            events,
+        ))
+    }
+
+    /// Builds an uploader on `transport`, sharing its client and request budget with whatever
+    /// else uses it (a [`crate::Fetcher`] pulling what this pushes, say)
+    pub fn with_transport(
+        transport: Transport,
+        config: UploadConfig,
+        events: UploadEventSink,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                pool: BufferPool::new(config.budget.memory()),
+                transport,
+                config,
+                events,
+                bytes_sent: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// The engine settings
+    pub fn config(&self) -> &UploadConfig {
+        &self.inner.config
+    }
+
+    /// The transport, to share with other engines
+    pub fn transport(&self) -> &Transport {
+        &self.inner.transport
+    }
+
+    /// Body bytes handed to connections so far by every upload of this uploader
+    pub fn bytes_sent(&self) -> u64 {
+        self.inner.bytes_sent.load(Ordering::Relaxed)
+    }
+
+    fn emit(&self, event: UploadEvent) {
+        (self.inner.events)(&event);
+    }
+
+    /// Checks that `job` can run and plans it: refuses a condition the provider does not honor,
+    /// picks one `PutObject` when the object is at most `single_put_max` and fits the memory
+    /// budget, and otherwise a multipart plan whose part size fits both S3's limits and the
+    /// budget
+    pub fn prepare(&self, job: UploadJob) -> Result<PreparedUpload> {
+        let provider = job.target.provider;
+        if job.overwrite.is_conditional() && !provider.conditional_writes() {
+            bail!(
+                "{} is on a provider ({provider}) whose conditional writes are untested, so --if-absent/--if-match could silently overwrite; set the provider explicitly if it honors If-None-Match and If-Match on PutObject and CompleteMultipartUpload",
+                job.target
+            );
+        }
+        let config = &self.inner.config;
+        let checksum = config
+            .checksum
+            .unwrap_or_else(|| provider.default_checksum());
+        let pool = &self.inner.pool;
+        let len = job.source.len();
+        let connections = self.inner.transport.config().connections.get();
+        let (method, buffer) = if len <= config.single_put_max.get() && pool.fits(len) {
+            (UploadMethod::Single, len)
+        } else {
+            let plan = PartPlan::new(len, config.budget.part_size())?;
+            if !pool.fits(plan.part_size()) {
+                bail!(
+                    "{} needs {} parts to stay within 10,000, which is more than the {} memory budget; raise the memory budget",
+                    format_bytes(len),
+                    format_bytes(plan.part_size()),
+                    format_bytes(config.budget.memory())
+                );
+            }
+            (UploadMethod::Multipart { plan }, plan.part_size())
+        };
+        let parts = match method {
+            UploadMethod::Single => 1,
+            UploadMethod::Multipart { plan } => usize::from(plan.count()),
+        };
+        let buffers = usize::try_from(pool.buffers_of(buffer)).unwrap_or(usize::MAX);
+        let workers = buffers.min(connections.saturating_mul(2)).min(parts).max(1);
+        Ok(PreparedUpload {
+            job,
+            method,
+            checksum,
+            workers,
+        })
+    }
+
+    /// Uploads a prepared object; see [`UploadOutcome`] for what `Ok` can mean. Errors are
+    /// failures this upload is sure of: nothing was committed, and a multipart upload was
+    /// aborted (or the error is an [`UploadLeftOpen`])
+    pub async fn upload(&self, prepared: &PreparedUpload) -> Result<UploadReport> {
+        session::Session::new(self, prepared)?.run().await
+    }
+
+    /// What the store holds at `target` (`HeadObject` in checksum mode), or `None` when there is
+    /// no such object
+    pub async fn head(&self, target: &S3ObjectTarget) -> Result<Option<RemoteObjectInfo>> {
+        let urls = ObjectUrls::new(target)?;
+        self.head_at(&urls).await
+    }
+
+    async fn head_at(&self, urls: &ObjectUrls) -> Result<Option<RemoteObjectInfo>> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-checksum-mode",
+            http::HeaderValue::from_static("ENABLED"),
+        );
+        let object = urls.remote();
+        let found = retry(
+            &self.inner.config.retry,
+            |notice| {
+                self.emit(UploadEvent::Retrying {
+                    target: urls.object.clone(),
+                    attempt: notice.attempt,
+                    delay: notice.delay,
+                    reason: format!("HeadObject: {}", notice.reason),
+                });
+            },
+            |_| self.inner.transport.head(&object, &headers),
+        )
+        .await
+        .map_err(GaveUp::into_report)?;
+        found
+            .map(|headers| RemoteObjectInfo::from_headers(&headers))
+            .transpose()
+    }
+}

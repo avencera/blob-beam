@@ -28,9 +28,9 @@ use crate::crc64::crc64nvme;
 use crate::mock_s3::{Fault, MockS3, Op};
 use crate::support::{config, data, transport_config};
 
-const REGION: &str = "us-east-1";
+pub const REGION: &str = "us-east-1";
 
-fn credentials() -> AwsCredentials {
+pub fn credentials() -> AwsCredentials {
     AwsCredentials {
         access_key_id: "AKIDUPLOAD".into(),
         secret_access_key: Secret::new("UPLOADSECRET"),
@@ -38,7 +38,7 @@ fn credentials() -> AwsCredentials {
     }
 }
 
-fn signer() -> Arc<S3Signer> {
+pub fn signer() -> Arc<S3Signer> {
     Arc::new(S3Signer::new(credentials(), REGION))
 }
 
@@ -54,7 +54,7 @@ fn with_query(url: &RedactedUrl, query: &str) -> RedactedUrl {
 }
 
 fn part_query(upload: &UploadId, number: PartNumber) -> String {
-    format!("partNumber={number}&uploadId={upload}")
+    format!("partNumber={number}&uploadId={}", upload.as_str())
 }
 
 async fn send(
@@ -306,7 +306,7 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
         let marker_query = marker.map_or(String::new(), |m| format!("&part-number-marker={m}"));
         let url = with_query(
             &base,
-            &format!("max-parts=2{marker_query}&uploadId={upload}"),
+            &format!("max-parts=2{marker_query}&uploadId={}", upload.as_str()),
         );
         let body = fetcher
             .fetch_bytes(&RemoteObject::new(url, auth.clone()), 1 << 20)
@@ -339,7 +339,7 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
     let done = send(
         &transport,
         WriteMethod::Post,
-        &with_query(&base, &format!("uploadId={upload}")),
+        &with_query(&base, &format!("uploadId={}", upload.as_str())),
         &auth,
         WriteBody::sha256(Bytes::from(body)),
         &[
@@ -377,7 +377,7 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
     // an upload ID only works on the key it was created for
     let elsewhere = with_query(
         &object_url(&mock, "another/key.bin"),
-        &format!("uploadId={other}"),
+        &format!("uploadId={}", other.as_str()),
     );
     let misplaced = send(
         &transport,
@@ -393,7 +393,7 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
     assert_eq!(misplaced.s3_error().unwrap().code.as_str(), "NoSuchUpload");
     assert!(mock.object("/bucket/another/key.bin").is_none());
 
-    let abort_url = with_query(&base, &format!("uploadId={other}"));
+    let abort_url = with_query(&base, &format!("uploadId={}", other.as_str()));
     let aborted = send(
         &transport,
         WriteMethod::Delete,
@@ -454,7 +454,7 @@ async fn complete_answering_200_then_an_error_is_a_transient_s3_error() {
         etag: uploaded.header("etag").unwrap().parse().unwrap(),
         crc64nvme: None,
     }];
-    let complete_url = with_query(&base, &format!("uploadId={upload}"));
+    let complete_url = with_query(&base, &format!("uploadId={}", upload.as_str()));
     let complete_body = complete_multipart_upload_body(&parts).unwrap();
 
     mock.fault(

@@ -1,4 +1,4 @@
-//! The command line: `get`, `pull-stage`, `stage-sign`, `manifest` and `sync`
+//! The command line: `get`, `put`, `pull-stage`, `stage-sign`, `manifest` and `sync`
 //!
 //! [`run`] is the whole `blob-beam` binary. A wrapper binary that wants its own name in help,
 //! version and progress lines calls [`run_as`] instead:
@@ -24,12 +24,18 @@ use crate::engine::{
 };
 use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
+use crate::s3proto::ETag;
 use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
 use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
+use crate::upload::{
+    ChecksumMode, ObjectMetadata, Overwrite, PartSize, Provider, S3ObjectTarget, SinglePutMax,
+    UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod,
+    UploadOutcome, UploadReport, UploadSource, Uploader,
+};
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
 
@@ -41,7 +47,7 @@ pub const DEFAULT_NAME: &str = "blob-beam";
 #[command(
     name = DEFAULT_NAME,
     version,
-    about = "Fast resumable downloads from S3, S3-compatible stores, CloudFront, GCS and HTTPS"
+    about = "Fast resumable downloads from S3, S3-compatible stores, CloudFront, GCS and HTTPS, and checksummed uploads to S3"
 )]
 pub struct Cli {
     /// The program name that prefixes progress lines on stderr
@@ -146,6 +152,18 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
+    /// Upload one local FILE to an s3://bucket/key TARGET (one PUT, or a multipart upload)
+    Put {
+        file: PathBuf,
+        /// An s3://bucket/key URL
+        // parsed after clap, like get's source
+        #[arg(value_name = "TARGET")]
+        target: String,
+        #[command(flatten)]
+        put: PutArgs,
+        #[command(flatten)]
+        s3: S3Args,
+    },
     /// Pull a sealed cloudlease staging run (BLAKE3SUMS, ASSEMBLE) through CloudFront
     PullStage {
         run: StageRun,
@@ -219,6 +237,74 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
+}
+
+#[derive(Args)]
+struct PutArgs {
+    /// Only create the object; if the key exists nothing is written (If-None-Match: *)
+    #[arg(long, conflicts_with = "if_match")]
+    if_absent: bool,
+    /// Only replace the object with this ETag (If-Match); quotes are added when missing
+    #[arg(long, value_name = "ETAG", value_parser = parse_etag_arg)]
+    if_match: Option<ETag>,
+    /// User metadata, sent as x-amz-meta-NAME (repeatable)
+    #[arg(long = "meta", value_name = "NAME=VALUE")]
+    meta: Vec<String>,
+    /// Part size for multipart uploads, 5MiB to 5GiB (grown if 10,000 parts would not cover the file)
+    #[arg(long, default_value = "64MiB")]
+    part_size: ByteSize,
+    /// Memory for part buffers; parts in flight are min(connections, memory / part size)
+    #[arg(long, default_value = "4GiB")]
+    memory: ByteSize,
+    /// Files up to this size go as one PUT
+    #[arg(long, default_value = "64MiB")]
+    single_put_max: ByteSize,
+    /// End-to-end checksum: crc64nvme or none [default: crc64nvme on AWS, none elsewhere]
+    #[arg(long)]
+    checksum: Option<ChecksumMode>,
+    /// The store behind the endpoint: aws, r2, minio or other [default: from the endpoint host]
+    #[arg(long)]
+    provider: Option<Provider>,
+}
+
+/// An ETag as typed on a command line, where the surrounding quotes are easy to lose
+fn parse_etag_arg(text: &str) -> Result<ETag> {
+    if text.starts_with('"') {
+        text.parse()
+    } else {
+        format!("\"{text}\"").parse()
+    }
+}
+
+impl PutArgs {
+    fn config(&self, max_retries: u32, drop_page_cache: bool) -> Result<UploadConfig> {
+        Ok(UploadConfig {
+            budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
+            single_put_max: SinglePutMax::new(self.single_put_max.0)?,
+            checksum: self.checksum,
+            retry: RetryPolicy {
+                max_retries,
+                ..RetryPolicy::default()
+            },
+            drop_page_cache,
+        })
+    }
+
+    fn overwrite(&self) -> Overwrite {
+        match (&self.if_match, self.if_absent) {
+            (Some(etag), _) => Overwrite::IfMatch(etag.clone()),
+            (None, true) => Overwrite::IfAbsent,
+            (None, false) => Overwrite::Always,
+        }
+    }
+
+    fn metadata(&self) -> Result<ObjectMetadata> {
+        let mut metadata = ObjectMetadata::new();
+        for pair in &self.meta {
+            metadata.insert_pair(pair)?;
+        }
+        Ok(metadata)
+    }
 }
 
 #[derive(Args)]
@@ -333,16 +419,33 @@ impl S3Args {
 }
 
 impl EngineArgs {
-    fn fetcher(&self, program: &'static str) -> Result<Fetcher> {
+    fn transport(&self) -> Result<Transport> {
         let connections = self.connections.unwrap_or_else(|| {
             self.concurrency
                 .max(NonZeroUsize::new(32).expect("non-zero"))
         });
-        let transport = Transport::new(TransportConfig {
+        Transport::new(TransportConfig {
             connections,
             stall_timeout: self.stall_timeout.0,
             http2: self.http2,
-        })?;
+        })
+    }
+
+    fn uploader(&self, program: &'static str, put: &PutArgs) -> Result<Uploader> {
+        let events: UploadEventSink = if self.quiet {
+            crate::upload::silent()
+        } else {
+            Arc::new(move |event| eprintln!("{program}: {event}"))
+        };
+        Ok(Uploader::with_transport(
+            self.transport()?,
+            put.config(self.max_retries, self.drop_page_cache)?,
+            events,
+        ))
+    }
+
+    fn fetcher(&self, program: &'static str) -> Result<Fetcher> {
+        let transport = self.transport()?;
         let config = FetchConfig {
             concurrency: self.concurrency,
             chunk_size: NonZeroU64::new(self.chunk_size.0)
@@ -364,25 +467,34 @@ impl EngineArgs {
     }
 }
 
-/// Prints received bytes and the rate every 10 seconds until dropped
+/// Prints moved bytes and the rate every 10 seconds until dropped
 struct Ticker(tokio::task::JoinHandle<()>);
 
 impl Ticker {
     fn start(fetcher: &Fetcher, program: &'static str, quiet: bool) -> Option<Self> {
+        let fetcher = fetcher.clone();
+        Self::counting(move || fetcher.bytes_received(), "received", program, quiet)
+    }
+
+    fn counting(
+        bytes: impl Fn() -> u64 + Send + 'static,
+        verb: &'static str,
+        program: &'static str,
+        quiet: bool,
+    ) -> Option<Self> {
         if quiet {
             return None;
         }
-        let fetcher = fetcher.clone();
         Some(Self(tokio::spawn(async move {
             let started = Instant::now();
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                let bytes = fetcher.bytes_received();
+                let bytes = bytes();
                 let secs = started.elapsed().as_secs_f64();
                 eprintln!(
-                    "{program}: {:.1} MB received, {:.1} MB/s",
+                    "{program}: {:.1} MB {verb}, {:.1} MB/s",
                     bytes as f64 / 1e6,
                     bytes as f64 / 1e6 / secs
                 );
@@ -422,6 +534,36 @@ fn print_report(report: &DownloadReport) {
     if let Some(verified) = &report.verified {
         line.push_str(&format!(", verified {verified}"));
     }
+    println!("{line}");
+}
+
+fn print_upload(report: &UploadReport) {
+    let object = format!(
+        "{} ({:.1} MB) to {}",
+        report.source.display(),
+        report.size as f64 / 1e6,
+        report.target
+    );
+    let line = match &report.outcome {
+        UploadOutcome::Uploaded {
+            etag, crc64nvme, ..
+        } => {
+            let parts = match report.method {
+                UploadMethod::Single => "one PUT".to_string(),
+                UploadMethod::Multipart { plan } => format!("{} parts", plan.count()),
+            };
+            let crc = crc64nvme.map_or(String::new(), |crc| format!(", CRC64NVME {crc}"));
+            format!(
+                "uploaded: {object}, ETag {etag}{crc}, {parts}, {:.1} MB sent in {:.2}s ({:.1} MB/s), {} retries",
+                report.sent_bytes as f64 / 1e6,
+                report.elapsed_secs,
+                report.mb_per_sec(),
+                report.retries
+            )
+        }
+        UploadOutcome::Conflict => format!("conflict: {object} was not written"),
+        UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
+    };
     println!("{line}");
 }
 
@@ -543,6 +685,65 @@ impl Cli {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     print_report(&report);
+                }
+            }
+            Command::Put {
+                file,
+                target,
+                put,
+                s3,
+            } => {
+                let ObjectSource::S3(object) = target.parse::<ObjectSource>()? else {
+                    bail!("put needs an s3://bucket/key target");
+                };
+                let resolver = s3.resolver(program, engine.quiet)?;
+                let mut target = S3ObjectTarget::new(
+                    resolver.s3_endpoint,
+                    object.bucket,
+                    object.key,
+                    resolver.s3_auth,
+                );
+                if let Some(provider) = put.provider {
+                    target.provider = provider;
+                }
+                let display = target.to_string();
+                let uploader = engine.uploader(program, put)?;
+                let prepared = uploader.prepare(UploadJob {
+                    source: UploadSource::open(file)?,
+                    target,
+                    metadata: put.metadata()?,
+                    overwrite: put.overwrite(),
+                })?;
+                let counter = uploader.clone();
+                let _ticker =
+                    Ticker::counting(move || counter.bytes_sent(), "sent", program, engine.quiet);
+                let report = match uploader.upload(&prepared).await {
+                    Ok(report) => report,
+                    Err(err) => {
+                        if let Some(open) = err.downcast_ref::<UploadLeftOpen>() {
+                            // the one place the capability is shown: the user needs it to abort
+                            eprintln!(
+                                "{program}: open multipart upload for {}: --upload-id {}",
+                                open.target(),
+                                open.upload_id().as_str()
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+                if engine.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_upload(&report);
+                }
+                match &report.outcome {
+                    UploadOutcome::Uploaded { .. } => {}
+                    UploadOutcome::Conflict => {
+                        bail!("{display}: the write condition failed; nothing was written")
+                    }
+                    UploadOutcome::Unknown { reason } => {
+                        bail!("{display}: could not tell whether the upload landed: {reason}")
+                    }
                 }
             }
             Command::PullStage {

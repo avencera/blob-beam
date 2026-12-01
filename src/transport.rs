@@ -17,11 +17,11 @@ use eyre::{Result, eyre};
 use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::client::{HttpClient, failure};
+use crate::client::{HttpClient, failure, status_error};
 use crate::retry::AttemptError;
 use crate::s3proto::S3Error;
 use crate::sigv4::PayloadHash;
-use crate::source::Auth;
+use crate::source::{Auth, RemoteObject};
 use crate::types::{RedactedUrl, Sha256Hex};
 
 /// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
@@ -94,6 +94,40 @@ impl Transport {
             .acquire_owned()
             .await
             .map_err(|_| eyre!("request budget closed"))
+    }
+
+    /// One `GET` of a small whole body (a listing, a manifest) under a budget permit; anything
+    /// but `200` is classified as the read path does
+    pub(crate) async fn get_bytes(
+        &self,
+        object: &RemoteObject,
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Result<Bytes, AttemptError> {
+        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
+        let client = self.client();
+        let response = client.send(Method::GET, object, headers).await?;
+        if response.status() != StatusCode::OK {
+            return Err(status_error(client, response, "GET").await);
+        }
+        client.read_body(response, limit).await
+    }
+
+    /// One `HEAD` under a budget permit: `None` for `404`, the headers for any `2xx`, and any
+    /// other status classified as the read path does
+    pub(crate) async fn head(
+        &self,
+        object: &RemoteObject,
+        headers: &HeaderMap,
+    ) -> Result<Option<HeaderMap>, AttemptError> {
+        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
+        let client = self.client();
+        let response = client.send(Method::HEAD, object, headers).await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => Ok(Some(response.inner.headers().clone())),
+            _ => Err(status_error(client, response, "HEAD").await),
+        }
     }
 
     /// Sends one write request under a budget permit and reads its (small) response body

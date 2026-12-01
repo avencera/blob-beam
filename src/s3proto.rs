@@ -13,6 +13,7 @@ use std::str::FromStr;
 use eyre::{Result, WrapErr, bail, eyre};
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use serde::{Serialize, Serializer};
 
 use crate::checksum::Crc64Nvme;
 use crate::types::parse_decimal;
@@ -21,11 +22,15 @@ use crate::types::parse_decimal;
 const MAX_DEPTH: usize = 16;
 
 /// A multipart upload ID, opaque and non-empty, made of visible ASCII so it can go in a query
+///
+/// The ID is a capability: anyone holding it with the key's credentials can add parts, complete
+/// or abort the upload. So it has no `Display`, its `Debug` is redacted, and it only reaches a
+/// request through [`UploadId::as_str`]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct UploadId(String);
 
 impl UploadId {
-    /// The ID as S3 sent it
+    /// The ID as S3 sent it, for request queries only
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -42,15 +47,9 @@ impl FromStr for UploadId {
     }
 }
 
-impl fmt::Display for UploadId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 impl fmt::Debug for UploadId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UploadId({})", self.0)
+        f.write_str("UploadId(<redacted>)")
     }
 }
 
@@ -138,8 +137,50 @@ impl fmt::Debug for ETag {
     }
 }
 
+impl Serialize for ETag {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// An object version ID from `x-amz-version-id`, opaque visible ASCII; S3 sends `null` for an
+/// object written while versioning was off or suspended, which is kept as given
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VersionId(String);
+
+impl VersionId {
+    /// The ID as S3 sent it
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for VersionId {
+    type Err = eyre::Report;
+
+    fn from_str(text: &str) -> Result<Self> {
+        if text.is_empty() || text.len() > 1024 || !text.bytes().all(|b| b.is_ascii_graphic()) {
+            bail!("malformed version ID ({} bytes)", text.len());
+        }
+        Ok(Self(text.to_string()))
+    }
+}
+
+impl fmt::Display for VersionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for VersionId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
 /// How S3 computed an object's checksum
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ChecksumType {
     /// A checksum of the whole object's bytes, the same however it was split into parts
     FullObject,
