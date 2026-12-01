@@ -14,15 +14,16 @@ use blob_beam::s3proto::ChecksumType;
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::upload::{
-    ChecksumMode, Confirmation, LocalRange, ObjectMetadata, Overwrite, PartSize, PreparedUpload,
-    Provider, S3ObjectTarget, SinglePutMax, UploadBudget, UploadConfig, UploadJob, UploadLeftOpen,
-    UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader,
+    ChecksumMode, Confirmation, LocalRange, ObjectMetadata, Overwrite, PartSize, PayloadSigning,
+    PreparedUpload, Provider, S3ObjectTarget, SinglePutMax, UploadBudget, UploadConfig, UploadJob,
+    UploadLeftOpen, UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader,
 };
 
 use crate::crc64::{crc64nvme, to_header};
 use crate::mock_s3::{Fault, MockS3, Op};
 use crate::support::{data, transport_config};
 use crate::write::{REGION, credentials, signer};
+use sha2::{Digest, Sha256};
 
 const MIB: u64 = 1 << 20;
 
@@ -50,6 +51,7 @@ fn config(memory: u64, single_put_max: u64) -> UploadConfig {
             max_delay: Duration::from_millis(50),
         },
         drop_page_cache: true,
+        ..UploadConfig::default()
     }
 }
 
@@ -119,6 +121,13 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     let dir = tempfile::tempdir().unwrap();
     // an uneven last part: 5 MiB + 5 MiB + 123 bytes
     let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 123, 1);
+    // part 1's reply is held so the other parts are on the wire at the same time
+    mock.fault(
+        Op::UploadPart,
+        Some(1),
+        Fault::DelayResponse(Duration::from_millis(300)),
+        1,
+    );
     let (uploader, events) = uploader();
     let mut job = job(&path, target(&mock, "dir/a b.bin"), Overwrite::Always);
     job.metadata.insert("Run", "p1 test").unwrap();
@@ -636,6 +645,18 @@ async fn a_409_on_complete_restarts_with_a_new_upload() {
         },
         1,
     );
+    // a writer without s3:ListBucket gets 403 for HEAD of a missing key; the restart goes on
+    // and the condition on the next Complete decides
+    mock.fault(
+        Op::HeadObject,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        1,
+    );
     let (uploader, events) = uploader();
     let report = run(
         &uploader,
@@ -645,6 +666,7 @@ async fn a_409_on_complete_restarts_with_a_new_upload() {
     uploaded(&report);
     assert_eq!(mock.object("/bucket/r").unwrap().data, bytes);
     assert_eq!(report.restarts, 1);
+    assert_eq!(mock.requests_of(Op::HeadObject).len(), 1);
     assert_eq!(mock.requests_of(Op::CreateMultipartUpload).len(), 2);
     assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
     assert_eq!(mock.requests_of(Op::UploadPart).len(), 4);
@@ -661,6 +683,17 @@ async fn invalid_part_is_reconciled_with_list_parts() {
     let (path, bytes) = source(dir.path(), "ip.bin", 2 * PART + 1, 17);
     // part 2 lands, but its reply names another ETag, so Complete says InvalidPart
     mock.fault(Op::UploadPart, Some(2), Fault::WrongETag, 1);
+    // a store whose error message quotes the upload ID
+    mock.fault(
+        Op::ListParts,
+        None,
+        Fault::Reply {
+            status: 503,
+            headers: Vec::new(),
+            body: "<Error><Code>ServiceUnavailable</Code><Message>Upload mock-upload-1.x_y is busy</Message></Error>".into(),
+        },
+        1,
+    );
     let (uploader, events) = uploader();
     let report = run(
         &uploader,
@@ -670,7 +703,7 @@ async fn invalid_part_is_reconciled_with_list_parts() {
     uploaded(&report);
     assert_eq!(mock.object("/bucket/ip").unwrap().data, bytes);
     assert_eq!(report.resent_parts, 1);
-    assert_eq!(mock.requests_of(Op::ListParts).len(), 1);
+    assert_eq!(mock.requests_of(Op::ListParts).len(), 2);
     let resent: Vec<_> = mock
         .requests_of(Op::UploadPart)
         .into_iter()
@@ -678,7 +711,10 @@ async fn invalid_part_is_reconciled_with_list_parts() {
         .collect();
     assert_eq!(resent.len(), 2);
     assert_eq!(mock.requests_of(Op::CompleteMultipartUpload).len(), 2);
-    assert!(joined(&events).contains("resending 1 parts"));
+    let events = joined(&events);
+    assert!(events.contains("resending 1 parts"), "{events}");
+    assert!(events.contains("Upload <upload-id> is busy"), "{events}");
+    assert_no_upload_id(&events);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -725,11 +761,26 @@ async fn a_fatal_part_error_aborts_the_upload() {
         },
         10,
     );
+    // parts 1 and 3 are still on the wire when part 2 fails
+    for part in [1, 3] {
+        mock.fault(
+            Op::UploadPart,
+            Some(part),
+            Fault::DelayResponse(Duration::from_millis(400)),
+            1,
+        );
+    }
     let (uploader, _) = uploader();
     let prepared = uploader
         .prepare(job(&path, target(&mock, "denied"), Overwrite::Always))
         .unwrap();
+    let started = Instant::now();
     let err = uploader.upload(&prepared).await.unwrap_err();
+    // S3 may keep a part still in progress at abort time, so the abort waits for parts 1 and 3
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the abort raced parts still in flight"
+    );
     let message = format!("{err:#}");
     assert!(message.contains("AccessDenied"), "{message}");
     assert!(message.contains("aborted"), "{message}");
@@ -766,4 +817,135 @@ async fn an_upload_that_cannot_be_aborted_is_reported_with_its_id() {
     let message = format!("{err:#} {err:?} {open:?}");
     assert!(message.contains("lifecycle rule"), "{message}");
     assert_no_upload_id(&message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_replies_are_proved_even_with_no_retries_left() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut no_retries = config(4 * PART, MIB);
+    no_retries.retry.max_retries = 0;
+    let (uploader, _) = uploader_on(transport_config(), no_retries);
+
+    // a single PutObject that landed but whose reply was lost
+    let (small, small_bytes) = source(dir.path(), "small.bin", 1000, 30);
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::LoseResponse { clobber: false },
+        1,
+    );
+    let report = run(
+        &uploader,
+        job(&small, target(&mock, "small"), Overwrite::Always),
+    )
+    .await;
+    assert_eq!(uploaded(&report).2, Confirmation::Head);
+    assert_eq!(mock.object("/bucket/small").unwrap().data, small_bytes);
+    assert_eq!(mock.requests_of(Op::PutObject).len(), 1);
+
+    // a Complete that landed but whose reply was lost, on an endpoint that denies Abort: HEAD
+    // settles it before any abort is tried
+    let (big, big_bytes) = source(dir.path(), "big.bin", PART + 3, 31);
+    mock.fault(
+        Op::CompleteMultipartUpload,
+        None,
+        Fault::LoseResponse { clobber: false },
+        1,
+    );
+    mock.fault(
+        Op::AbortMultipartUpload,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: "<Error><Code>AccessDenied</Code></Error>".into(),
+        },
+        1,
+    );
+    let report = run(
+        &uploader,
+        job(&big, target(&mock, "big"), Overwrite::Always),
+    )
+    .await;
+    assert_eq!(uploaded(&report).2, Confirmation::Head);
+    assert_eq!(mock.object("/bucket/big").unwrap().data, big_bytes);
+    assert!(mock.requests_of(Op::AbortMultipartUpload).is_empty());
+
+    // a PutObject that never reached the store stays a failure
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::Reply {
+            status: 503,
+            headers: Vec::new(),
+            body: "<Error><Code>ServiceUnavailable</Code></Error>".into(),
+        },
+        1,
+    );
+    let err = uploader
+        .upload(
+            &uploader
+                .prepare(job(&small, target(&mock, "never"), Overwrite::Always))
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no object from this write"),
+        "{err:#}"
+    );
+    assert!(mock.object("/bucket/never").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_payloads_carry_each_bodys_sha256() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut signed = config(4 * PART, MIB);
+    signed.payload = PayloadSigning::Sha256;
+    let (uploader, _) = uploader_on(transport_config(), signed);
+    let (small, small_bytes) = source(dir.path(), "small.bin", 1000, 32);
+    let (big, big_bytes) = source(dir.path(), "big.bin", PART + 9, 33);
+    for (path, key) in [(&small, "small"), (&big, "big")] {
+        uploaded(&run(&uploader, job(path, target(&mock, key), Overwrite::Always)).await);
+    }
+    assert_eq!(mock.object("/bucket/small").unwrap().data, small_bytes);
+    assert_eq!(mock.object("/bucket/big").unwrap().data, big_bytes);
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let put = &mock.requests_of(Op::PutObject)[0];
+    assert_eq!(put.headers["x-amz-content-sha256"], sha(&small_bytes));
+    let mut parts = mock.requests_of(Op::UploadPart);
+    parts.sort_by(|a, b| a.target.cmp(&b.target));
+    let part = PART as usize;
+    assert_eq!(
+        parts[0].headers["x-amz-content-sha256"],
+        sha(&big_bytes[..part])
+    );
+    assert_eq!(
+        parts[1].headers["x-amz-content-sha256"],
+        sha(&big_bytes[part..])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_changed_after_prepare_sends_nothing() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, _) = source(dir.path(), "edited.bin", 2 * PART, 34);
+    let (uploader, _) = uploader();
+    let prepared = uploader
+        .prepare(job(&path, target(&mock, "edited"), Overwrite::Always))
+        .unwrap();
+    // same size, new bytes: only the change times give it away
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"edited", 0)
+        .unwrap();
+    let err = uploader.upload(&prepared).await.unwrap_err();
+    assert!(format!("{err:#}").contains("changed"), "{err:#}");
+    assert!(mock.requests().is_empty(), "nothing was sent");
 }

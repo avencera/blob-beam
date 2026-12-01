@@ -201,6 +201,14 @@ impl WriteBody {
         }
     }
 
+    /// `bytes` signed with `digest`, their SHA-256 computed earlier (off the async runtime)
+    pub(crate) fn with_sha256(bytes: Bytes, digest: Sha256Hex) -> Self {
+        Self {
+            bytes,
+            payload: PayloadHash::Sha256(digest),
+        }
+    }
+
     /// The body length, sent as `Content-Length`
     pub fn len(&self) -> u64 {
         self.bytes.len() as u64

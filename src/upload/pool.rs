@@ -92,13 +92,18 @@ impl BufferPool {
 
     /// The smallest free buffer that holds `len` bytes, or a new one once free buffers have been
     /// released to make room under the budget
+    ///
+    /// A lent buffer's capacity never exceeds the budget share its holder took, so the buffers
+    /// lent out never add up to more than the budget: a free buffer is only reused when its
+    /// capacity is within the share for `len`
     fn take(&self, len: usize) -> Vec<u8> {
+        let share = units(len as u64) * UNIT;
         let mut free = self.inner.free.lock().expect("pool lock");
         let best = free
             .buffers
             .iter()
             .enumerate()
-            .filter(|(_, buffer)| buffer.capacity() >= len)
+            .filter(|(_, buffer)| buffer.capacity() >= len && buffer.capacity() as u64 <= share)
             .min_by_key(|(_, buffer)| buffer.capacity())
             .map(|(index, _)| index);
         if let Some(index) = best {
@@ -189,8 +194,8 @@ mod tests {
         let waiting = tokio::time::timeout(Duration::from_millis(50), pool.acquire(4096)).await;
         assert!(waiting.is_err());
         drop(clone);
-        let third = pool.acquire(1000).await.unwrap();
-        assert_eq!(third.as_ref().len(), 1000);
+        let third = pool.acquire(4000).await.unwrap();
+        assert_eq!(third.as_ref().len(), 4000);
         assert_eq!(
             third.as_ref().as_ptr(),
             first_ptr,
@@ -203,5 +208,19 @@ mod tests {
         let big = pool.acquire(8192).await.unwrap();
         assert_eq!(big.as_ref().len(), 8192);
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 8192);
+    }
+
+    #[tokio::test]
+    async fn a_small_buffer_never_borrows_a_large_one() {
+        // 9 KiB: one 8 KiB part and one 1 KiB part at a time
+        let pool = BufferPool::new(9 * 1024);
+        drop(pool.acquire(8192).await.unwrap());
+        // the free 8 KiB buffer is too big for a 1 KiB share, so a 1 KiB one is made instead
+        let small = pool.acquire(1024).await.unwrap();
+        assert_eq!(small.buffer.capacity(), 1024);
+        // the 8 KiB buffer is still there for the large part, and the pool holds 9 KiB in all
+        let large = pool.acquire(8192).await.unwrap();
+        assert_eq!(large.buffer.capacity(), 8192);
+        assert_eq!(pool.inner.free.lock().unwrap().allocated, 9 * 1024);
     }
 }

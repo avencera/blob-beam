@@ -16,6 +16,7 @@ use crate::source::S3Endpoint;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+const TIB: u64 = 1 << 40;
 
 /// The smallest part S3 accepts, except for the last part of an upload
 pub const MIN_PART_SIZE: u64 = 5 * MIB;
@@ -38,9 +39,11 @@ pub const MAX_SINGLE_PUT: u64 = 5 * GIB;
 /// | MinIO | none | yes |
 /// | Other | none | refused |
 ///
-/// Size limits (5 MiB to 5 GiB parts, 10,000 parts, 5 GiB per `PutObject`) are the same for all
-/// of them (R2's from <https://developers.cloudflare.com/r2/platform/limits/>). CRC64NVME on R2 and
-/// MinIO is untested, so it is used there only when asked for. R2's conditional `PutObject` and
+/// Every provider takes parts of at least 5 MiB and at most 10,000 of them. R2 caps one request
+/// (a `PutObject` or a part) at 5 GiB less 5 MiB and an object at 5 TiB less 5 GiB
+/// (<https://developers.cloudflare.com/r2/platform/limits/>); the others take 5 GiB requests and
+/// whatever 10,000 of them make (see [`Provider::max_request`]). CRC64NVME on R2 and MinIO is
+/// untested, so it is used there only when asked for. R2's conditional `PutObject` and
 /// `CompleteMultipartUpload` are from Cloudflare's S3 API page
 /// (<https://developers.cloudflare.com/r2/api/s3/api/>); MinIO's are from MinIO's own
 /// description of the feature and depend on the server version
@@ -77,6 +80,22 @@ impl Provider {
     /// to be honored; without that a conditional upload would silently overwrite
     pub fn conditional_writes(self) -> bool {
         matches!(self, Self::Aws | Self::R2 | Self::MinIo)
+    }
+
+    /// The largest body one request may carry, as a `PutObject` or as one part
+    pub fn max_request(self) -> u64 {
+        match self {
+            Self::R2 => MAX_SINGLE_PUT - 5 * MIB,
+            Self::Aws | Self::MinIo | Self::Other => MAX_SINGLE_PUT,
+        }
+    }
+
+    /// The largest object the provider stores
+    pub fn max_object(self) -> u64 {
+        match self {
+            Self::R2 => 5 * TIB - 5 * GIB,
+            Self::Aws | Self::MinIo | Self::Other => u64::from(MAX_PARTS) * MAX_PART_SIZE,
+        }
     }
 
     /// The checksum used when the configuration does not choose one
@@ -133,6 +152,18 @@ impl FromStr for ChecksumMode {
             other => bail!("unknown checksum {other:?}; expected crc64nvme or none"),
         }
     }
+}
+
+/// Whether request bodies are inside the SigV4 signature
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PayloadSigning {
+    /// `UNSIGNED-PAYLOAD`: integrity rests on TLS and the checksum headers, with no extra hashing
+    #[default]
+    Unsigned,
+    /// The SHA-256 of every body in the signature, for buckets whose policy refuses unsigned
+    /// payloads; each part is hashed once, with its checksum, on the blocking pool
+    Sha256,
 }
 
 /// What an upload may replace, sent as a condition on the request that creates the object
@@ -288,18 +319,27 @@ pub struct PartPlan {
 
 impl PartPlan {
     /// Splits `len` bytes into parts of `part_size`, grown (to a whole MiB) when 10,000 parts
-    /// would not cover the object; refuses an empty object and one too large for 10,000 parts
-    /// of 5 GiB
-    pub fn new(len: u64, part_size: PartSize) -> Result<Self> {
+    /// would not cover the object; refuses an empty object, one larger than `provider` stores,
+    /// and parts larger than one `provider` request
+    pub fn new(len: u64, part_size: PartSize, provider: Provider) -> Result<Self> {
         if len == 0 {
             bail!("an empty object is sent with one PutObject, not as a multipart upload");
         }
+        if len > provider.max_object() {
+            bail!(
+                "{} is larger than the {} objects {provider} stores",
+                format_bytes(len),
+                format_bytes(provider.max_object())
+            );
+        }
         let needed = len.div_ceil(u64::from(MAX_PARTS)).div_ceil(MIB) * MIB;
         let part_size = part_size.get().max(needed);
-        if part_size > MAX_PART_SIZE {
+        if part_size > provider.max_request() {
             bail!(
-                "{} is too large for S3: 10,000 parts of at most 5 GiB",
-                format_bytes(len)
+                "{} needs {} parts, larger than the {} one {provider} request takes",
+                format_bytes(len),
+                format_bytes(part_size),
+                format_bytes(provider.max_request())
             );
         }
         let count = u16::try_from(len.div_ceil(part_size)).expect("at most 10,000 parts");
@@ -357,19 +397,38 @@ mod tests {
 
     #[test]
     fn plans_stay_within_ten_thousand_parts() {
-        let plan = PartPlan::new(64 * MIB * 3 + 7, PartSize::DEFAULT).unwrap();
+        let plan = PartPlan::new(64 * MIB * 3 + 7, PartSize::DEFAULT, Provider::Aws).unwrap();
         assert_eq!((plan.count(), plan.part_size()), (4, 64 * MIB));
         assert_eq!(plan.range(PartNumber::new(4).unwrap()), (3 * 64 * MIB, 7));
         // one byte over 10,000 minimum parts grows the part size to the next whole MiB
         let plan = PartPlan::new(
             10_000 * MIN_PART_SIZE + 1,
             PartSize::new(MIN_PART_SIZE).unwrap(),
+            Provider::Aws,
         )
         .unwrap();
         assert_eq!(plan.part_size(), 6 * MIB);
         assert_eq!(plan.count(), 8334);
-        assert!(PartPlan::new(10_000 * MAX_PART_SIZE + 1, PartSize::DEFAULT).is_err());
-        assert!(PartPlan::new(0, PartSize::DEFAULT).is_err());
+        assert!(
+            PartPlan::new(10_000 * MAX_PART_SIZE + 1, PartSize::DEFAULT, Provider::Aws).is_err()
+        );
+        assert!(PartPlan::new(0, PartSize::DEFAULT, Provider::Aws).is_err());
+        // R2 stores at most 5 TiB less 5 GiB, in requests of at most 5 GiB less 5 MiB
+        let r2_max = 5 * TIB - 5 * GIB;
+        let plan = PartPlan::new(r2_max, PartSize::DEFAULT, Provider::R2).unwrap();
+        assert!(plan.part_size() <= Provider::R2.max_request());
+        assert!(PartPlan::new(r2_max + 1, PartSize::DEFAULT, Provider::R2).is_err());
+        assert!(
+            PartPlan::new(6 * GIB, PartSize::new(MAX_PART_SIZE).unwrap(), Provider::R2).is_err()
+        );
+        assert!(
+            PartPlan::new(
+                6 * GIB,
+                PartSize::new(MAX_PART_SIZE).unwrap(),
+                Provider::Aws
+            )
+            .is_ok()
+        );
     }
 
     #[test]

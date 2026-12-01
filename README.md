@@ -265,14 +265,18 @@ request budget. It is the building block for S3 uploads, and it differs from the
      overrides the guess from the host).
    - A part size outside 5 MiB to 5 GiB, a memory budget smaller than one part, or an object
      that needs parts larger than the memory budget to stay within 10,000 parts.
+   - An object or part larger than the provider stores: R2 takes objects up to 5 TiB less
+     5 GiB and requests (a `PutObject` or one part) up to 5 GiB less 5 MiB; the others take
+     5 GiB requests and 10,000 parts.
 
    A file up to `--single-put-max` (64 MiB) that fits the memory budget goes as one
    `PutObject`. Anything else is a multipart upload of `--part-size` parts (64 MiB, grown to
    the next whole MiB when 10,000 would not cover the file), all the same size but the last.
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
    so a path renamed or replaced mid-upload cannot mix two files. Its device, inode, size,
-   `mtime` and `ctime` are recorded at open and checked again before the `PutObject` or
-   `CompleteMultipartUpload`; any change fails the upload and nothing is committed.
+   `mtime` and `ctime` are recorded at open and checked again when the upload starts and before
+   the `PutObject` or `CompleteMultipartUpload`; any change fails the upload and nothing is
+   committed.
 3. **Buffers.** Part buffers come from one pool of `--memory` bytes (4 GiB), reused across parts
    and uploads. A buffer goes back to the pool only when the last reference to its bytes drops,
    so a body still owned by a connection is never overwritten. Each part is read and
@@ -285,7 +289,8 @@ request budget. It is the building block for S3 uploads, and it differs from the
    until tested). The multipart upload is created with `x-amz-checksum-algorithm: CRC64NVME` and
    `x-amz-checksum-type: FULL_OBJECT`, and completed with the whole-object CRC, combined from the
    part CRCs without reading the file again, so the store checks the assembled object end to
-   end. Every new object carries `x-amz-meta-blob-beam-write: <uuid>`, a marker unique to this
+   end. Bodies go as `UNSIGNED-PAYLOAD`; `--signed-payload` signs each body's SHA-256 instead
+   (hashed with its CRC on the blocking pool) for buckets whose policy requires it. Every new object carries `x-amz-meta-blob-beam-write: <uuid>`, a marker unique to this
    write. Retries, backoff, `Retry-After` and stall detection are those of downloads; a part's
    retry count restarts only once the part is acknowledged. Acknowledged ranges are dropped from
    the page cache with `--drop-page-cache`.
@@ -294,16 +299,20 @@ request budget. It is the building block for S3 uploads, and it differs from the
    - `InvalidPart`: one `ListParts` pass, which resends every part whose size, ETag or CRC does
      not match what was acknowledged, then completes again.
    - `409 ConditionalRequestConflict`: the upload is aborted and started over with a new upload
-     ID, up to 3 times, as long as the condition still holds.
+     ID, up to 3 times, unless a `HeadObject` shows the condition already fails (a HEAD that
+     is denied leaves it to the condition on the next Complete).
    - `412`, or `404` for `--if-match` on a missing key: the outcome is `conflict`, and the
      upload is aborted.
 6. **Ambiguous replies.** A retry can meet its own earlier attempt: a lost Complete reply turns
    the retry into `NoSuchUpload`, and a lost conditional `PutObject` reply turns it into `412`.
    Then `HeadObject` with `x-amz-checksum-mode: ENABLED` decides: the object counts as uploaded
    only if it carries this write's marker, the source size and (with checksums) the
-   `FULL_OBJECT` CRC. Otherwise the outcome is `unknown`, never a success.
-7. **Failure.** A fatal error stops scheduling parts and aborts the multipart upload. If the
-   abort itself fails, the error says so and `blob-beam put` prints the upload ID (the one place
+   `FULL_OBJECT` CRC. Otherwise the outcome is `unknown`, never a success. The same check runs
+   when every attempt of a `PutObject` or Complete failed without a definite reply, since one
+   of them may have landed.
+7. **Failure.** A fatal error stops every part from starting another attempt, waits for the
+   attempts already on the wire (S3 may still store a part in progress during an abort), then
+   aborts the multipart upload. If the abort itself fails, the error says so and `blob-beam put` prints the upload ID (the one place
    it is shown; it is a capability and appears in no URL, event or other error).
 
 There is no upload journal yet: a process killed mid-upload leaves its multipart upload open,
@@ -377,6 +386,7 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--single-put-max` | `64MiB` | largest file sent as one `PutObject` |
 | `--checksum` | `crc64nvme` on AWS, `none` elsewhere | `crc64nvme` or `none` |
 | `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |
+| `--signed-payload` | off | sign each body's SHA-256 instead of `UNSIGNED-PAYLOAD` |
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
 `--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report

@@ -67,7 +67,8 @@
 //! is never sent (it is for SDKs). Per-part `<ChecksumCRC64NVME>` in the Complete body is
 //! documented as optional; it is sent anyway, since no page says S3 accepts a `FULL_OBJECT`
 //! Complete without it. With [`ChecksumMode::None`] none of these checksum headers or elements
-//! is sent. Bodies go as `UNSIGNED-PAYLOAD`, except the small Complete body, which is signed.
+//! is sent. Bodies go as `UNSIGNED-PAYLOAD` unless [`UploadConfig::payload`] asks for
+//! [`PayloadSigning::Sha256`]; the small Complete body is always signed.
 //!
 //! Conditions (`If-None-Match: *`, `If-Match: <etag>`) go only on `PutObject` and
 //! `CompleteMultipartUpload`, and are signed. A `412` is a failed condition; a `404` to
@@ -123,7 +124,7 @@ mod target;
 pub use file::{FileIdentity, LocalRange, UploadSource};
 pub use limits::{
     ChecksumMode, MAX_PART_SIZE, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART_SIZE, Overwrite, PartPlan,
-    PartSize, Provider, SinglePutMax, UploadBudget,
+    PartSize, PayloadSigning, Provider, SinglePutMax, UploadBudget,
 };
 pub use metadata::{
     META_PREFIX, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
@@ -148,6 +149,8 @@ pub struct UploadConfig {
     /// The checksum to send; `None` uses the provider's default (CRC64NVME on AWS, none
     /// elsewhere until tested)
     pub checksum: Option<ChecksumMode>,
+    /// Whether bodies are signed (SHA-256) or sent as `UNSIGNED-PAYLOAD`
+    pub payload: PayloadSigning,
     /// Retries per request (per part, counted since that part's last acknowledgment)
     pub retry: RetryPolicy,
     /// Drop acknowledged bytes of the source from the page cache
@@ -160,6 +163,7 @@ impl Default for UploadConfig {
             budget: UploadBudget::default(),
             single_put_max: SinglePutMax::default(),
             checksum: None,
+            payload: PayloadSigning::Unsigned,
             retry: RetryPolicy::default(),
             drop_page_cache: true,
         }
@@ -509,10 +513,11 @@ impl Uploader {
         let pool = &self.inner.pool;
         let len = job.source.len();
         let connections = self.inner.transport.config().connections.get();
-        let (method, buffer) = if len <= config.single_put_max.get() && pool.fits(len) {
+        let single_max = config.single_put_max.get().min(provider.max_request());
+        let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
-            let plan = PartPlan::new(len, config.budget.part_size())?;
+            let plan = PartPlan::new(len, config.budget.part_size(), provider)?;
             if !pool.fits(plan.part_size()) {
                 bail!(
                     "{} needs {} parts to stay within 10,000, which is more than the {} memory budget; raise the memory budget",

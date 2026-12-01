@@ -32,9 +32,9 @@ use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_fi
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
-    ChecksumMode, ObjectMetadata, Overwrite, PartSize, Provider, S3ObjectTarget, SinglePutMax,
-    UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod,
-    UploadOutcome, UploadReport, UploadSource, Uploader,
+    ChecksumMode, ObjectMetadata, Overwrite, PartSize, PayloadSigning, Provider, S3ObjectTarget,
+    SinglePutMax, UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen,
+    UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -265,6 +265,10 @@ struct PutArgs {
     /// The store behind the endpoint: aws, r2, minio or other [default: from the endpoint host]
     #[arg(long)]
     provider: Option<Provider>,
+    /// Sign every body's SHA-256 instead of sending UNSIGNED-PAYLOAD, for buckets whose policy
+    /// requires it
+    #[arg(long)]
+    signed_payload: bool,
 }
 
 /// An ETag as typed on a command line, where the surrounding quotes are easy to lose
@@ -282,6 +286,11 @@ impl PutArgs {
             budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
             single_put_max: SinglePutMax::new(self.single_put_max.0)?,
             checksum: self.checksum,
+            payload: if self.signed_payload {
+                PayloadSigning::Sha256
+            } else {
+                PayloadSigning::Unsigned
+            },
             retry: RetryPolicy {
                 max_retries,
                 ..RetryPolicy::default()
