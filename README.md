@@ -176,9 +176,10 @@ fn main() -> blob_beam::cli::Result<()> {
    - A retry resumes mid-chunk, after the last byte received. If every byte of a chunk arrived
      but the body still failed, the whole chunk is fetched again.
    - There is no whole-request timeout, and decompression is off, so lengths are exact.
-5. **Write.** Bytes are coalesced into 2 MiB buffers and written with `pwrite` on the
-   blocking pool. A shared semaphore bounds the buffers in flight, so memory stays at about
-   `connections × 2 × 2 MiB` plus one buffer per worker.
+5. **Write.** Received chunks are kept as they arrived (no copy) until about 2 MiB have
+   gathered, then written with one vectored `pwritev` on the blocking pool. A shared semaphore
+   bounds the batches in flight, so memory stays at about `connections × 2 × 2 MiB` plus one
+   batch per worker.
 6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
    rewrites `<dest>.blob-beam.state.json`. The state records:
    - the redacted source, for people reading the file

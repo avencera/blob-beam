@@ -1,16 +1,15 @@
 //! Bounded-memory positional writes into `<dest>.blob-beam.part`
 //!
-//! Network bytes are coalesced into buffers of about 2 MiB and written with `pwrite` on the
-//! blocking pool, so disk I/O never stalls a network read; a shared semaphore bounds the buffers
-//! in flight across every file
+//! Network chunks are kept as received (no copy) until about 2 MiB have gathered, then written
+//! with one vectored `pwritev` on the blocking pool, so disk I/O never stalls a network read; a
+//! shared semaphore bounds the batches in flight across every file
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use eyre::Result;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -20,6 +19,9 @@ use crate::workfile::open_locked;
 
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
 const MAX_IN_FLIGHT: u32 = 1 << 16;
+
+/// The most slices one `pwritev` takes (Linux's `IOV_MAX`)
+const MAX_SLICES: usize = 1024;
 
 /// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
@@ -84,7 +86,8 @@ impl PartFile {
     pub(crate) fn writer(&self, offset: u64, coalesce: usize) -> ChunkWriter<'_> {
         ChunkWriter {
             part: self,
-            buffer: BytesMut::new(),
+            slices: Vec::new(),
+            buffered: 0,
             next_offset: offset,
             coalesce,
             pending: Vec::new(),
@@ -92,10 +95,13 @@ impl PartFile {
     }
 }
 
-/// Coalesces one range's bytes and submits them as positional writes
+/// Gathers one range's bytes and submits them as positional writes
 pub(crate) struct ChunkWriter<'a> {
     part: &'a PartFile,
-    buffer: BytesMut,
+    /// Received chunks not yet submitted, in order; they end at `next_offset`
+    slices: Vec<Bytes>,
+    /// The bytes in `slices`
+    buffered: usize,
     /// The offset just past every byte accepted so far (buffered or submitted)
     next_offset: u64,
     coalesce: usize,
@@ -108,11 +114,16 @@ impl ChunkWriter<'_> {
         self.next_offset
     }
 
-    /// Accepts bytes, submitting a write once the buffer reaches the coalesce size
-    pub(crate) async fn push(&mut self, data: &[u8]) -> io::Result<()> {
-        self.buffer.extend_from_slice(data);
+    /// Accepts a chunk without copying it, submitting a write once the gathered chunks reach
+    /// the coalesce size
+    pub(crate) async fn push(&mut self, data: Bytes) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.buffered += data.len();
         self.next_offset += data.len() as u64;
-        if self.buffer.len() >= self.coalesce {
+        self.slices.push(data);
+        if self.buffered >= self.coalesce || self.slices.len() >= MAX_SLICES {
             self.flush().await?;
         }
         Ok(())
@@ -120,11 +131,11 @@ impl ChunkWriter<'_> {
 
     /// Submits whatever is buffered
     pub(crate) async fn flush(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
+        if self.slices.is_empty() {
             return Ok(());
         }
-        let data: Bytes = self.buffer.split().freeze();
-        let offset = self.next_offset - data.len() as u64;
+        let slices = std::mem::take(&mut self.slices);
+        let offset = self.next_offset - std::mem::take(&mut self.buffered) as u64;
         let permit = self
             .part
             .write_permits
@@ -141,7 +152,9 @@ impl ChunkWriter<'_> {
             .map_err(io::Error::other)?;
         let file = self.part.file.clone();
         self.pending.push(tokio::task::spawn_blocking(move || {
-            let result = file.write_all_at(&data, offset);
+            let result = write_all_vectored_at(&file, &slices, offset);
+            // the chunks pin the network buffers they came from, so they go as soon as written
+            drop(slices);
             // the handle goes before the in-flight permit: once `quiesce` returns, no write still
             // holds the locked file open, so a download that gives up releases its lock at once
             drop(file);
@@ -174,7 +187,8 @@ impl ChunkWriter<'_> {
 
     /// Drops buffered bytes, waits for submitted writes, and continues at `offset`
     pub(crate) async fn rewind(&mut self, offset: u64) -> io::Result<()> {
-        self.buffer.clear();
+        self.slices.clear();
+        self.buffered = 0;
         self.settle().await?;
         self.next_offset = offset;
         Ok(())
@@ -185,5 +199,114 @@ impl ChunkWriter<'_> {
         let flushed = self.flush().await;
         let settled = self.settle().await;
         flushed.and(settled)
+    }
+}
+
+/// Writes every byte of `slices`, back to back, at `offset`
+#[cfg(target_os = "linux")]
+fn write_all_vectored_at(file: &File, slices: &[Bytes], mut offset: u64) -> io::Result<()> {
+    use std::io::IoSlice;
+    use std::os::fd::AsRawFd;
+
+    // the first unwritten slice and how much of it is already written
+    let (mut index, mut skip) = (0usize, 0usize);
+    while index < slices.len() {
+        let batch: Vec<IoSlice<'_>> = slices[index..]
+            .iter()
+            .take(MAX_SLICES)
+            .enumerate()
+            .map(|(at, slice)| IoSlice::new(if at == 0 { &slice[skip..] } else { slice }))
+            .collect();
+        let at = libc::off_t::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset too large"))?;
+        let count = libc::c_int::try_from(batch.len()).expect("at most MAX_SLICES");
+        // SAFETY: `IoSlice` is ABI-compatible with `iovec`, and every slice borrows memory that
+        // outlives the call; the descriptor is owned by `file`
+        let written = unsafe {
+            libc::pwritev(
+                file.as_raw_fd(),
+                batch.as_ptr().cast::<libc::iovec>(),
+                count,
+                at,
+            )
+        };
+        let written = match written {
+            -1 => {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            0 => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            written => written as usize,
+        };
+        offset += written as u64;
+        // step past whole slices, then into a partly written one
+        let mut left = written;
+        while left > 0 {
+            let rest = slices[index].len() - skip;
+            if left >= rest {
+                left -= rest;
+                index += 1;
+                skip = 0;
+            } else {
+                skip += left;
+                left = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes every byte of `slices`, back to back, at `offset`
+#[cfg(not(target_os = "linux"))]
+fn write_all_vectored_at(file: &File, slices: &[Bytes], mut offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    for slice in slices {
+        file.write_all_at(slice, offset)?;
+        offset += slice.len() as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gathered_chunks_land_in_order_across_flushes_and_rewinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.part");
+        let part = PartFile::lock(&path, Arc::new(Semaphore::new(4))).unwrap();
+        part.reset(Some(10_000)).unwrap();
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        // odd-sized chunks, a coalesce size that splits them unevenly, and more chunks than one
+        // pwritev takes
+        let mut writer = part.writer(0, 3000);
+        for piece in data[..2500].chunks(7) {
+            writer.push(Bytes::copy_from_slice(piece)).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        // a rewind drops what is buffered and continues at the given offset
+        writer.push(Bytes::from_static(b"garbage")).await.unwrap();
+        writer.rewind(2500).await.unwrap();
+        writer.push(Bytes::new()).await.unwrap();
+        for piece in data[2500..].chunks(1) {
+            writer.push(Bytes::copy_from_slice(piece)).await.unwrap();
+        }
+        assert_eq!(writer.next_offset(), 10_000);
+        writer.finish().await.unwrap();
+        part.quiesce().await;
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        // more slices than one pwritev takes go in batches, at the asked-for offset
+        let file = File::create(dir.path().join("y")).unwrap();
+        let slices: Vec<Bytes> = data.chunks(3).map(Bytes::copy_from_slice).collect();
+        assert!(slices.len() > MAX_SLICES);
+        write_all_vectored_at(&file, &slices, 5).unwrap();
+        let written = std::fs::read(dir.path().join("y")).unwrap();
+        assert_eq!(&written[5..], &data[..]);
     }
 }

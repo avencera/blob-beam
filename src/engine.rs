@@ -772,7 +772,7 @@ impl Fetcher {
                             )));
                         }
                         self.count(stats, data.len());
-                        writer.push(&data).await?;
+                        writer.push(data).await?;
                     }
                     Ok(())
                 }
@@ -1119,7 +1119,7 @@ impl RangeTask {
                     }
                     received += data.len() as u64;
                     self.fetcher.count(&self.stats, data.len());
-                    writer.push(&data).await?;
+                    writer.push(data).await?;
                 }
                 Ok(None) if received < range.len() => {
                     break Err(AttemptError::transient(format!(
