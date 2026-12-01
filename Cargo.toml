@@ -32,10 +32,14 @@ blake3 = { version = "1.8", features = ["mmap", "rayon"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"], optional = true }
 color-eyre = { version = "0.6", optional = true }
+# SIMD CRC-64/NVME (runtime-detected PCLMULQDQ/VPCLMULQDQ/NEON) plus checksum combining; without
+# default features it skips the C FFI and panic handler
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 eyre = "0.6"
 futures = "0.3"
 hex = "0.4"
 http = "1"
+http-body = "1"
 libc = "0.2"
 percent-encoding = "2"
 quick-xml = "0.38"

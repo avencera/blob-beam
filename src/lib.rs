@@ -8,6 +8,11 @@
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
+//! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and other
+//! engines can share one ([`Fetcher::with_transport`]). Its write path
+//! ([`Transport::send_write`]), the typed S3 replies in [`s3proto`] and CRC-64/NVME in
+//! [`checksum`] are the groundwork for S3 uploads
+//!
 //! ```no_run
 //! use std::path::PathBuf;
 //!
@@ -36,6 +41,7 @@
 
 pub mod bulk;
 pub mod cache;
+pub mod checksum;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod client;
@@ -44,11 +50,13 @@ pub mod digest;
 pub mod engine;
 pub mod manifest;
 pub mod retry;
+pub mod s3proto;
 pub mod sigv4;
 pub mod source;
 pub mod stage;
 pub mod state;
 pub mod sync;
+pub mod transport;
 pub mod types;
 mod workfile;
 mod writer;
@@ -57,4 +65,5 @@ pub use engine::{
     DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, Verification,
 };
 pub use source::{ObjectSource, RemoteObject, SourceResolver};
+pub use transport::{Transport, TransportConfig};
 pub use types::{Blake3Hex, ByteRange, ExpectedDigest, RedactedUrl, SafeRelPath, Sha256Hex};

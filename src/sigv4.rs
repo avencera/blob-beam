@@ -1,7 +1,10 @@
 //! Pure-Rust AWS Signature Version 4 (`ring::hmac` + `sha2`) and credential loading
 //!
-//! Only header-based signing of bodiless requests is needed: `GET`/`HEAD` objects and
-//! `ListObjectsV2`, sent with `x-amz-content-sha256: UNSIGNED-PAYLOAD`
+//! Requests are signed in the `Authorization` header. [`S3Signer::sign_request`] signs `host`,
+//! every `x-amz-*` header the request carries (user metadata, checksums, checksum type) and the
+//! `If-Match`/`If-None-Match` preconditions, so none of them can be altered or dropped without
+//! breaking the signature. The payload is either `UNSIGNED-PAYLOAD` (TLS and S3 checksums cover
+//! integrity) or its SHA-256, for buckets whose policy demands a signed payload
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,14 +13,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eyre::{Result, WrapErr, bail, eyre};
 use http::HeaderMap;
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderValue, IF_MATCH, IF_NONE_MATCH};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use ring::hmac;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::types::Sha256Hex;
+
 /// The `x-amz-content-sha256` value for a payload that is not hashed
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+
+/// What `x-amz-content-sha256` declares about the body, and what the signature covers
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadHash {
+    /// `UNSIGNED-PAYLOAD`: the body is outside the signature
+    Unsigned,
+    /// The SHA-256 of the exact body bytes, which the server recomputes and checks
+    Sha256(Sha256Hex),
+}
+
+impl PayloadHash {
+    /// The `x-amz-content-sha256` header value
+    pub fn header_value(&self) -> String {
+        match self {
+            Self::Unsigned => UNSIGNED_PAYLOAD.to_string(),
+            Self::Sha256(digest) => digest.to_string(),
+        }
+    }
+}
 
 /// Characters SigV4 leaves unencoded: `A-Z a-z 0-9 - _ . ~`
 pub const SIGV4_QUERY_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -378,27 +402,52 @@ impl S3Signer {
         }
     }
 
-    /// Adds `x-amz-date`, `x-amz-content-sha256: UNSIGNED-PAYLOAD`, the session token and
-    /// `Authorization` to `headers` for `method url` at `time`
-    pub fn sign(
+    /// Signs `method url` at `time`: sets `x-amz-date`, `x-amz-content-sha256` (from `payload`)
+    /// and the session token, then adds `Authorization` over `host`, every `x-amz-*` header in
+    /// `headers` and `If-Match`/`If-None-Match` when present
+    ///
+    /// Header values are canonicalized as SigV4 asks (trimmed, inner runs of spaces collapsed,
+    /// repeated headers joined with `,`); a value that is not visible ASCII is refused rather than
+    /// signed in a form the server would read differently
+    pub fn sign_request(
         &self,
         method: &str,
         url: &Url,
         headers: &mut HeaderMap,
+        payload: PayloadHash,
         time: &AmzDate,
     ) -> Result<()> {
+        let mut set = |name: &'static str, value: &str| -> Result<()> {
+            headers.insert(name, HeaderValue::from_str(value)?);
+            Ok(())
+        };
+        set("x-amz-content-sha256", &payload.header_value())?;
+        set("x-amz-date", &time.date_time)?;
+        match &self.credentials.session_token {
+            Some(token) => set("x-amz-security-token", token.expose())?,
+            None => {
+                headers.remove("x-amz-security-token");
+            }
+        }
+
         let mut signed = BTreeMap::new();
         signed.insert("host".to_string(), host_header(url)?);
-        signed.insert(
-            "x-amz-content-sha256".to_string(),
-            UNSIGNED_PAYLOAD.to_string(),
-        );
-        signed.insert("x-amz-date".to_string(), time.date_time.clone());
-        if let Some(token) = &self.credentials.session_token {
-            signed.insert(
-                "x-amz-security-token".to_string(),
-                token.expose().to_string(),
-            );
+        for name in headers.keys() {
+            let lower = name.as_str();
+            if !(lower.starts_with("x-amz-") || *name == IF_MATCH || *name == IF_NONE_MATCH) {
+                continue;
+            }
+            let values = headers
+                .get_all(name)
+                .iter()
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(canonical_header_value)
+                        .map_err(|_| eyre!("header {lower} has a value that is not visible ASCII"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            signed.insert(lower.to_string(), values.join(","));
         }
         let request = CanonicalRequest {
             method: method.to_string(),
@@ -408,21 +457,20 @@ impl S3Signer {
                 url.path().to_string()
             },
             query: canonical_query(url.query()),
-            headers: signed.clone(),
-            payload_hash: UNSIGNED_PAYLOAD.to_string(),
+            headers: signed,
+            payload_hash: payload.header_value(),
         };
         let auth = authorization(&request, &self.credentials, &self.region, "s3", time);
-        for (name, value) in signed.into_iter().filter(|(name, _)| name != "host") {
-            headers.insert(
-                HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_str(&value)?,
-            );
-        }
         let mut auth = HeaderValue::from_str(&auth)?;
         auth.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth);
         Ok(())
     }
+}
+
+/// SigV4's `Trimall`: strips surrounding whitespace and collapses each inner run of spaces to one
+pub fn canonical_header_value(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -577,11 +625,16 @@ mod tests {
         let url =
             Url::parse("https://acct.r2.cloudflarestorage.com:8443/bucket/a%20b.bin").unwrap();
         let mut headers = HeaderMap::new();
+        // neither a plain header nor a range is signed
+        headers.insert("range", HeaderValue::from_static("bytes=0-9"));
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
         let time = AmzDate {
             date_time: "20250101T000000Z".into(),
             date: "20250101".into(),
         };
-        signer.sign("GET", &url, &mut headers, &time).unwrap();
+        signer
+            .sign_request("GET", &url, &mut headers, PayloadHash::Unsigned, &time)
+            .unwrap();
         assert_eq!(headers["x-amz-content-sha256"], UNSIGNED_PAYLOAD);
         assert_eq!(headers["x-amz-security-token"], "TOKEN");
         let auth = headers[AUTHORIZATION].to_str().unwrap();
@@ -594,6 +647,86 @@ mod tests {
             )
         );
         assert!(headers[AUTHORIZATION].is_sensitive());
+    }
+
+    /// A PUT with user metadata (one value with runs of spaces), a CRC64NVME checksum, a
+    /// checksum type and `If-None-Match`; the expected values come from botocore's
+    /// `S3SigV4Auth` and a separate stdlib implementation (`tests/fixtures/sigv4-put-vector.py`),
+    /// not from this module
+    #[test]
+    fn sign_request_matches_botocore_put_vector() {
+        let mut credentials = creds(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+        credentials.session_token = Some(Secret::new("SESSIONTOKEN"));
+        let signer = S3Signer::new(credentials, "us-east-1");
+        let url = Url::parse(
+            "https://examplebucket.s3.amazonaws.com/photos/a%20b.jpg?partNumber=3&uploadId=VXBsb2FkSUQ",
+        )
+        .unwrap();
+        let time = AmzDate {
+            date_time: "20130524T000000Z".into(),
+            date: "20130524".into(),
+        };
+        let body = b"hello multipart part three\n";
+        let signed_headers = "SignedHeaders=host;if-none-match;x-amz-checksum-crc64nvme;\
+            x-amz-checksum-type;x-amz-content-sha256;x-amz-date;x-amz-meta-blake3;\
+            x-amz-meta-note;x-amz-security-token";
+        let cases = [
+            (
+                PayloadHash::Unsigned,
+                "400581aa0397c6b1991dbd683f1902ac7a1e3a7b228f48a951892d63abcab6d6",
+            ),
+            (
+                PayloadHash::Sha256(Sha256Hex::digest(body)),
+                "053d6955d6608e56ba5c49dce43864c0aac5b8bbfac182e89bd1003886e655ef",
+            ),
+        ];
+        for (payload, signature) in cases {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                (
+                    "x-amz-meta-blake3",
+                    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+                ),
+                ("x-amz-meta-note", "  two   spaces  inside "),
+                ("x-amz-checksum-crc64nvme", "rosUhgp5mIg="),
+                ("x-amz-checksum-type", "FULL_OBJECT"),
+                ("if-none-match", "*"),
+            ] {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            signer
+                .sign_request("PUT", &url, &mut headers, payload, &time)
+                .unwrap();
+            assert_eq!(
+                headers[AUTHORIZATION].to_str().unwrap(),
+                format!(
+                    "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+                     {signed_headers}, Signature={signature}"
+                ),
+                "{payload:?}"
+            );
+            assert_eq!(headers["x-amz-content-sha256"], payload.header_value());
+        }
+    }
+
+    #[test]
+    fn sign_request_refuses_values_it_cannot_canonicalize() {
+        let signer = S3Signer::new(creds("AKID", "SECRET"), "us-east-1");
+        let url = Url::parse("https://b.s3.amazonaws.com/k").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-meta-name",
+            HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap(),
+        );
+        let time = AmzDate::from_system_time(UNIX_EPOCH);
+        let err = signer
+            .sign_request("PUT", &url, &mut headers, PayloadHash::Unsigned, &time)
+            .unwrap_err();
+        assert!(err.to_string().contains("x-amz-meta-name"), "{err}");
+        assert!(!headers.contains_key(AUTHORIZATION));
     }
 
     #[test]

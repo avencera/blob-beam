@@ -14,7 +14,7 @@ use blob_beam::source::{Addressing, ObjectSource, S3Auth, S3Endpoint, SourceReso
 use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 
 use crate::server::{Logged, Reply, TestServer};
-use crate::support::{CHUNK, config, data, fetcher};
+use crate::support::{CHUNK, config, data, fetcher, fetcher_on, transport_config};
 
 fn credentials() -> AwsCredentials {
     AwsCredentials {
@@ -363,9 +363,9 @@ async fn bulk_downloads_share_one_connection_budget() {
             size: None,
         });
     }
-    let mut cfg = config();
-    cfg.connections = NonZeroUsize::new(3).unwrap();
-    let (fetcher, _) = fetcher(cfg);
+    let mut transport = transport_config();
+    transport.connections = NonZeroUsize::new(3).unwrap();
+    let (fetcher, _) = fetcher_on(transport, config());
     let dir = tempfile::tempdir().unwrap();
     let options = BulkOptions {
         file_concurrency: NonZeroUsize::new(3).unwrap(),

@@ -11,9 +11,9 @@ use crate::types::parse_decimal;
 /// The longest `Retry-After` honored
 pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
 
-/// One failed attempt, classified
+/// One failed attempt, classified so the caller knows whether to try again
 #[derive(Debug)]
-pub(crate) enum AttemptError {
+pub enum AttemptError {
     /// Worth retrying (transport resets, stalls, `408`, `429`, `5xx`, short bodies)
     Transient {
         /// Why, with any URL already redacted
@@ -37,8 +37,8 @@ impl AttemptError {
         Self::Fatal(report.into())
     }
 
-    /// The error as a final report once retries run out
-    pub(crate) fn into_report(self, attempts: u32) -> eyre::Report {
+    /// The error as a final report once retries run out after `attempts` attempts
+    pub fn into_report(self, attempts: u32) -> eyre::Report {
         match self {
             Self::Transient { reason, .. } => {
                 eyre::eyre!("{reason} (gave up after {attempts} attempts)")

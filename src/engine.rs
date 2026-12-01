@@ -19,34 +19,30 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use crate::client::{ClientOptions, HttpClient, Response, status_error};
+use crate::client::{Response, status_error};
 use crate::digest::digest_file_like;
 use crate::retry::{AttemptError, RetryPolicy};
 use crate::source::RemoteObject;
 use crate::state::{ResumeState, Validator};
+use crate::transport::{Transport, TransportConfig};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
 use crate::writer::PartFile;
 
 /// The smallest chunk the auto-scaler picks for a medium file
 pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
 
-/// Engine settings
+/// Download engine settings; client-level settings (connection budget, stall timeout, HTTP/2)
+/// live in [`TransportConfig`]
 #[derive(Clone, Copy, Debug)]
 pub struct FetchConfig {
     /// Range workers per file
     pub concurrency: NonZeroUsize,
-    /// Requests in flight across every file (the global connection budget)
-    pub connections: NonZeroUsize,
     /// The largest range one request covers
     pub chunk_size: NonZeroU64,
     /// Files at or below this size use one stream
     pub min_parallel_size: u64,
     /// Retry and backoff settings
     pub retry: RetryPolicy,
-    /// The longest wait for headers or any single body read
-    pub stall_timeout: Duration,
-    /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker
-    pub http2: bool,
     /// Bytes coalesced per positional write
     pub write_buffer: NonZeroUsize,
     /// How often completed chunks are synced and recorded in the resume state
@@ -59,12 +55,9 @@ impl Default for FetchConfig {
     fn default() -> Self {
         Self {
             concurrency: NonZeroUsize::new(16).expect("non-zero"),
-            connections: NonZeroUsize::new(16).expect("non-zero"),
             chunk_size: NonZeroU64::new(16 << 20).expect("non-zero"),
             min_parallel_size: 4 << 20,
             retry: RetryPolicy::default(),
-            stall_timeout: Duration::from_secs(45),
-            http2: false,
             write_buffer: NonZeroUsize::new(2 << 20).expect("non-zero"),
             checkpoint_interval: Duration::from_secs(1),
             drop_page_cache: true,
@@ -357,15 +350,15 @@ struct RunStats {
 }
 
 struct Inner {
-    client: HttpClient,
+    transport: Transport,
     config: FetchConfig,
-    connections: Arc<Semaphore>,
     write_permits: Arc<Semaphore>,
     events: EventSink,
     bytes_total: AtomicU64,
 }
 
-/// The shared downloader: one HTTP client, connection budget and write budget for every file
+/// The shared downloader: one [`Transport`] (HTTP client and request budget) and one disk write
+/// budget for every file
 #[derive(Clone)]
 pub struct Fetcher {
     inner: Arc<Inner>,
@@ -374,34 +367,46 @@ pub struct Fetcher {
 impl fmt::Debug for Fetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fetcher")
+            .field("transport", &self.inner.transport)
             .field("config", &self.inner.config)
             .finish_non_exhaustive()
     }
 }
 
 impl Fetcher {
-    /// Builds a fetcher
+    /// Builds a fetcher on its own transport with [`TransportConfig::default`]
     pub fn new(config: FetchConfig, events: EventSink) -> Result<Self> {
-        let client = HttpClient::new(ClientOptions {
-            http2: config.http2,
-            max_connections: config.connections.get(),
-            stall_timeout: config.stall_timeout,
-        })?;
-        Ok(Self {
+        Ok(Self::with_transport(
+            Transport::new(TransportConfig::default())?,
+            config,
+            events,
+        ))
+    }
+
+    /// Builds a fetcher on `transport`, sharing its client and request budget with whatever
+    /// else uses it
+    pub fn with_transport(transport: Transport, config: FetchConfig, events: EventSink) -> Self {
+        // two buffered writes per request in flight keep the network ahead of the disk
+        let write_permits = transport.config().connections.get() * 2;
+        Self {
             inner: Arc::new(Inner {
-                client,
+                transport,
                 config,
-                connections: Arc::new(Semaphore::new(config.connections.get())),
-                write_permits: Arc::new(Semaphore::new(config.connections.get() * 2)),
+                write_permits: Arc::new(Semaphore::new(write_permits)),
                 events,
                 bytes_total: AtomicU64::new(0),
             }),
-        })
+        }
     }
 
-    /// The settings
+    /// The engine settings
     pub fn config(&self) -> &FetchConfig {
         &self.inner.config
+    }
+
+    /// The transport, to share with other engines
+    pub fn transport(&self) -> &Transport {
+        &self.inner.transport
     }
 
     /// Bytes received so far by every download of this fetcher
@@ -414,12 +419,7 @@ impl Fetcher {
     }
 
     async fn connection(&self) -> Result<OwnedSemaphorePermit> {
-        self.inner
-            .connections
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| eyre!("connection budget closed"))
+        self.inner.transport.request_permit().await
     }
 
     /// Runs `attempt` until it succeeds, fails fatally, or exhausts retries
@@ -470,13 +470,18 @@ impl Fetcher {
             let _permit = self.connection().await.map_err(AttemptError::Fatal)?;
             let response = self
                 .inner
-                .client
+                .transport
+                .client()
                 .send(Method::GET, object, &HeaderMap::new())
                 .await?;
             if response.status() != StatusCode::OK {
-                return Err(status_error(&self.inner.client, response, "GET").await);
+                return Err(status_error(self.inner.transport.client(), response, "GET").await);
             }
-            self.inner.client.read_body(response, limit).await
+            self.inner
+                .transport
+                .client()
+                .read_body(response, limit)
+                .await
         })
         .await
     }
@@ -487,7 +492,7 @@ impl Fetcher {
     }
 
     async fn probe_once(&self, object: &RemoteObject) -> Result<Probe, AttemptError> {
-        let client = &self.inner.client;
+        let client = self.inner.transport.client();
         let permit = self.connection().await.map_err(AttemptError::Fatal)?;
         let head = client.send(Method::HEAD, object, &HeaderMap::new()).await?;
         match head.status() {
@@ -752,7 +757,7 @@ impl Fetcher {
         stats: &RunStats,
     ) -> Result<u64> {
         remove_if_exists(&paths.state)?;
-        let client = &self.inner.client;
+        let client = self.inner.transport.client();
         self.with_retries(&job.object.url, Some(stats), || {
             let first = first.take();
             async move {
@@ -1086,7 +1091,7 @@ impl RangeTask {
         range: ByteRange,
         writer: &mut crate::writer::ChunkWriter<'_>,
     ) -> Result<(), AttemptError> {
-        let client = &self.fetcher.inner.client;
+        let client = self.fetcher.inner.transport.client();
         let mut headers = HeaderMap::new();
         headers.insert(
             RANGE,

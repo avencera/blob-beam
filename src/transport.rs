@@ -1,0 +1,280 @@
+//! The shared transport: one HTTP client, its settings and the request budget, so downloads
+//! and uploads in one process draw from a single connection limit instead of each sizing its
+//! own
+//!
+//! Reads go through [`crate::engine::Fetcher`]. Writes (`PUT`, `POST`, `DELETE`) go through
+//! [`Transport::send_write`], which differs from the read path on purpose: it never follows a
+//! redirect (a replayed write body could land on another host), it always sends an exact
+//! `Content-Length`, and it times out on body progress rather than on reads
+
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use eyre::{Result, eyre};
+use http::{HeaderMap, Method, StatusCode};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::client::{HttpClient, failure};
+use crate::retry::AttemptError;
+use crate::s3proto::S3Error;
+use crate::sigv4::PayloadHash;
+use crate::source::Auth;
+use crate::types::{RedactedUrl, Sha256Hex};
+
+/// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportConfig {
+    /// Requests in flight across everything sharing the transport (the global connection budget)
+    pub connections: NonZeroUsize,
+    /// The longest wait for response headers, any single body read, or upload body progress
+    pub stall_timeout: Duration,
+    /// Allow HTTP/2 instead of one HTTP/1.1 connection per request (needs the `http2` feature)
+    pub http2: bool,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            connections: NonZeroUsize::new(16).expect("non-zero"),
+            stall_timeout: Duration::from_secs(45),
+            http2: false,
+        }
+    }
+}
+
+struct Inner {
+    client: HttpClient,
+    budget: Arc<Semaphore>,
+    config: TransportConfig,
+}
+
+/// The HTTP client plus the request budget; cloning is cheap and clones share both
+#[derive(Clone)]
+pub struct Transport {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transport")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transport {
+    /// Builds the client; fails if `http2` is asked for without the `http2` feature
+    pub fn new(config: TransportConfig) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Inner {
+                client: HttpClient::new(&config)?,
+                budget: Arc::new(Semaphore::new(config.connections.get())),
+                config,
+            }),
+        })
+    }
+
+    /// The settings
+    pub fn config(&self) -> &TransportConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn client(&self) -> &HttpClient {
+        &self.inner.client
+    }
+
+    /// Waits for a slot in the request budget; the request may run while the permit lives
+    pub(crate) async fn request_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.inner
+            .budget
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| eyre!("request budget closed"))
+    }
+
+    /// Sends one write request under a budget permit and reads its (small) response body
+    ///
+    /// Any status other than a redirect comes back as a [`WriteResponse`] for the caller to
+    /// classify. Transport failures, a body that makes no progress for `stall_timeout`, and no
+    /// response headers within `stall_timeout` of the body's last byte are
+    /// [`AttemptError::Transient`]. A redirect, a success that arrives before the whole body
+    /// was sent, and a caller-supplied `Host` header are [`AttemptError::Fatal`]. Once the call
+    /// returns, any body bytes not yet sent are cut off and their connection closed, so a write
+    /// never runs on outside its permit
+    pub async fn send_write(
+        &self,
+        request: WriteRequest<'_>,
+    ) -> Result<WriteResponse, AttemptError> {
+        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
+        self.inner.client.send_write(request).await
+    }
+}
+
+/// The methods [`Transport::send_write`] sends
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteMethod {
+    /// `PUT`: `PutObject`, `UploadPart`
+    Put,
+    /// `POST`: `CreateMultipartUpload`, `CompleteMultipartUpload`
+    Post,
+    /// `DELETE`: `AbortMultipartUpload`, `DeleteObject`
+    Delete,
+}
+
+impl WriteMethod {
+    /// The HTTP method
+    pub fn as_method(self) -> Method {
+        match self {
+            Self::Put => Method::PUT,
+            Self::Post => Method::POST,
+            Self::Delete => Method::DELETE,
+        }
+    }
+}
+
+/// A request body and the payload hash that goes with it; the hash is computed from the bytes
+/// here, so the two cannot disagree
+#[derive(Clone, Debug)]
+pub struct WriteBody {
+    bytes: Bytes,
+    payload: PayloadHash,
+}
+
+impl WriteBody {
+    /// No body; its SHA-256 is a constant, so it is always sent as a signed payload
+    pub fn empty() -> Self {
+        Self::sha256(Bytes::new())
+    }
+
+    /// `bytes` sent as `UNSIGNED-PAYLOAD`, relying on TLS and S3 checksums for integrity
+    pub fn unsigned(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            payload: PayloadHash::Unsigned,
+        }
+    }
+
+    /// `bytes` with their SHA-256 in the signature, for buckets that refuse unsigned payloads;
+    /// hashes the whole body now, so call it off the async runtime for large bodies
+    pub fn sha256(bytes: Bytes) -> Self {
+        Self {
+            payload: PayloadHash::Sha256(Sha256Hex::digest(&bytes)),
+            bytes,
+        }
+    }
+
+    /// The body length, sent as `Content-Length`
+    pub fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Whether the body is empty
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The payload hash the request is signed with
+    pub fn payload(&self) -> PayloadHash {
+        self.payload
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+/// Called with the size of each body slice as it is handed to the connection: bytes sent, which
+/// says nothing about whether the server accepted the request
+pub type SendProgress = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// The default cap on a write response body; S3 write replies are small XML documents
+pub const DEFAULT_WRITE_RESPONSE_LIMIT: usize = 1 << 20;
+
+/// One write request
+pub struct WriteRequest<'a> {
+    /// The method
+    pub method: WriteMethod,
+    /// The exact URL, query included
+    pub url: &'a RedactedUrl,
+    /// How the request authenticates; SigV4 signs every `x-amz-*` header and `If-Match`/
+    /// `If-None-Match` in `headers`
+    pub auth: &'a Auth,
+    /// Request headers; `Content-Length` and the signing headers are set by the transport
+    pub headers: HeaderMap,
+    /// The body
+    pub body: WriteBody,
+    /// Body progress, if the caller wants it
+    pub progress: Option<SendProgress>,
+    /// The largest response body read; a larger one fails the request
+    pub response_limit: usize,
+}
+
+impl<'a> WriteRequest<'a> {
+    /// A request with no extra headers, no progress callback and the default response limit
+    pub fn new(method: WriteMethod, url: &'a RedactedUrl, auth: &'a Auth, body: WriteBody) -> Self {
+        Self {
+            method,
+            url,
+            auth,
+            headers: HeaderMap::new(),
+            body,
+            progress: None,
+            response_limit: DEFAULT_WRITE_RESPONSE_LIMIT,
+        }
+    }
+}
+
+impl fmt::Debug for WriteRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteRequest")
+            .field("method", &self.method)
+            .field("url", self.url)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A write's response, read whole: any status but a redirect
+#[derive(Debug)]
+pub struct WriteResponse {
+    /// The status
+    pub status: StatusCode,
+    /// The response headers (ETag, checksums, version ID)
+    pub headers: HeaderMap,
+    /// The response body, at most the request's `response_limit`; empty for an error status
+    /// whose body could not be read (the status alone is the outcome)
+    pub body: Bytes,
+    /// The URL the request went to, redacted
+    pub url: RedactedUrl,
+}
+
+impl WriteResponse {
+    /// A response header as text, if present and visible ASCII
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    /// The S3 error document in the body, if there is one
+    pub fn s3_error(&self) -> Option<S3Error> {
+        S3Error::parse(&self.body)
+    }
+
+    /// Classifies an unexpected status like the read path does: `408`, `429` and `5xx` are
+    /// transient (honoring `Retry-After`), anything else is fatal; the message carries only the
+    /// S3 error code and safe request ID, since an error `Message` can quote the request's
+    /// query (an upload ID) that the redacted URL hides
+    pub fn into_error(self, context: &str) -> AttemptError {
+        failure(
+            self.status,
+            &self.url,
+            &self.headers,
+            self.s3_error().map(|error| error.to_string()),
+            context,
+            SystemTime::now(),
+        )
+    }
+}
