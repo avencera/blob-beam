@@ -148,6 +148,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' INT TERM
 
+# bash runs a trap only once its foreground command returns, so long steps run in the
+# background and are waited for, which a signal interrupts at once
+bg() {
+	"$@" &
+	wait "$!"
+}
+
 fetch() {
 	local name=$1 sha256=$2 dest=$bindir/$1
 	# credentials go to curl on stdin, never on its command line
@@ -190,8 +197,8 @@ ulimit -n "$(ulimit -Hn)" || true
 } | tee "$results/machine.txt"
 
 drop_cache() {
-	sync
-	"$bb" drop-cache "$tree"
+	bg sync
+	bg "$bb" drop-cache "$tree"
 	if [[ $EUID -eq 0 ]]; then
 		echo 3 >/proc/sys/vm/drop_caches
 	fi
@@ -202,8 +209,9 @@ gen_args=(--root "$tree" --manifest "$work/manifest.json" --split-bytes "$split_
 [[ -n ${BENCH_SCALE:-} ]] && gen_args+=(--scale "$BENCH_SCALE")
 [[ -n ${BENCH_SMALL_FILES:-} ]] && gen_args+=(--small-files "$BENCH_SMALL_FILES")
 start=$(date +%s)
-"$bb" gen "${gen_args[@]}" | tee "$results/gen.json"
-sync
+bg "$bb" gen "${gen_args[@]}" >"$results/gen.json"
+cat "$results/gen.json"
+bg sync
 log "gen: done and synced in $(($(date +%s) - start))s"
 
 # a cold-cache read of the split files, all at once, as the disk's own ceiling
@@ -244,10 +252,10 @@ for label in $runs; do
 		exit 2
 		;;
 	esac
-	if "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
+	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
 		--log "$results/$label.log" -- "${cmd[@]}"; then
 		log "run $label: uploaded"
-		if "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
+		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
 			--out "$results/$label.verify.json" >/dev/null; then
 			log "run $label: verified $(head -c 400 "$results/$label.verify.json")"
 		else
@@ -259,7 +267,7 @@ for label in $runs; do
 		tail -n 40 "$results/$label.log" || true
 		failed+=("$label")
 	fi
-	"$bb" delete --prefix "${root}$label/" >"$results/$label.delete.json"
+	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.delete.json"
 	log "run $label: $(cat "$results/$label.delete.json")"
 done
 
