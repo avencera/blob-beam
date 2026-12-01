@@ -604,7 +604,7 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 
 ```sh
 just check     # fmt, clippy and tests for default, --no-default-features and --all-features
-just package   # the crate as crates.io receives it, built as a dependency with each feature set
+just package   # the crate as crates.io receives it, built as a dependency with and without cli and http2
 just doc       # the docs.rs build, with rustdoc warnings as errors
 ```
 

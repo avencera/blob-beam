@@ -76,6 +76,7 @@ package *args:
     pub fn run() -> blob_beam::cli::Result<()> {
         blob_beam::cli::run_as(\"my-fetch\")
     }"
+    consumer library-http2 "{ path = \"$package\", default-features = false, features = [\"http2\"] }" "$fetcher"
     consumer all "{ path = \"$package\", features = [\"http2\"] }" "$fetcher"
 
 # the docs.rs build, with every rustdoc warning an error

@@ -8,12 +8,13 @@
 #        git tag vX.Y.Z
 #        git push origin vX.Y.Z
 #
-# The tag checks that the crate's version, its CHANGELOG.md entry and master all agree
-# with it, so a wrong tag fails before anything is published. Once the crates-io
-# environment's reviewer approves, the workflow publishes the crate to crates.io, then
-# a GitHub release with the tag's CHANGELOG.md entry as its notes. crates.io trusts
-# this workflow and environment through OIDC, so no token is stored. Each publish
-# skips what already exists, so "Re-run failed jobs" finishes a partial release.
+# The tag runs the CI checks and tests, and checks that the crate's version, its
+# CHANGELOG.md entry and master all agree with it, so a wrong tag fails before
+# anything is published. Once the crates-io environment's reviewer approves, the
+# workflow publishes the crate to crates.io, then a GitHub release with the tag's
+# CHANGELOG.md entry as its notes. crates.io trusts this workflow and environment
+# through OIDC, so no token is stored. Each publish skips what already exists, so
+# "Re-run failed jobs" finishes a partial release.
 #
 # crates.io accepts a trusted publisher only for a crate that exists, so 0.1.0 was
 # published by hand with an API token
@@ -70,6 +71,13 @@ jobs:
       - name: Build the docs
         run: just doc
 
+  # the CI checks and tests on Linux and macOS, run against the tagged commit so a
+  # release never waits on a separate workflow's result
+  ci:
+    name: CI
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   # checks a tag before anything is published: the crate's version must match it,
   # CHANGELOG.md needs its entry, which becomes the GitHub release notes, and the
   # tagged commit must be on master
@@ -114,7 +122,7 @@ jobs:
   crates-publish:
     name: Publish to crates.io
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [crate, release-check]
+    needs: [crate, ci, release-check]
     runs-on: ubuntu-24.04
     environment:
       name: crates-io
