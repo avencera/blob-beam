@@ -64,6 +64,7 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
             job(&b_path, target(&mock, "dup"), Overwrite::Always),
         ],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
     let err = uploader
         .upload_plan(&plan, BulkUploadOptions::default())
@@ -107,6 +108,7 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
             jobs: vec![0, 1],
             mode: WholeFileDigestMode::Report,
         }],
+        growing: Vec::new(),
     };
     let err = uploader.prepare_plan(&misaligned).unwrap_err();
     assert!(format!("{err:#}").contains("multiples of"), "{err:#}");
@@ -131,6 +133,7 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
             jobs: vec![0],
             mode: WholeFileDigestMode::Report,
         }],
+        growing: Vec::new(),
     };
     let err = uploader.prepare_plan(&gap).unwrap_err();
     assert!(format!("{err:#}").contains("not the whole"), "{err:#}");
@@ -148,6 +151,7 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
             jobs: vec![0],
             mode: WholeFileDigestMode::metadata("blake3").unwrap(),
         }],
+        growing: Vec::new(),
     };
     let err = uploader.prepare_plan(&meta_clash).unwrap_err();
     assert!(format!("{err:#}").contains("requested twice"), "{err:#}");
@@ -600,6 +604,7 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
             job(&fail_small_path, target(&mock, "fail"), Overwrite::Always),
         ],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
 
     // release the 403 gate only once `keep` has stored part 1 AND part 3 is held on the wire,
@@ -742,6 +747,7 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
             jobs: vec![0, 1],
             mode: WholeFileDigestMode::Report,
         }],
+        growing: Vec::new(),
     };
 
     let mock_state = mock.state.clone();
@@ -923,6 +929,7 @@ async fn truncating_source_during_metadata_hashing_returns_error() {
             },
         }],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
     let (uploader, _) = make_uploader(&state, 2, 16 * MIB, 4 * MIB);
     let err = uploader
@@ -1005,6 +1012,7 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
             },
         ],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
 
     // budget = 8 MiB: big1 (10 MiB) starts at used=0, part 1 (5 MiB) releases down to 5 MiB;
@@ -1051,6 +1059,7 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
             },
         ],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
     let (uploader2, _) = make_uploader(&state2, 4, 4 * PART, MIB);
     uploader2
@@ -1190,6 +1199,7 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
             job(&fail_path, target(&mock, "fail"), Overwrite::Always),
         ],
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
     let err = uploader1
         .upload_plan(&plan1, BulkUploadOptions::default())
@@ -1246,6 +1256,7 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
             jobs: vec![0],
             mode: WholeFileDigestMode::Report,
         }],
+        growing: Vec::new(),
     };
     let err = uploader2
         .upload_plan(&plan2, BulkUploadOptions::default())

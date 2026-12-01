@@ -1163,6 +1163,7 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
             .map(|obj| make_job(obj, &server))
             .collect(),
         whole_files: Vec::new(),
+        growing: Vec::new(),
     };
     let options = BulkUploadOptions {
         max_open_uploads: NonZeroUsize::new(16).unwrap(),

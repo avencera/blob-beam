@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::types::Blake3Hex;
 use crate::upload::digest::PartTree;
+use crate::upload::growing::{GrowingJob, PreparedGrowing};
 use crate::upload::journal::endpoint_label;
 use crate::upload::limits::{MAX_PARTS, format_bytes};
 use crate::upload::metadata::MetadataName;
@@ -73,11 +74,16 @@ pub struct WholeFileDigest {
 /// A set of objects to upload together under one global scheduler
 #[derive(Clone, Debug, Default)]
 pub struct UploadPlan {
-    /// Objects to upload; targets must be distinct
+    /// Objects to upload from closed files; targets must be distinct
     pub jobs: Vec<UploadJob>,
     /// Optional groups of split-range jobs covering one local file whose whole-file BLAKE3 is
     /// computed
     pub whole_files: Vec<WholeFileDigest>,
+    /// Files still being written, each a multipart session of the large lane ordered by its
+    /// [`GrowingJob::expected_len`]; while one waits for bytes it holds one of the
+    /// [`BulkUploadOptions::max_open_uploads`] slots but no buffer or connection, so the other
+    /// sessions keep going. Their reports follow those of [`UploadPlan::jobs`]
+    pub growing: Vec<GrowingJob>,
 }
 
 /// Settings for one [`Uploader::upload_plan`] run
@@ -124,7 +130,8 @@ pub struct WholeFileDigestReport {
 /// What one [`Uploader::upload_plan`] run did
 #[derive(Clone, Debug, Serialize)]
 pub struct BulkUploadReport {
-    /// One report per object in the plan, in plan order
+    /// One report per object in the plan, in plan order: [`UploadPlan::jobs`], then
+    /// [`UploadPlan::growing`]
     pub objects: Vec<UploadReport>,
     /// Whole-file BLAKE3 reports for each [`WholeFileDigest`] group, in group order
     pub whole_files: Vec<WholeFileDigestReport>,
@@ -194,6 +201,7 @@ pub(crate) struct PreparedWholeFile {
 #[derive(Clone, Debug)]
 pub struct PreparedUploadPlan {
     pub(crate) jobs: Vec<PreparedUpload>,
+    pub(crate) growing: Vec<PreparedGrowing>,
     pub(crate) whole_files: Vec<PreparedWholeFile>,
     /// For each job index, the index of its [`PreparedWholeFile`] group, if any
     pub(crate) job_whole_file: Vec<Option<usize>>,
@@ -203,6 +211,11 @@ impl PreparedUploadPlan {
     /// The prepared jobs, in the original plan order
     pub fn jobs(&self) -> &[PreparedUpload] {
         &self.jobs
+    }
+
+    /// The prepared growing files, in the original plan order
+    pub fn growing(&self) -> &[PreparedGrowing] {
+        &self.growing
     }
 }
 
@@ -214,23 +227,27 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
     }
 
     // refuse colliding targets up front
-    let mut seen_logical: HashSet<(String, String, String)> =
-        HashSet::with_capacity(plan.jobs.len());
-    let mut seen_urls: HashSet<String> = HashSet::with_capacity(plan.jobs.len());
-    for (index, job) in plan.jobs.iter().enumerate() {
+    let targets = plan
+        .jobs
+        .iter()
+        .map(|job| &job.target)
+        .chain(plan.growing.iter().map(|job| &job.target));
+    let count = plan.jobs.len() + plan.growing.len();
+    let mut seen_logical: HashSet<(String, String, String)> = HashSet::with_capacity(count);
+    let mut seen_urls: HashSet<String> = HashSet::with_capacity(count);
+    for (index, target) in targets.enumerate() {
         let logical = (
-            endpoint_label(&job.target.endpoint),
-            job.target.bucket.to_string(),
-            job.target.key.to_string(),
+            endpoint_label(&target.endpoint),
+            target.bucket.to_string(),
+            target.key.to_string(),
         );
-        let url = job
-            .target
+        let url = target
             .url()
-            .wrap_err_with(|| format!("plan job {index} ({})", job.target))?
+            .wrap_err_with(|| format!("plan object {index} ({target})"))?
             .expose()
             .to_string();
         if !seen_logical.insert(logical) || !seen_urls.insert(url) {
-            bail!("upload plan targets {} more than once", job.target);
+            bail!("upload plan targets {target} more than once");
         }
     }
 
@@ -354,8 +371,20 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
         prepared_jobs.push(prepared);
     }
 
+    let growing = plan
+        .growing
+        .iter()
+        .enumerate()
+        .map(|(index, job)| {
+            uploader
+                .prepare_growing(job.clone())
+                .wrap_err_with(|| format!("preparing growing file {index} ({})", job.target))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     Ok(PreparedUploadPlan {
         jobs: prepared_jobs,
+        growing,
         whole_files,
         job_whole_file,
     })

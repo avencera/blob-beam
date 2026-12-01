@@ -6,6 +6,26 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Streaming uploads: `Uploader::writer` returns an `UploadWriter`, an `AsyncWrite` sink for
+  bytes of unknown length, with a part size fixed up front (`StreamPartSize`), a single
+  `PutObject` for streams within one part, backpressure inside the memory budget, conditional
+  writes, CRC-64/NVME and an optional BLAKE3 report. Writes are cancel-safe, and
+  `UploadWriter::stopped` lets a caller waiting on its own input notice a failed upload.
+  `blob-beam put - s3://bucket/key` uploads stdin, with `--size-hint`, and exits with the
+  error as soon as the upload fails, even while stdin stays open.
+- Growing files: `GrowingFile` follows a producer's `GrowingLen` progress over a
+  `tokio::sync::watch` channel and uploads parts as bytes are committed, alone
+  (`Uploader::prepare_growing`, `Uploader::upload_growing`) or in an `UploadPlan`
+  (`UploadPlan::growing`).
+- `UploadCounters::buffered_bytes` and `peak_buffered_bytes`.
+
+### Changed
+
+- `UploadReport::source` is an `Option<PathBuf>`, `None` for a stream.
+- `UploadPlan` has a `growing` field; build plans with `..UploadPlan::default()` or set it.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

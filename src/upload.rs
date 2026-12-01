@@ -145,6 +145,7 @@ use crate::types::{Blake3Hex, RedactedUrl};
 
 mod digest;
 mod file;
+mod growing;
 mod journal;
 mod limits;
 mod listing;
@@ -153,10 +154,12 @@ mod plan;
 mod pool;
 mod scheduler;
 mod session;
+mod streaming;
 mod target;
 
 pub use digest::ContentDigest;
 pub use file::{FileIdentity, LocalRange, UploadSource};
+pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
 pub use limits::{
     ChecksumMode, MAX_PART_SIZE, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART_SIZE, Overwrite, PartPlan,
@@ -171,11 +174,14 @@ pub use plan::{
     DEFAULT_SMALL_STREAMS, PreparedUploadPlan, TreeFile, UploadPlan, WholeFileDigest,
     WholeFileDigestMode, WholeFileDigestReport, walk_tree,
 };
+pub use streaming::{StreamDigest, StreamLayout, StreamPartSize, UploadWriter, WriterJob};
 pub use target::{RemoteObjectInfo, S3ObjectTarget};
 
 use limits::format_bytes;
 use plan::BLAKE3_HEX_LEN;
 use pool::BufferPool;
+use session::ObjectSpec;
+use streaming::WriterLink;
 use target::ObjectUrls;
 
 /// How many times one upload starts over after `409 ConditionalRequestConflict` on Complete
@@ -327,9 +333,9 @@ pub enum UploadOutcome {
 pub struct UploadReport {
     /// The object URL
     pub target: RedactedUrl,
-    /// The local file
-    pub source: PathBuf,
-    /// Where the range starts in the file
+    /// The local file, or `None` for a stream written through an [`UploadWriter`]
+    pub source: Option<PathBuf>,
+    /// Where the range starts in the file (0 for a growing file or a stream)
     pub offset: u64,
     /// The object size
     pub size: u64,
@@ -489,6 +495,10 @@ pub struct UploadCounters {
     pub bytes_sent: u64,
     /// Body bytes acknowledged by the store so far
     pub bytes_confirmed: u64,
+    /// Bytes of the memory budget held in part buffers now
+    pub buffered_bytes: u64,
+    /// The most bytes of the memory budget held in part buffers at once so far
+    pub peak_buffered_bytes: u64,
 }
 
 /// A callback for [`UploadEvent`]s
@@ -507,6 +517,9 @@ pub struct UploadLeftOpen {
     target: String,
     upload_id: UploadId,
     cause: String,
+    /// Whether a journal keeps the upload for the next run (a file upload) or nothing does (a
+    /// stream or a growing file)
+    journaled: bool,
 }
 
 impl UploadLeftOpen {
@@ -523,11 +536,19 @@ impl UploadLeftOpen {
 
 impl fmt::Display for UploadLeftOpen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}; the multipart upload for {} could not be aborted and still holds its parts. Its journal keeps it, so running the same upload again resumes it (or aborts it, if the upload changed); otherwise `blob-beam uploads abort` or an AbortIncompleteMultipartUpload lifecycle rule removes it",
-            self.cause, self.target
-        )
+        if self.journaled {
+            write!(
+                f,
+                "{}; the multipart upload for {} could not be aborted and still holds its parts. Its journal keeps it, so running the same upload again resumes it (or aborts it, if the upload changed); otherwise `blob-beam uploads abort` or an AbortIncompleteMultipartUpload lifecycle rule removes it",
+                self.cause, self.target
+            )
+        } else {
+            write!(
+                f,
+                "{}; the multipart upload for {} could not be aborted and still holds its parts until `blob-beam uploads abort` or an AbortIncompleteMultipartUpload lifecycle rule removes it",
+                self.cause, self.target
+            )
+        }
     }
 }
 
@@ -541,6 +562,17 @@ impl fmt::Debug for UploadLeftOpen {
 }
 
 impl std::error::Error for UploadLeftOpen {}
+
+/// Refuses a condition the provider is not known to honor, which would silently overwrite
+fn check_condition(target: &S3ObjectTarget, overwrite: &Overwrite) -> Result<()> {
+    let provider = target.provider;
+    if overwrite.is_conditional() && !provider.conditional_writes() {
+        bail!(
+            "{target} is on a provider ({provider}) whose conditional writes are untested, so --if-absent/--if-match could silently overwrite; set the provider explicitly if it honors If-None-Match and If-Match on PutObject and CompleteMultipartUpload"
+        );
+    }
+    Ok(())
+}
 
 struct Inner {
     transport: Transport,
@@ -622,6 +654,8 @@ impl Uploader {
             active_puts: self.inner.active_puts.load(Ordering::Relaxed),
             bytes_sent: self.inner.bytes_sent.load(Ordering::Relaxed),
             bytes_confirmed: self.inner.bytes_confirmed.load(Ordering::Relaxed),
+            buffered_bytes: self.inner.pool.lent_bytes(),
+            peak_buffered_bytes: self.inner.pool.peak_lent_bytes(),
         }
     }
 
@@ -647,12 +681,7 @@ impl Uploader {
         forced_part_size: Option<u64>,
     ) -> Result<PreparedUpload> {
         let provider = job.target.provider;
-        if job.overwrite.is_conditional() && !provider.conditional_writes() {
-            bail!(
-                "{} is on a provider ({provider}) whose conditional writes are untested, so --if-absent/--if-match could silently overwrite; set the provider explicitly if it honors If-None-Match and If-Match on PutObject and CompleteMultipartUpload",
-                job.target
-            );
-        }
+        check_condition(&job.target, &job.overwrite)?;
         let config = &self.inner.config;
         if config.checkpoint_interval.is_zero() {
             bail!("the journal checkpoint interval must be positive");
@@ -705,6 +734,88 @@ impl Uploader {
         })
     }
 
+    /// Checks that a stream can run and starts its [`UploadWriter`]: refuses a condition the
+    /// provider does not honor and a part size outside the provider's limits or the memory
+    /// budget. Must be called inside a Tokio runtime, which runs the writer's parts (and its
+    /// abort, if the writer is dropped unfinished)
+    pub fn writer(&self, job: WriterJob) -> Result<UploadWriter> {
+        self.writer_with_max_parts(job, MAX_PARTS)
+    }
+
+    /// [`Uploader::writer`] with fewer than S3's 10,000 parts allowed, so tests reach the cap
+    /// with a few parts
+    #[doc(hidden)]
+    pub fn writer_with_max_parts(&self, job: WriterJob, max_parts: u16) -> Result<UploadWriter> {
+        check_condition(&job.target, &job.overwrite)?;
+        let config = &self.inner.config;
+        let provider = job.target.provider;
+        let layout = StreamLayout::new(
+            job.part_size,
+            job.digest,
+            config.budget.part_size(),
+            provider,
+        )?
+        .with_max_parts(max_parts);
+        let max_in_flight = self.stream_workers(layout)?;
+        let spec = ObjectSpec {
+            target: job.target,
+            overwrite: job.overwrite,
+            reporting: job.digest == StreamDigest::Report,
+            checksum: config
+                .checksum
+                .unwrap_or_else(|| provider.default_checksum()),
+        };
+        let link = Arc::new(WriterLink::new());
+        let (parts, done) = session::start_writer(self, spec, job.metadata, layout, link.clone())?;
+        Ok(UploadWriter::new(
+            layout,
+            self.inner.pool.clone(),
+            max_in_flight,
+            link,
+            parts,
+            done,
+        ))
+    }
+
+    /// Checks that a growing-file upload can run: the condition, and a part size (from its
+    /// expected length) within the provider's limits and the memory budget
+    pub fn prepare_growing(&self, job: GrowingJob) -> Result<PreparedGrowing> {
+        check_condition(&job.target, &job.overwrite)?;
+        let config = &self.inner.config;
+        let provider = job.target.provider;
+        let layout = StreamLayout::new(
+            StreamPartSize::SizeHint(job.expected_len),
+            job.digest,
+            config.budget.part_size(),
+            provider,
+        )?;
+        let workers = self.stream_workers(layout)?;
+        Ok(PreparedGrowing {
+            job,
+            layout,
+            checksum: config
+                .checksum
+                .unwrap_or_else(|| provider.default_checksum()),
+            workers,
+        })
+    }
+
+    /// Parts a stream of `layout` holds at once: one buffer per connection for sending plus as
+    /// many filling, within the memory budget; refuses parts the budget cannot hold
+    fn stream_workers(&self, layout: StreamLayout) -> Result<usize> {
+        let pool = &self.inner.pool;
+        if !pool.fits(layout.part_size()) {
+            bail!(
+                "{} parts are more than the {} memory budget; raise the memory budget or lower the part size",
+                format_bytes(layout.part_size()),
+                format_bytes(self.inner.config.budget.memory())
+            );
+        }
+        let buffers = usize::try_from(pool.buffers_of(layout.part_size())).unwrap_or(usize::MAX);
+        let connections = self.inner.transport.config().connections.get();
+        Ok(buffers.min(connections.saturating_mul(2)).max(1))
+    }
+
     /// Validates an entire [`UploadPlan`] before any byte is sent: every job goes through
     /// [`Uploader::prepare`], colliding targets are refused, and every [`WholeFileDigest`]
     /// group is checked for contiguity, alignment and metadata capacity
@@ -719,6 +830,13 @@ impl Uploader {
     /// future is dropped; an [`UploadLeftOpen`] error says the abort itself failed
     pub async fn upload(&self, prepared: &PreparedUpload) -> Result<UploadReport> {
         scheduler::run_single(self, prepared).await
+    }
+
+    /// Uploads a growing file as its producer commits bytes, on its own part queue; see
+    /// [`GrowingFile`] for the producer contract. Nothing is journaled, so a failed or
+    /// interrupted run aborts its multipart upload (best effort) and starts over when run again
+    pub async fn upload_growing(&self, prepared: &PreparedGrowing) -> Result<UploadReport> {
+        scheduler::run_growing_single(self, prepared).await
     }
 
     /// Uploads every object in `plan` under one global scheduler (LPT large lane with shared
