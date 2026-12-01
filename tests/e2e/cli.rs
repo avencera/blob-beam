@@ -245,19 +245,25 @@ async fn pull_stage_cli_matches_pull_sh_environment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unparseable_secret_arguments_are_never_echoed() {
     let dir = tempfile::tempdir().unwrap();
-    // a raw space makes the source fail to parse; its query must not appear in the error
-    let output = run(
-        vec![
-            "get".into(),
-            "https://h.example/a b?Signature=SECRETSIG&X-Amz-Security-Token=SECRETTOKEN".into(),
-            dir.path().join("x").to_str().unwrap().into(),
-        ],
-        vec![],
-    )
-    .await;
-    let all = text(&output);
-    assert!(!output.status.success());
-    assert!(!all.contains("SECRET"), "{all}");
+    // a raw space in the query (and an invalid port) both fail during URL parsing before any
+    // network call; the query must not appear in either error
+    for bad_url in [
+        "https://h.invalid/a?Signature=SECRET SIG&X-Amz-Security-Token=SECRETTOKEN",
+        "https://h.invalid:99999/a?Signature=SECRETSIG&X-Amz-Security-Token=SECRETTOKEN",
+    ] {
+        let output = run(
+            vec![
+                "get".into(),
+                bad_url.into(),
+                dir.path().join("x").to_str().unwrap().into(),
+            ],
+            vec![],
+        )
+        .await;
+        let all = text(&output);
+        assert!(!output.status.success());
+        assert!(!all.contains("SECRET"), "{all}");
+    }
 
     // a signed query missing its Key-Pair-Id is refused without being printed, from a flag or
     // from the environment
@@ -665,4 +671,139 @@ async fn uploads_list_and_abort_stay_inside_their_scope() {
         stdout(&output)
     );
     assert_eq!(mock.uploads_of("/bucket/dir/creating").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_tree_uploads_skips_by_size_honors_if_absent_and_refuses_symlinks() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+
+    let big_body = data((9 << 20) + 17, 70);
+    let small_a = data(4096, 71);
+    let small_b = data(1234, 72);
+    std::fs::write(tree.join("big.bin"), &big_body).unwrap();
+    std::fs::write(tree.join("a.txt"), &small_a).unwrap();
+    std::fs::write(tree.join("nested/b.txt"), &small_b).unwrap();
+
+    // first run: upload the whole tree with --blake3 --json
+    let base_args = |extra: &[&str]| {
+        let mut args: Vec<String> = [
+            "--connections",
+            "4",
+            "-q",
+            "--json",
+            "put-tree",
+            tree.to_str().unwrap(),
+            "s3://bucket/tree/",
+            "--provider",
+            "aws",
+            "--part-size",
+            "5MiB",
+            "--memory",
+            "24MiB",
+            "--single-put-max",
+            "1MiB",
+            "--max-open-uploads",
+            "4",
+            "--small-streams",
+            "8",
+            "--hash-ahead",
+            "16MiB",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        args.extend(s3_flags(&mock, &state));
+        args
+    };
+
+    let output = run(base_args(&["--blake3"]), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["skipped"], 0);
+    assert_eq!(report["objects"].as_array().unwrap().len(), 3);
+
+    assert_eq!(mock.object("/bucket/tree/big.bin").unwrap().data, big_body);
+    assert_eq!(mock.object("/bucket/tree/a.txt").unwrap().data, small_a);
+    assert_eq!(
+        mock.object("/bucket/tree/nested/b.txt").unwrap().data,
+        small_b
+    );
+
+    let expected_hashes = [
+        ("a.txt", blake3::hash(&small_a).to_hex().to_string()),
+        ("big.bin", blake3::hash(&big_body).to_hex().to_string()),
+        ("nested/b.txt", blake3::hash(&small_b).to_hex().to_string()),
+    ];
+    for (i, (_, hash)) in expected_hashes.iter().enumerate() {
+        assert_eq!(report["objects"][i]["blake3"], hash.as_str());
+    }
+
+    // --skip-existing size: modify a.txt to a new size and add c.txt; big.bin and nested/b.txt
+    // match size and are skipped with ONE ListObjectsV2 and ZERO HeadObject calls
+    let small_a_v2 = data(5000, 73);
+    let small_c = data(777, 74);
+    std::fs::write(tree.join("a.txt"), &small_a_v2).unwrap();
+    std::fs::write(tree.join("c.txt"), &small_c).unwrap();
+    let mark = mock.mark();
+    let output = run(base_args(&["--skip-existing", "size"]), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["skipped"], 2);
+    assert_eq!(report["objects"].as_array().unwrap().len(), 2);
+    assert_eq!(mock.object("/bucket/tree/a.txt").unwrap().data, small_a_v2);
+    assert_eq!(mock.object("/bucket/tree/c.txt").unwrap().data, small_c);
+    let since = &mock.requests()[mark..];
+    assert_eq!(
+        since
+            .iter()
+            .filter(|r| r.op == Some(Op::ListObjectsV2))
+            .count(),
+        1
+    );
+    assert_eq!(
+        since
+            .iter()
+            .filter(|r| r.op == Some(Op::HeadObject))
+            .count(),
+        0,
+        "--skip-existing size must not send per-file HEAD"
+    );
+
+    // --if-absent when keys exist reports conflicts and exits non-zero
+    let output = run(base_args(&["--if-absent"]), upload_env()).await;
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["status"] == "conflict")
+    );
+
+    // refuses symlinks under DIR before sending any request
+    let link = tree.join("escape");
+    std::os::unix::fs::symlink(tree.join("a.txt"), &link).unwrap();
+    let mark = mock.mark();
+    let output = run(base_args(&[]), upload_env()).await;
+    assert!(!output.status.success());
+    assert!(text(&output).contains("symlink"), "{}", text(&output));
+    assert_eq!(mock.requests().len(), mark);
+    std::fs::remove_file(&link).unwrap();
+
+    // refuses non-UTF-8 filenames before sending any request
+    let bad_name = tree.join(OsString::from_vec(vec![b'b', 0xff, b'd']));
+    std::fs::write(&bad_name, b"x").unwrap();
+    let mark = mock.mark();
+    let output = run(base_args(&[]), upload_env()).await;
+    assert!(!output.status.success());
+    assert!(text(&output).contains("UTF-8"), "{}", text(&output));
+    assert_eq!(mock.requests().len(), mark);
 }

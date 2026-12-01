@@ -1,0 +1,1277 @@
+//! Local throughput harness comparing a reference-like per-file schedule (8 parts/object,
+//! serial split objects per file, N concurrent files) against P3a's global scheduler on a
+//! deterministic §16-shaped synthetic tree against a rate-limited, fixed-latency sink S3 server
+//!
+//! Run via `just bench-upload` (excluded from default `cargo test` with `#[ignore]`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use blob_beam::checksum::Crc64Nvme;
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+use blob_beam::transport::{Transport, TransportConfig};
+use blob_beam::types::Blake3Hex;
+use blob_beam::upload::{
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, Provider,
+    S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
+    UploadOutcome, UploadPlan, UploadSource, Uploader,
+};
+use bytes::Bytes;
+use futures::StreamExt;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+const KIB: u64 = 1 << 10;
+const MIB: u64 = 1 << 20;
+
+/// Per-connection throughput cap standing in for S3's single-stream ceiling
+const PER_CONN_BYTES_PER_SEC: u64 = 100_000_000; // 100 MB/s
+/// Fixed per-request latency standing in for in-region S3 RTT
+const REQUEST_LATENCY: Duration = Duration::from_millis(25);
+/// Shared connection budget for both schedules (matching spark-pm's `aws-run`)
+const CONNECTIONS: usize = 48;
+/// Multipart part size and single-PUT threshold
+const PART_SIZE: u64 = 8 * MIB;
+/// Total buffer memory shared by both schedules (64 × 8 MiB buffers)
+const TOTAL_MEMORY: u64 = 64 * PART_SIZE;
+/// Reference schedule per-object part concurrency (matching spark-pm's `part_concurrency = 8`)
+const REF_PARTS_PER_OBJECT: usize = 8;
+/// Reference schedule concurrent files (matching spark-pm's `aws-run` 32 files)
+const REF_FILE_CONCURRENCY: usize = 32;
+/// Active-stream sampling cadence
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Removes the disk-backed scratch directory on drop (including on panic)
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Self {
+        let base = std::env::var_os("BLOB_BEAM_BENCH_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var_os("HOME").expect("HOME set");
+                PathBuf::from(home).join(".cache/blob-beam-bench")
+            });
+        let dir = base.join(format!("run-{}", std::process::id()));
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::create_dir_all(&dir).expect("create bench scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lean HTTP/1.1 keep-alive sink S3 server with per-connection token bucket
+// and fixed request latency
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct PartDigest {
+    len: u64,
+    blake3: Blake3Hex,
+    crc64nvme: Option<Crc64Nvme>,
+    etag: String,
+}
+
+#[derive(Clone, Debug)]
+struct SinkObject {
+    total_len: u64,
+    crc64nvme: Option<Crc64Nvme>,
+    parts: Vec<(u64, Blake3Hex)>,
+}
+
+struct OpenSinkUpload {
+    path: String,
+    checksummed: bool,
+    parts: BTreeMap<u16, PartDigest>,
+}
+
+struct SinkState {
+    objects: HashMap<String, SinkObject>,
+    uploads: HashMap<String, OpenSinkUpload>,
+    next_upload: u64,
+    next_version: u64,
+}
+
+struct SinkServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<SinkState>>,
+    active_requests: Arc<AtomicUsize>,
+    active_parts: Arc<AtomicUsize>,
+    active_puts: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SinkServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl SinkServer {
+    async fn start(per_conn_bps: u64, latency: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(SinkState {
+            objects: HashMap::new(),
+            uploads: HashMap::new(),
+            next_upload: 1,
+            next_version: 1,
+        }));
+        let active_requests = Arc::new(AtomicUsize::new(0));
+        let active_parts = Arc::new(AtomicUsize::new(0));
+        let active_puts = Arc::new(AtomicUsize::new(0));
+
+        let s = state.clone();
+        let ar = active_requests.clone();
+        let ap = active_parts.clone();
+        let aput = active_puts.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = stream.set_nodelay(true);
+                let s = s.clone();
+                let ar = ar.clone();
+                let ap = ap.clone();
+                let aput = aput.clone();
+                tokio::spawn(async move {
+                    let _ = serve_conn(stream, s, ar, ap, aput, per_conn_bps, latency).await;
+                });
+            }
+        });
+        Self {
+            addr,
+            state,
+            active_requests,
+            active_parts,
+            active_puts,
+            task,
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn objects(&self) -> HashMap<String, SinkObject> {
+        self.state.lock().unwrap().objects.clone()
+    }
+
+    fn open_uploads(&self) -> usize {
+        self.state.lock().unwrap().uploads.len()
+    }
+}
+
+struct InflightGuard<'a>(&'a AtomicUsize);
+impl<'a> InflightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Simple per-connection token bucket capping read throughput at `bytes_per_sec`
+struct TokenBucket {
+    bytes_per_sec: f64,
+    burst: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(bytes_per_sec: u64) -> Self {
+        let burst = (256 * KIB) as f64;
+        Self {
+            bytes_per_sec: bytes_per_sec as f64,
+            burst,
+            tokens: burst,
+            last: Instant::now(),
+        }
+    }
+
+    async fn consume(&mut self, bytes: usize) {
+        if bytes == 0 || self.bytes_per_sec <= 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.burst);
+        self.tokens -= bytes as f64;
+        if self.tokens < 0.0 {
+            let wait_secs = -self.tokens / self.bytes_per_sec;
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
+            self.last = Instant::now();
+            self.tokens = 0.0;
+        }
+    }
+}
+
+async fn serve_conn(
+    stream: TcpStream,
+    state: Arc<Mutex<SinkState>>,
+    active_requests: Arc<AtomicUsize>,
+    active_parts: Arc<AtomicUsize>,
+    active_puts: Arc<AtomicUsize>,
+    per_conn_bps: u64,
+    latency: Duration,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, stream);
+    let mut bucket = TokenBucket::new(per_conn_bps);
+    let mut scratch = vec![0u8; 256 * 1024];
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let target = parts.next().unwrap_or_default().to_string();
+        if method.is_empty() {
+            return Ok(());
+        }
+        let mut headers = HashMap::new();
+        loop {
+            let mut header = String::new();
+            let hn = reader.read_line(&mut header).await?;
+            if hn == 0 {
+                return Ok(());
+            }
+            let trimmed = header.trim_end();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let close = headers
+            .get("connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+
+        let (path, raw_query) = target
+            .split_once('?')
+            .map_or((target.as_str(), ""), |(p, q)| (p, q));
+        let query = parse_query(raw_query);
+        let is_part =
+            method == "PUT" && query.contains_key("uploadId") && query.contains_key("partNumber");
+        let is_put = method == "PUT" && !query.contains_key("uploadId");
+
+        let _req_guard = InflightGuard::new(&active_requests);
+        let _lane_guard = if is_part {
+            Some(InflightGuard::new(&active_parts))
+        } else if is_put {
+            Some(InflightGuard::new(&active_puts))
+        } else {
+            None
+        };
+
+        // stream body through BLAKE3 + CRC64NVME under the per-connection token bucket,
+        // keeping only tiny XML control bodies in RAM
+        let keep_body = method == "POST" && query.contains_key("uploadId");
+        let mut small_body = if keep_body {
+            Vec::with_capacity(content_len)
+        } else {
+            Vec::new()
+        };
+        let mut blake3_hasher = blake3::Hasher::new();
+        let mut crc_acc = Crc64Nvme::from_u64(0);
+        let mut remaining = content_len;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            reader.read_exact(&mut scratch[..to_read]).await?;
+            if is_part || is_put {
+                bucket.consume(to_read).await;
+                blake3_hasher.update(&scratch[..to_read]);
+                let chunk_crc = Crc64Nvme::of(&scratch[..to_read]);
+                crc_acc = crc_acc.combine(chunk_crc, to_read as u64);
+            }
+            if keep_body {
+                small_body.extend_from_slice(&scratch[..to_read]);
+            }
+            remaining -= to_read;
+        }
+        let body_blake3 = Blake3Hex::from_bytes(*blake3_hasher.finalize().as_bytes());
+        let body_crc = crc_acc;
+
+        // fixed per-request latency (in-region S3 RTT)
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+
+        let (status, resp_headers, resp_body) = handle_sink_request(
+            &state,
+            &method,
+            path,
+            &query,
+            &headers,
+            content_len as u64,
+            body_blake3,
+            body_crc,
+            &small_body,
+        );
+
+        let mut head = format!("HTTP/1.1 {status} OK\r\n");
+        for (k, v) in &resp_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+        if close {
+            head.push_str("Connection: close\r\n\r\n");
+        } else {
+            head.push_str("Connection: keep-alive\r\n\r\n");
+        }
+        let stream = reader.get_mut();
+        stream.write_all(head.as_bytes()).await?;
+        if method != "HEAD" && !resp_body.is_empty() {
+            stream.write_all(&resp_body).await?;
+        }
+        stream.flush().await?;
+        if close {
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sink_request(
+    state: &Arc<Mutex<SinkState>>,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    body_len: u64,
+    body_blake3: Blake3Hex,
+    body_crc: Crc64Nvme,
+    xml_body: &[u8],
+) -> (u16, Vec<(String, String)>, Bytes) {
+    let mut state = state.lock().unwrap();
+    let has = |k: &str| query.contains_key(k);
+
+    if method == "PUT" && !has("uploadId") {
+        // PutObject
+        let crc = if let Some(sent) = headers.get("x-amz-checksum-crc64nvme") {
+            let parsed = Crc64Nvme::from_base64(sent).expect("valid CRC header");
+            assert_eq!(parsed, body_crc, "PutObject CRC64NVME mismatch on {path}");
+            Some(parsed)
+        } else {
+            None
+        };
+        let etag = format!("\"{}\"", &body_blake3.to_string()[..32]);
+        let ver = format!("v-{}", state.next_version);
+        state.next_version += 1;
+        state.objects.insert(
+            path.to_string(),
+            SinkObject {
+                total_len: body_len,
+                crc64nvme: crc,
+                parts: vec![(body_len, body_blake3)],
+            },
+        );
+        let mut h = vec![("ETag".into(), etag), ("x-amz-version-id".into(), ver)];
+        if let Some(crc) = crc {
+            h.push(("x-amz-checksum-crc64nvme".into(), crc.to_base64()));
+            h.push(("x-amz-checksum-type".into(), "FULL_OBJECT".into()));
+        }
+        return (200, h, Bytes::new());
+    }
+
+    if method == "POST" && has("uploads") {
+        // CreateMultipartUpload
+        let id = format!("sink-up-{}", state.next_upload);
+        state.next_upload += 1;
+        let checksummed = headers
+            .get("x-amz-checksum-algorithm")
+            .is_some_and(|v| v == "CRC64NVME");
+        state.uploads.insert(
+            id.clone(),
+            OpenSinkUpload {
+                path: path.to_string(),
+                checksummed,
+                parts: BTreeMap::new(),
+            },
+        );
+        let (bucket, key) = path
+            .trim_start_matches('/')
+            .split_once('/')
+            .unwrap_or((path, ""));
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+        );
+        return (
+            200,
+            vec![("Content-Type".into(), "application/xml".into())],
+            Bytes::from(xml),
+        );
+    }
+
+    if method == "PUT" && has("uploadId") && has("partNumber") {
+        // UploadPart
+        let upload_id = &query["uploadId"];
+        let number: u16 = query["partNumber"].parse().unwrap();
+        let crc = if let Some(sent) = headers.get("x-amz-checksum-crc64nvme") {
+            let parsed = Crc64Nvme::from_base64(sent).expect("valid CRC header");
+            assert_eq!(
+                parsed, body_crc,
+                "UploadPart {number} CRC mismatch on {path}"
+            );
+            Some(parsed)
+        } else {
+            None
+        };
+        let etag = format!("\"{}\"", &body_blake3.to_string()[..32]);
+        let upload = state.uploads.get_mut(upload_id).expect("upload exists");
+        upload.parts.insert(
+            number,
+            PartDigest {
+                len: body_len,
+                blake3: body_blake3,
+                crc64nvme: crc,
+                etag: etag.clone(),
+            },
+        );
+        let mut h = vec![("ETag".into(), etag)];
+        if let Some(crc) = crc {
+            h.push(("x-amz-checksum-crc64nvme".into(), crc.to_base64()));
+        }
+        return (200, h, Bytes::new());
+    }
+
+    if method == "POST" && has("uploadId") {
+        // CompleteMultipartUpload
+        let upload_id = &query["uploadId"];
+        let requested = parse_complete_part_numbers(xml_body);
+        let upload = state.uploads.remove(upload_id).expect("upload exists");
+        assert_eq!(upload.path, path);
+        let mut total_len = 0u64;
+        let mut whole_crc: Option<Crc64Nvme> = None;
+        let mut parts_out = Vec::with_capacity(requested.len());
+        for (number, want_etag) in &requested {
+            let part = upload.parts.get(number).expect("part uploaded");
+            assert_eq!(&part.etag, want_etag, "ETag mismatch on complete");
+            total_len += part.len;
+            if let Some(pcrc) = part.crc64nvme {
+                whole_crc = Some(match whole_crc {
+                    None => pcrc,
+                    Some(acc) => acc.combine(pcrc, part.len),
+                });
+            }
+            parts_out.push((part.len, part.blake3));
+        }
+        if upload.checksummed {
+            let sent = headers
+                .get("x-amz-checksum-crc64nvme")
+                .and_then(|s| Crc64Nvme::from_base64(s).ok())
+                .expect("Complete carries full-object CRC");
+            assert_eq!(Some(sent), whole_crc, "Complete full-object CRC mismatch");
+        }
+        let ver = format!("v-{}", state.next_version);
+        state.next_version += 1;
+        let etag = format!("\"mp-{}-{}\"", state.next_version, requested.len());
+        state.objects.insert(
+            path.to_string(),
+            SinkObject {
+                total_len,
+                crc64nvme: whole_crc,
+                parts: parts_out,
+            },
+        );
+        let (bucket, key) = path
+            .trim_start_matches('/')
+            .split_once('/')
+            .unwrap_or((path, ""));
+        let checksum_xml = match whole_crc {
+            Some(c) => format!(
+                "<ChecksumCRC64NVME>{}</ChecksumCRC64NVME><ChecksumType>FULL_OBJECT</ChecksumType>",
+                c.to_base64()
+            ),
+            None => String::new(),
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Location>http://sink/{bucket}/{key}</Location><Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>{}</ETag>{checksum_xml}</CompleteMultipartUploadResult>",
+            etag.replace('"', "&quot;")
+        );
+        return (
+            200,
+            vec![
+                ("Content-Type".into(), "application/xml".into()),
+                ("x-amz-version-id".into(), ver),
+            ],
+            Bytes::from(xml),
+        );
+    }
+
+    if method == "DELETE" && has("uploadId") {
+        let upload_id = &query["uploadId"];
+        state.uploads.remove(upload_id);
+        return (204, Vec::new(), Bytes::new());
+    }
+
+    (400, Vec::new(), Bytes::from_static(b"unsupported"))
+}
+
+fn parse_query(raw: &str) -> HashMap<String, String> {
+    raw.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+fn parse_complete_part_numbers(xml: &[u8]) -> Vec<(u16, String)> {
+    let mut reader = Reader::from_reader(xml);
+    let mut out = Vec::new();
+    let mut cur_num = 0u16;
+    let mut cur_etag = String::new();
+    let mut text = String::new();
+    loop {
+        match reader.read_event().unwrap() {
+            Event::Start(_) => text.clear(),
+            Event::Text(chunk) => text.push_str(&chunk.decode().unwrap()),
+            Event::GeneralRef(r) => {
+                if r.decode().unwrap().as_ref() == "quot" {
+                    text.push('"');
+                }
+            }
+            Event::End(end) => {
+                let name = String::from_utf8_lossy(end.local_name().as_ref()).into_owned();
+                match name.as_str() {
+                    "PartNumber" => cur_num = text.trim().parse().unwrap(),
+                    "ETag" => cur_etag = text.trim().to_string(),
+                    "Part" => out.push((cur_num, std::mem::take(&mut cur_etag))),
+                    _ => {}
+                }
+                text.clear();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic §16-shaped synthetic dataset on disk
+// ---------------------------------------------------------------------------
+
+struct ExpectedObject {
+    key: String,
+    source_path: PathBuf,
+    range: Option<LocalRange>,
+    total_len: u64,
+    /// Expected `(len, blake3)` per uploaded part (or single PUT)
+    part_hashes: Vec<(u64, Blake3Hex)>,
+}
+
+struct SplitFileSpec {
+    objects: Vec<usize>, // indices into Dataset::objects
+}
+
+struct Dataset {
+    objects: Vec<ExpectedObject>,
+    /// Files represented as groups of object indices: split files have >1 object, normal files
+    /// have 1 object
+    files: Vec<SplitFileSpec>,
+    total_bytes: u64,
+}
+
+fn write_deterministic_file(
+    path: &Path,
+    len: u64,
+    seed: u64,
+    ranges: &[(u64, u64)],
+    part_size: u64,
+    single_put_max: u64,
+) -> Vec<Vec<(u64, Blake3Hex)>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+
+    // fast deterministic PRNG per 1 MiB block so every block has unique bytes
+    let mut block = vec![0u8; MIB as usize];
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+    let mut written = 0u64;
+
+    // track part hashes incrementally as we write so verification costs zero re-reads
+    struct RangeTracker {
+        offset: u64,
+        len: u64,
+        is_single: bool,
+        part_size: u64,
+        current_part_len: u64,
+        hasher: blake3::Hasher,
+        parts: Vec<(u64, Blake3Hex)>,
+    }
+    let mut trackers: Vec<RangeTracker> = ranges
+        .iter()
+        .map(|&(offset, rlen)| RangeTracker {
+            offset,
+            len: rlen,
+            is_single: rlen <= single_put_max,
+            part_size,
+            current_part_len: 0,
+            hasher: blake3::Hasher::new(),
+            parts: Vec::new(),
+        })
+        .collect();
+
+    while written < len {
+        let take = ((len - written) as usize).min(block.len());
+        for word in block[..take].as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *word = state.to_le_bytes();
+        }
+        let rem = take % 8;
+        if rem > 0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            block[take - rem..take].copy_from_slice(&state.to_le_bytes()[..rem]);
+        }
+        file.write_all(&block[..take]).unwrap();
+
+        let blk_start = written;
+        let blk_end = written + take as u64;
+        for tr in &mut trackers {
+            let r_start = tr.offset;
+            let r_end = tr.offset + tr.len;
+            let ov_start = blk_start.max(r_start);
+            let ov_end = blk_end.min(r_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let mut slice = &block[(ov_start - blk_start) as usize..(ov_end - blk_start) as usize];
+            if tr.is_single {
+                tr.hasher.update(slice);
+                tr.current_part_len += slice.len() as u64;
+            } else {
+                while !slice.is_empty() {
+                    let room = (tr.part_size - tr.current_part_len) as usize;
+                    let chunk = slice.len().min(room);
+                    tr.hasher.update(&slice[..chunk]);
+                    tr.current_part_len += chunk as u64;
+                    slice = &slice[chunk..];
+                    if tr.current_part_len == tr.part_size {
+                        let hash = Blake3Hex::from_bytes(*tr.hasher.finalize().as_bytes());
+                        tr.parts.push((tr.current_part_len, hash));
+                        tr.hasher = blake3::Hasher::new();
+                        tr.current_part_len = 0;
+                    }
+                }
+            }
+        }
+        written = blk_end;
+    }
+    file.flush().unwrap();
+
+    trackers
+        .into_iter()
+        .map(|mut tr| {
+            if tr.current_part_len > 0 || (tr.len == 0 && tr.parts.is_empty()) {
+                let hash = Blake3Hex::from_bytes(*tr.hasher.finalize().as_bytes());
+                tr.parts.push((tr.current_part_len, hash));
+            }
+            tr.parts
+        })
+        .collect()
+}
+
+fn generate_dataset(root: &Path) -> Dataset {
+    let mut objects = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut seed = 1u64;
+
+    // 1. 3 split files (~80% of total bytes, scaled from §16: 55.8 + 36.8 + 31.1 GiB)
+    let split_specs: &[(&str, &[u64])] = &[
+        ("records/blocks.zst", &[384 * MIB, 384 * MIB, 136 * MIB]),
+        ("pos.zblk", &[384 * MIB, 256 * MIB]),
+        ("idx.zblk", &[384 * MIB, 184 * MIB]),
+    ];
+    for (name, lens) in split_specs {
+        let path = root.join(name);
+        let mut ranges = Vec::new();
+        let mut offset = 0u64;
+        for &len in *lens {
+            ranges.push((offset, len));
+            offset += len;
+        }
+        let hashes = write_deterministic_file(&path, offset, seed, &ranges, PART_SIZE, PART_SIZE);
+        seed += 1;
+        let mut indices = Vec::new();
+        for (i, (&(off, len), part_hashes)) in ranges.iter().zip(hashes).enumerate() {
+            let idx = objects.len();
+            indices.push(idx);
+            total_bytes += len;
+            objects.push(ExpectedObject {
+                key: format!("{name}.part-{i:04}"),
+                source_path: path.clone(),
+                range: Some(LocalRange { offset: off, len }),
+                total_len: len,
+                part_hashes,
+            });
+        }
+        files.push(SplitFileSpec { objects: indices });
+    }
+
+    // 2. 6 large single-object files (scaled from §16: 1.9–16.8 GiB)
+    let large_sizes = [200 * MIB, 104 * MIB, 64 * MIB, 48 * MIB, 32 * MIB, 32 * MIB];
+    for (i, &len) in large_sizes.iter().enumerate() {
+        let name = format!("large/large-{i}.bin");
+        let path = root.join(&name);
+        let hashes = write_deterministic_file(&path, len, seed, &[(0, len)], PART_SIZE, PART_SIZE);
+        seed += 1;
+        let idx = objects.len();
+        total_bytes += len;
+        objects.push(ExpectedObject {
+            key: name,
+            source_path: path,
+            range: None,
+            total_len: len,
+            part_hashes: hashes.into_iter().next().unwrap(),
+        });
+        files.push(SplitFileSpec { objects: vec![idx] });
+    }
+
+    // 3. 8 medium files (scaled from §16: 79–490 MiB -> 9–16 MiB, 2 parts each)
+    let med_sizes = [
+        16 * MIB,
+        15 * MIB,
+        14 * MIB,
+        13 * MIB,
+        12 * MIB,
+        11 * MIB,
+        10 * MIB,
+        9 * MIB,
+    ];
+    for (i, &len) in med_sizes.iter().enumerate() {
+        let name = format!("medium/med-{i}.bin");
+        let path = root.join(&name);
+        let hashes = write_deterministic_file(&path, len, seed, &[(0, len)], PART_SIZE, PART_SIZE);
+        seed += 1;
+        let idx = objects.len();
+        total_bytes += len;
+        objects.push(ExpectedObject {
+            key: name,
+            source_path: path,
+            range: None,
+            total_len: len,
+            part_hashes: hashes.into_iter().next().unwrap(),
+        });
+        files.push(SplitFileSpec { objects: vec![idx] });
+    }
+
+    // 4. 2,000 small files (4 KiB..60 KiB)
+    let small_dir = root.join("small");
+    std::fs::create_dir_all(&small_dir).unwrap();
+    for i in 0..2000u64 {
+        let len = 4 * KIB + ((i * 7919) % (56 * KIB));
+        let name = format!("small/s-{i:04}.parquet");
+        let path = root.join(&name);
+        let mut buf = vec![0u8; len as usize];
+        let mut st = seed.wrapping_mul(0x517C_C1B7_2722_0A95) ^ i;
+        for chunk in buf.as_chunks_mut::<8>().0 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            *chunk = st.to_le_bytes();
+        }
+        std::fs::write(&path, &buf).unwrap();
+        let hash = Blake3Hex::digest(&buf);
+        seed += 1;
+        let idx = objects.len();
+        total_bytes += len;
+        objects.push(ExpectedObject {
+            key: name,
+            source_path: path,
+            range: None,
+            total_len: len,
+            part_hashes: vec![(len, hash)],
+        });
+        files.push(SplitFileSpec { objects: vec![idx] });
+    }
+
+    Dataset {
+        objects,
+        files,
+        total_bytes,
+    }
+}
+
+fn target(server: &SinkServer, key: &str) -> S3ObjectTarget {
+    S3ObjectTarget {
+        endpoint: S3Endpoint::new(Some(&server.base()), "us-east-1", Addressing::PathStyle)
+            .unwrap(),
+        bucket: "bench".parse().unwrap(),
+        key: key.parse().unwrap(),
+        auth: S3Auth::Unsigned,
+        provider: Provider::Aws,
+    }
+}
+
+fn make_job(obj: &ExpectedObject, server: &SinkServer) -> UploadJob {
+    let source = match obj.range {
+        Some(range) => UploadSource::deferred_range(&obj.source_path, range).unwrap(),
+        None => UploadSource::deferred(&obj.source_path).unwrap(),
+    };
+    UploadJob {
+        source,
+        target: target(server, &obj.key),
+        metadata: ObjectMetadata::new(),
+        overwrite: Overwrite::Always,
+        digest: ContentDigest::None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct StreamStats {
+    samples: usize,
+    min: usize,
+    p10: usize,
+    median: usize,
+    p90: usize,
+    max: usize,
+    mean: f64,
+    /// Mean active streams in each decile (0–10%, 10–20%, …, 90–100%) of the run
+    deciles: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RunMetrics {
+    name: String,
+    objects: usize,
+    total_bytes: u64,
+    elapsed_secs: f64,
+    gb_per_sec: f64,
+    files_per_sec: f64,
+    active_streams: StreamStats,
+    peak_active_parts: usize,
+    peak_active_puts: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BenchReport {
+    per_connection_mb_per_sec: f64,
+    request_latency_ms: u64,
+    connections: usize,
+    memory_mib: u64,
+    part_size_mib: u64,
+    total_bytes: u64,
+    total_objects: usize,
+    reference: RunMetrics,
+    p3a: RunMetrics,
+    speedup: f64,
+}
+
+fn summarize_samples(samples: &[usize]) -> StreamStats {
+    if samples.is_empty() {
+        return StreamStats {
+            samples: 0,
+            min: 0,
+            p10: 0,
+            median: 0,
+            p90: 0,
+            max: 0,
+            mean: 0.0,
+            deciles: Vec::new(),
+        };
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
+    let mean = samples.iter().sum::<usize>() as f64 / samples.len() as f64;
+    let mut deciles = Vec::with_capacity(10);
+    for d in 0..10 {
+        let lo = d * samples.len() / 10;
+        let hi = ((d + 1) * samples.len() / 10)
+            .max(lo + 1)
+            .min(samples.len());
+        let avg = samples[lo..hi].iter().sum::<usize>() as f64 / (hi - lo) as f64;
+        deciles.push((avg * 10.0).round() / 10.0);
+    }
+    StreamStats {
+        samples: samples.len(),
+        min: *sorted.first().unwrap(),
+        p10: pct(10),
+        median: pct(50),
+        p90: pct(90),
+        max: *sorted.last().unwrap(),
+        mean: (mean * 10.0).round() / 10.0,
+        deciles,
+    }
+}
+
+fn verify_all_objects(dataset: &Dataset, server: &SinkServer, label: &str) {
+    assert_eq!(
+        server.open_uploads(),
+        0,
+        "{label}: open uploads left behind"
+    );
+    let stored = server.objects();
+    assert_eq!(
+        stored.len(),
+        dataset.objects.len(),
+        "{label}: object count mismatch"
+    );
+    for expected in &dataset.objects {
+        let path = format!("/bench/{}", expected.key);
+        let actual = stored
+            .get(&path)
+            .unwrap_or_else(|| panic!("{label}: missing object {path}"));
+        assert_eq!(
+            actual.total_len, expected.total_len,
+            "{label}: length mismatch on {path}"
+        );
+        assert!(
+            actual.crc64nvme.is_some(),
+            "{label}: missing CRC64NVME on {path}"
+        );
+        assert_eq!(
+            actual.parts, expected.part_hashes,
+            "{label}: byte digest mismatch on {path}"
+        );
+    }
+}
+
+async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
+    let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
+    let transport = Transport::new(TransportConfig {
+        connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
+        stall_timeout: Duration::from_secs(60),
+        http2: false,
+    })
+    .unwrap();
+    // Same 48-connection transport and 8 MiB parts; each multipart object is capped at 8 parts
+    // in flight (matching spark-pm's `part_concurrency = 8`), split objects of one file run
+    // serially one after another, and up to 32 files run concurrently.
+    let per_obj_mem = (REF_PARTS_PER_OBJECT as u64) * PART_SIZE;
+    let state = StateDir::new(state_dir).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let samples = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let peak_parts = Arc::new(AtomicUsize::new(0));
+    let peak_puts = Arc::new(AtomicUsize::new(0));
+    let sampler = {
+        let stop = stop.clone();
+        let samples = samples.clone();
+        let active = server.active_requests.clone();
+        let ap = server.active_parts.clone();
+        let aput = server.active_puts.clone();
+        let pp = peak_parts.clone();
+        let pput = peak_puts.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
+            while !stop.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                let p = ap.load(Ordering::Relaxed);
+                let put = aput.load(Ordering::Relaxed);
+                pp.fetch_max(p, Ordering::Relaxed);
+                pput.fetch_max(put, Ordering::Relaxed);
+                samples.lock().unwrap().push(active.load(Ordering::Relaxed));
+            }
+        })
+    };
+
+    let started = Instant::now();
+    // small files and large/split files share the 32-file concurrency pool (unsorted, as in
+    // spark-pm's directory/stage order)
+    let file_jobs: Vec<Vec<UploadJob>> = dataset
+        .files
+        .iter()
+        .map(|f| {
+            f.objects
+                .iter()
+                .map(|&idx| make_job(&dataset.objects[idx], &server))
+                .collect()
+        })
+        .collect();
+
+    futures::stream::iter(file_jobs)
+        .map(|ranges| {
+            let transport = transport.clone();
+            let state = state.clone();
+            async move {
+                // split objects of one file run serially one after another
+                for job in ranges {
+                    let cfg = UploadConfig {
+                        budget: UploadBudget::new(per_obj_mem, PartSize::new(PART_SIZE).unwrap())
+                            .unwrap(),
+                        single_put_max: SinglePutMax::new(PART_SIZE).unwrap(),
+                        ..UploadConfig::new(state.clone())
+                    };
+                    let uploader = Uploader::with_transport(
+                        transport.clone(),
+                        cfg,
+                        blob_beam::upload::silent(),
+                    );
+                    let prepared = uploader.prepare(job).unwrap();
+                    let report = uploader.upload(&prepared).await.unwrap();
+                    assert!(matches!(report.outcome, UploadOutcome::Uploaded { .. }));
+                }
+            }
+        })
+        .buffer_unordered(REF_FILE_CONCURRENCY)
+        .collect::<Vec<()>>()
+        .await;
+
+    let elapsed = started.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    let _ = sampler.await;
+
+    verify_all_objects(dataset, &server, "reference");
+    let stream_stats = summarize_samples(&samples.lock().unwrap());
+    RunMetrics {
+        name: "reference (8 parts/obj, serial splits, 32 files)".into(),
+        objects: dataset.objects.len(),
+        total_bytes: dataset.total_bytes,
+        elapsed_secs: elapsed,
+        gb_per_sec: dataset.total_bytes as f64 / 1e9 / elapsed,
+        files_per_sec: dataset.objects.len() as f64 / elapsed,
+        active_streams: stream_stats,
+        peak_active_parts: peak_parts.load(Ordering::Relaxed),
+        peak_active_puts: peak_puts.load(Ordering::Relaxed),
+    }
+}
+
+async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
+    let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
+    let transport = Transport::new(TransportConfig {
+        connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
+        stall_timeout: Duration::from_secs(60),
+        http2: false,
+    })
+    .unwrap();
+    let cfg = UploadConfig {
+        budget: UploadBudget::new(TOTAL_MEMORY, PartSize::new(PART_SIZE).unwrap()).unwrap(),
+        single_put_max: SinglePutMax::new(PART_SIZE).unwrap(),
+        ..UploadConfig::new(StateDir::new(state_dir).unwrap())
+    };
+
+    let event_samples = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let sink_samples = event_samples.clone();
+    let uploader = Uploader::with_transport(
+        transport,
+        cfg,
+        Arc::new(move |event| {
+            if let UploadEvent::Progress {
+                active_parts,
+                active_puts,
+                ..
+            } = event
+            {
+                sink_samples
+                    .lock()
+                    .unwrap()
+                    .push(active_parts + active_puts);
+            }
+        }),
+    );
+
+    let plan = UploadPlan {
+        jobs: dataset
+            .objects
+            .iter()
+            .map(|obj| make_job(obj, &server))
+            .collect(),
+        whole_files: Vec::new(),
+    };
+    let options = BulkUploadOptions {
+        max_open_uploads: NonZeroUsize::new(16).unwrap(),
+        small_streams: NonZeroUsize::new(64).unwrap(),
+        progress_interval: Some(SAMPLE_INTERVAL),
+        ..BulkUploadOptions::default()
+    };
+
+    let started = Instant::now();
+    let report = uploader.upload_plan(&plan, options).await.unwrap();
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(!report.has_unsettled());
+
+    verify_all_objects(dataset, &server, "p3a");
+    let stream_stats = summarize_samples(&event_samples.lock().unwrap());
+    RunMetrics {
+        name: "p3a (global LPT queue, concurrent splits, 2 lanes)".into(),
+        objects: dataset.objects.len(),
+        total_bytes: dataset.total_bytes,
+        elapsed_secs: elapsed,
+        gb_per_sec: dataset.total_bytes as f64 / 1e9 / elapsed,
+        files_per_sec: dataset.objects.len() as f64 / elapsed,
+        active_streams: stream_stats,
+        peak_active_parts: report.peak_active_parts,
+        peak_active_puts: report.peak_active_puts,
+    }
+}
+
+fn format_markdown(report: &BenchReport) -> String {
+    let deciles = |d: &[f64]| {
+        d.iter()
+            .map(|v| format!("{v:.1}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "# blob-beam P3a local upload throughput harness\n\n\
+         - **Server**: per-connection cap `{:.0} MB/s`, fixed request latency `{} ms`\n\
+         - **Budget**: `{}` connections, `{} MiB` buffer pool, `{} MiB` parts\n\
+         - **Dataset**: `{} objects`, `{:.2} GiB` (`{:.2} GB`) — §16 shape (3 split files, 6 large, 8 medium, 2,000 small)\n\n\
+         | Metric | Reference | P3a | Ratio |\n\
+         |---|---:|---:|---:|\n\
+         | Elapsed (s) | {:.2} | {:.2} | {:.2}× faster |\n\
+         | End-to-end GB/s | {:.2} | {:.2} | {:.2}× |\n\
+         | Objects/s | {:.1} | {:.1} | {:.2}× |\n\
+         | Active streams (min / p10 / median / p90 / max) | {} / {} / {} / {} / {} | {} / {} / {} / {} / {} | — |\n\
+         | Active streams mean | {:.1} | {:.1} | {:.2}× |\n\
+         | Peak parts / PUTs | {} / {} | {} / {} | — |\n\n\
+         **Active-stream decile timeline (0% → 100% of elapsed time):**\n\
+         - Reference: `[{}]`\n\
+         - P3a: `[{}]`\n",
+        report.per_connection_mb_per_sec,
+        report.request_latency_ms,
+        report.connections,
+        report.memory_mib,
+        report.part_size_mib,
+        report.total_objects,
+        report.total_bytes as f64 / (1u64 << 30) as f64,
+        report.total_bytes as f64 / 1e9,
+        report.reference.elapsed_secs,
+        report.p3a.elapsed_secs,
+        report.speedup,
+        report.reference.gb_per_sec,
+        report.p3a.gb_per_sec,
+        report.speedup,
+        report.reference.files_per_sec,
+        report.p3a.files_per_sec,
+        report.p3a.files_per_sec / report.reference.files_per_sec.max(1e-9),
+        report.reference.active_streams.min,
+        report.reference.active_streams.p10,
+        report.reference.active_streams.median,
+        report.reference.active_streams.p90,
+        report.reference.active_streams.max,
+        report.p3a.active_streams.min,
+        report.p3a.active_streams.p10,
+        report.p3a.active_streams.median,
+        report.p3a.active_streams.p90,
+        report.p3a.active_streams.max,
+        report.reference.active_streams.mean,
+        report.p3a.active_streams.mean,
+        report.p3a.active_streams.mean / report.reference.active_streams.mean.max(1e-9),
+        report.reference.peak_active_parts,
+        report.reference.peak_active_puts,
+        report.p3a.peak_active_parts,
+        report.p3a.peak_active_puts,
+        deciles(&report.reference.active_streams.deciles),
+        deciles(&report.p3a.active_streams.deciles),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "local throughput benchmark; run with `just bench-upload`"]
+async fn bench_upload_scheduler_vs_reference() {
+    let scratch = ScratchDir::create();
+    let data_dir = scratch.path().join("data");
+    let gen_start = Instant::now();
+    let dataset = generate_dataset(&data_dir);
+    eprintln!(
+        "generated {} objects ({:.2} GiB) in {:.2}s under {}",
+        dataset.objects.len(),
+        dataset.total_bytes as f64 / (1u64 << 30) as f64,
+        gen_start.elapsed().as_secs_f64(),
+        data_dir.display()
+    );
+
+    let reference = run_reference(&dataset, &scratch.path().join("state-ref")).await;
+    let p3a = run_p3a(&dataset, &scratch.path().join("state-p3a")).await;
+    let speedup = reference.elapsed_secs / p3a.elapsed_secs.max(1e-9);
+
+    let report = BenchReport {
+        per_connection_mb_per_sec: PER_CONN_BYTES_PER_SEC as f64 / 1e6,
+        request_latency_ms: REQUEST_LATENCY.as_millis() as u64,
+        connections: CONNECTIONS,
+        memory_mib: TOTAL_MEMORY / MIB,
+        part_size_mib: PART_SIZE / MIB,
+        total_bytes: dataset.total_bytes,
+        total_objects: dataset.objects.len(),
+        reference,
+        p3a,
+        speedup,
+    };
+
+    let md = format_markdown(&report);
+    println!("\n{md}");
+
+    let out_dir = std::env::var_os("BLOB_BEAM_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("_scratch/p3a-bench"));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let md_path = out_dir.join("report.md");
+    let json_path = out_dir.join("report.json");
+    let mut f_md = File::create(&md_path).unwrap();
+    f_md.write_all(md.as_bytes()).unwrap();
+    let mut f_json = File::create(&json_path).unwrap();
+    f_json
+        .write_all(serde_json::to_string_pretty(&report).unwrap().as_bytes())
+        .unwrap();
+    eprintln!(
+        "wrote benchmark reports to {} and {}",
+        md_path.display(),
+        json_path.display()
+    );
+
+    // P3a must beat the reference schedule clearly and hold higher median active streams
+    assert!(
+        report.p3a.gb_per_sec > report.reference.gb_per_sec,
+        "expected P3a ({:.2} GB/s) to beat reference ({:.2} GB/s)",
+        report.p3a.gb_per_sec,
+        report.reference.gb_per_sec
+    );
+    assert!(
+        report.p3a.active_streams.median >= report.reference.active_streams.median,
+        "expected P3a median streams ({}) >= reference ({})",
+        report.p3a.active_streams.median,
+        report.reference.active_streams.median
+    );
+}

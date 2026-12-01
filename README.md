@@ -9,10 +9,12 @@ Resumable, parallel blob downloads and checksummed S3 uploads, as a Rust library
 - GCS (`gs://`)
 - Plain or presigned HTTPS
 
-Uploads (`put`) send one local file, or a byte range of one, to one S3 or S3-compatible object,
-with CRC-64/NVME checked end to end on AWS and conditional writes (`--if-absent`,
-`--if-match`). An interrupted multipart upload resumes on the next run, and `--blake3` reports
-the object's BLAKE3 from the upload's own reads.
+Uploads (`put`, `put-tree`) send one local file, a byte range of one, or a whole directory
+tree to S3 or S3-compatible objects under one global scheduler, with CRC-64/NVME checked end
+to end on AWS and conditional writes (`--if-absent`, `--if-match`). Interrupted multipart
+uploads resume on the next run, `--blake3` reports each object's BLAKE3 from the upload's own
+reads, and library plans support concurrent split ranges with whole-file BLAKE3 and bounded
+hash-ahead metadata digests.
 
 It has no AWS SDK: SigV4 and CloudFront RSA signing are pure Rust (`ring`, `sha2`). It runs on
 Unix (Linux and macOS).
@@ -119,11 +121,56 @@ type, version ID, user metadata), or `None`. `Uploader::list_uploads` and
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
 `StateDir::journaled_uploads` names the ones a local journal will resume.
 
+To upload many objects (including split ranges of large files) through the global scheduler,
+build an `UploadPlan`:
+
+```rust
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+use blob_beam::upload::{
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, S3ObjectTarget,
+    UploadJob, UploadPlan, UploadSource, WholeFileDigest, WholeFileDigestMode,
+};
+
+let endpoint = S3Endpoint::new(None, "us-east-1", Addressing::Auto)?;
+let bucket = "my-bucket".parse()?;
+let target = |key: &str| -> eyre::Result<S3ObjectTarget> {
+    Ok(S3ObjectTarget::new(endpoint.clone(), bucket.clone(), key.parse()?, S3Auth::Unsigned))
+};
+
+// split a 40 GiB file into 24 GiB + 16 GiB ranges that upload concurrently and compute both
+// per-object and whole-file BLAKE3 in a single read (or use `ContentDigest::metadata("blake3")`
+// + `WholeFileDigestMode::metadata("whole-blake3")` to attach them as user metadata via hash-ahead)
+let mut plan = UploadPlan::default();
+let split = 24u64 << 30;
+let file_len = std::fs::metadata("/data/blocks.zst")?.len();
+for (i, (offset, len)) in [(0, split), (split, file_len - split)].into_iter().enumerate() {
+    plan.jobs.push(UploadJob {
+        source: UploadSource::deferred_range("/data/blocks.zst", LocalRange { offset, len })?,
+        target: target(&format!("run/blocks.zst.part-{i:04}"))?,
+        metadata: ObjectMetadata::new(),
+        overwrite: Overwrite::IfAbsent,
+        digest: ContentDigest::Report,
+    });
+}
+plan.whole_files.push(WholeFileDigest {
+    jobs: vec![0, 1],
+    mode: WholeFileDigestMode::Report,
+});
+
+let report = uploader.upload_plan(&plan, BulkUploadOptions::default()).await?;
+println!(
+    "{} objects at {:.1} MB/s, whole-file BLAKE3 {:?}",
+    report.objects.len(),
+    report.mb_per_sec(),
+    report.whole_files[0].blake3
+);
+```
+
 | Module | Use |
 |---|---|
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadSource` (one open file, optionally a range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`, `ContentDigest`, `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
 | `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |
@@ -377,6 +424,53 @@ Single `PutObject` uploads keep no journal; a killed one is simply sent again.
 Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket anyway (for example,
 7 days): it removes uploads whose journal was deleted or whose machine is gone.
 
+### How a bulk upload runs
+
+`Uploader::upload_plan` (and `blob-beam put-tree`) runs every object through **one global
+scheduler** (single-object `Uploader::upload` uses the same part queue and worker machinery):
+
+1. **Prepare up front.** `Uploader::prepare_plan` validates every job, refuses colliding
+   targets, and checks every `WholeFileDigest` group (contiguous ranges from 0 to EOF on the
+   same file, power-of-two part sizes and aligned range offsets for `Report` mode, and user
+   metadata room for `Metadata` mode) before a single byte is sent.
+2. **Large lane (multipart).** Multipart objects enter in largest-first (LPT) order so huge
+   files start first and never become a late tail. At most `max_open_uploads` (default 16)
+   multipart sessions are open at once, and split ranges of one file run concurrently. All open
+   sessions submit their parts into one shared part queue; the worker pool always pops from the
+   **oldest open session** first, so sessions finish and release their slots early while
+   keeping every connection busy.
+3. **Small lane (single PUT).** Objects at or below `--single-put-max` run on an independent
+   queue of up to `small_streams` (default 64) concurrent `PutObject` requests, so thousands of
+   small files never wait behind large parts and large parts never wait behind small files.
+4. **Shared budget and buffer reservation.** Both lanes share the one `Transport` connection
+   budget and the one `BufferPool`, and disk reads never hold a request permit. When a plan has
+   both lanes and memory fits at least one largest part plus one largest single PUT, the large
+   lane stays capped so the small lane always keeps reserved buffer headroom (at least its
+   largest single PUT, up to the sum of its top `small_streams` PUTs capped at 25% of memory);
+   that reserve returns to the large lane once the small lane finishes. Every resource
+   acquisition follows the strict acyclic order
+   `hash_budget → large_cap → BufferPool → disk I/O → Transport`, excluding deadlock.
+5. **Hash-ahead for metadata digests.** Objects with `ContentDigest::Metadata { key }` or
+   groups with `WholeFileDigestMode::Metadata { key }` are hashed on the blocking pool (mmap +
+   rayon over the open descriptor, including ranges) ahead of the upload queue, overlapped with
+   earlier uploads and bounded by `hash_ahead_bytes` (default 4 GiB) so the upload read is
+   likely a page-cache hit. Acknowledged parts release their share of the budget as they land,
+   and a single file larger than the budget still runs when nothing else is in flight.
+6. **Whole-file BLAKE3 (single pass).** For a `WholeFileDigestMode::Report` group of split
+   ranges, each part buffer is also hashed at its file-relative offset (reusing the
+   object-relative hash on range 0 when both trees have >1 part) with zero extra disk reads,
+   and `BulkUploadReport::whole_files` returns the whole-file BLAKE3.
+7. **Failure and resume.** The first fatal error stops scheduling new work (including
+   hash-ahead, new sessions, new parts and new retries), lets in-flight requests drain, aborts
+   the failing upload itself, and returns that error. Every other multipart session interrupted
+   in progress flushes its acknowledged parts and **keeps its journal on disk** so rerunning
+   resumes them. `Conflict` and `Unknown` outcomes are recorded per object in
+   `BulkUploadReport::objects` without aborting the rest of the plan.
+8. **Activity telemetry.** `Uploader::counters()` reports instantaneous `active_parts`,
+   `active_puts`, `bytes_sent` and `bytes_confirmed` cheaply via atomics; setting
+   `BulkUploadOptions::progress_interval` also emits periodic `UploadEvent::Progress` events,
+   and `BulkUploadReport` records `peak_active_parts` and `peak_active_puts`.
+
 ### BLAKE3
 
 With `--blake3` (`ContentDigest::Report`), every part buffer is hashed as it is read, with no
@@ -463,6 +557,38 @@ gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3
 `--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
 acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
 `conflict` and `unknown` print the report, then exit with status 1.
+
+### Directory uploads: `put-tree`
+
+```sh
+# upload every regular file under ./pack to s3://my-bucket/runs/r1/<relative path>
+blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --connections 48
+
+# skip files that already exist remotely with the same size (one ListObjectsV2, no per-file HEAD)
+blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --skip-existing size --blake3 --json
+
+# refuse to overwrite any existing key
+blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --if-absent
+```
+
+`put-tree` walks `DIR` recursively, refusing symlinks under `DIR` (the root `DIR` itself may
+be a symlink), non-regular files and non-UTF-8 filenames before sending anything. Files are
+opened lazily as they run so trees of thousands of files stay well under `RLIMIT_NOFILE`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--skip-existing size` | off | one `ListObjectsV2` of the prefix; skip files whose remote size matches |
+| `--if-absent` | off | `If-None-Match: *` per object |
+| `--blake3` | off | compute each object's BLAKE3 in a single pass (`Report` mode; shown in `--json`) |
+| `--max-open-uploads` | `16` | most multipart uploads open at once |
+| `--small-streams` | `64` | concurrent single-PUT uploads in the small lane |
+| `--hash-ahead` | `4GiB` | byte budget for hashing metadata-digest inputs ahead of upload |
+
+All `put` upload flags (`--part-size`, `--memory`, `--single-put-max`, `--checksum`,
+`--provider`, `--signed-payload`, `--meta`, `--state-dir`), transport flags (`--connections`,
+`--stall-timeout`, `--max-retries`, `--drop-page-cache`) and S3 flags apply. Progress lines go
+to stderr every 10 s (`-q` silences them); `--json` prints the `BulkUploadReport`. Splitting
+huge files into multiple range objects is a library `UploadPlan` feature, not a CLI flag.
 
 ### Open uploads: `uploads`
 
@@ -586,8 +712,18 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 ## Development
 
 ```sh
-just check   # fmt, clippy and tests for default, --no-default-features and --all-features
+just check         # fmt, clippy and tests for default, --no-default-features and --all-features
+just bench-upload  # local throughput harness: reference schedule vs P3a global scheduler
 ```
+
+`just bench-upload` runs the `#[ignore]`d harness in `tests/bench_upload.rs` against an
+in-process HTTP/1.1 sink S3 server capped at 100 MB/s per connection with 25 ms fixed request
+latency, using a deterministic ~2.7 GiB synthetic tree shaped like a real staging release
+(3 split files, 6 large, 8 medium, 2,000 small) written to a disk-backed scratch dir under
+`$HOME/.cache/blob-beam-bench` (cleaned up on exit). It verifies every uploaded object
+byte-for-byte via per-part BLAKE3 and CRC-64/NVME, prints end-to-end GB/s, objects/s and the
+active-stream decile timeline for both schedules, and writes Markdown/JSON reports to
+`_scratch/p3a-bench/` (override with `BLOB_BEAM_BENCH_OUT`).
 
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
 server and a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and

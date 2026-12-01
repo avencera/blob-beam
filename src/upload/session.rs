@@ -1,7 +1,12 @@
-//! One run of [`Uploader::upload`]: the single `PutObject` path, the multipart path with its
-//! journal, and the recovery around them (resume from the journal, reply classification,
-//! `InvalidPart` reconcile, restart after a conditional conflict, abort, cleanup after a lost
-//! `CreateMultipartUpload` reply, and the `HeadObject` proof after an ambiguous reply)
+//! One object's upload protocol state machine: the single `PutObject` path, the multipart path
+//! with its journal, and the recovery around them (resume from the journal, reply
+//! classification, `InvalidPart` reconcile, restart after a conditional conflict, abort,
+//! cleanup after a lost `CreateMultipartUpload` reply, and the `HeadObject` proof after an
+//! ambiguous reply)
+//!
+//! Multipart parts are dispatched through the shared [`LargePartQueue`] in
+//! [`crate::upload::scheduler`], so both single-object [`Uploader::upload`] and bulk
+//! [`Uploader::upload_plan`] run on one engine
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -10,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
-use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::checksum::{CRC64NVME_HEADER, Crc64Nvme};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, retry};
@@ -23,17 +28,22 @@ use crate::s3proto::{
 use crate::source::Auth;
 use crate::transport::{SendProgress, WriteBody, WriteMethod, WriteResponse};
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
-use crate::upload::digest::{ContentDigest, PartHash, PartTree};
+use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::file::UploadSource;
 use crate::upload::journal::{
     Binding, CreateWindow, FullParts, Journal, Loaded, PartRecord, Record, Stage,
 };
 use crate::upload::limits::{ChecksumMode, MAX_PARTS, Overwrite, PartPlan, PayloadSigning};
 use crate::upload::listing::{AbortOutcome, S3BucketTarget, without_upload_id};
-use crate::upload::metadata::WriteMarker;
+use crate::upload::metadata::{ObjectMetadata, WriteMarker};
+use crate::upload::scheduler::{
+    FailureSignal, HashAllocation, LargePartQueue, PartResult, PartTask, PlanActivity,
+    SessionOutput,
+};
 use crate::upload::target::ObjectUrls;
 use crate::upload::{
     Confirmation, MAX_RESTARTS, PreparedUpload, UploadEvent, UploadJob, UploadLeftOpen,
-    UploadMethod, UploadOutcome, UploadReport, Uploader,
+    UploadOutcome, UploadReport, Uploader,
 };
 
 /// The largest `ListParts` page body read (1,000 parts of a few hundred bytes each)
@@ -60,12 +70,33 @@ enum Hashing {
     },
 }
 
+/// How a buffer's bytes enter a whole-file [`PartTree`] (file-relative offsets)
+#[derive(Clone, Copy)]
+enum WholeHashing {
+    None,
+    /// One part at file-relative `index` (0-based)
+    Part {
+        tree: PartTree,
+        index: u64,
+        /// When true, the object-relative `PartHash` is bit-for-bit identical and can be reused
+        reuse_object_hash: bool,
+    },
+    /// A single-PUT range at aligned `base_index` covering one or more `tree.part_size()` leaves
+    Range {
+        tree: PartTree,
+        base_index: u64,
+    },
+}
+
 /// Bytes read from the source, with what their requests need computed up front
 struct Chunk {
     bytes: Bytes,
     crc: Option<Crc64Nvme>,
     sha256: Option<Sha256Hex>,
     blake3: Option<PartHash>,
+    /// File-relative subtree hashes: 1 entry for a multipart part, >=1 for a single-PUT range
+    /// inside a [`crate::upload::WholeFileDigestMode::Report`] group
+    file_hashes: Vec<(u64, PartHash)>,
 }
 
 impl Chunk {
@@ -80,12 +111,13 @@ impl Chunk {
 
 /// A part the store acknowledged
 #[derive(Clone, Debug)]
-struct PartAck {
-    number: PartNumber,
-    etag: ETag,
-    crc: Option<Crc64Nvme>,
-    size: u64,
-    blake3: Option<PartHash>,
+pub(super) struct PartAck {
+    pub(super) number: PartNumber,
+    pub(super) etag: ETag,
+    pub(super) crc: Option<Crc64Nvme>,
+    pub(super) size: u64,
+    pub(super) blake3: Option<PartHash>,
+    pub(super) file_blake3: Option<PartHash>,
 }
 
 impl PartAck {
@@ -96,6 +128,7 @@ impl PartAck {
             size: self.size,
             crc64nvme: self.crc,
             blake3: self.blake3,
+            file_blake3: self.file_blake3,
         }
     }
 
@@ -106,6 +139,7 @@ impl PartAck {
             crc: record.crc64nvme,
             size: record.size,
             blake3: record.blake3,
+            file_blake3: record.file_blake3,
         }
     }
 }
@@ -132,11 +166,22 @@ enum CompleteStep {
     Ambiguous(String),
 }
 
+/// Result of dispatching a batch of parts through the global queue
+enum SendPartsOutcome {
+    AllAcked(Vec<PartAck>),
+    /// This session's own part or journal flush failed
+    OwnError(eyre::Report),
+    /// Another job in the plan failed fatally; in-flight parts have drained and been journaled
+    Interrupted,
+}
+
 /// Where one multipart upload ID ended up
 enum Drive {
     Done(UploadOutcome),
     Conflict,
     Restart(String),
+    /// Interrupted by another job's fatal error in the same plan; journal kept for resume
+    Interrupted,
     /// A Complete reply left open whether the object is this write, which has this whole CRC
     Ambiguous {
         reason: String,
@@ -187,6 +232,28 @@ enum Listed {
     /// `NoSuchUpload`: completed or aborted
     Gone,
     Parts(BTreeMap<PartNumber, ListedPart>),
+}
+
+/// Outcome of running one session inside the scheduler
+pub(super) enum SessionRun {
+    Finished(Box<SessionOutput>),
+    /// Interrupted by another job's fatal failure; multipart journals were flushed and kept
+    Interrupted,
+}
+
+/// Shared scheduler context passed through a multipart session's part-dispatching calls
+struct MultipartCtx<'a> {
+    open_seq: u64,
+    queue: &'a Arc<LargePartQueue>,
+    signal: &'a Arc<FailureSignal>,
+}
+
+/// Which wire counter tracks this write request
+#[derive(Clone, Copy)]
+enum TrackKind {
+    Control,
+    Part,
+    Put,
 }
 
 #[derive(Default)]
@@ -254,9 +321,30 @@ impl Ledger {
     }
 }
 
-pub(super) struct Session<'a> {
-    uploader: &'a Uploader,
-    prepared: &'a PreparedUpload,
+/// Parameters shared by single-PUT and multipart sessions
+pub(super) struct SessionInit {
+    pub(super) uploader: Uploader,
+    pub(super) prepared: PreparedUpload,
+    pub(super) metadata: ObjectMetadata,
+    pub(super) precomputed_blake3: Option<Blake3Hex>,
+    pub(super) whole_tree: Option<PartTree>,
+    pub(super) activity: Option<Arc<PlanActivity>>,
+    pub(super) hash_alloc: Option<HashAllocation>,
+}
+
+pub(super) struct Session {
+    uploader: Uploader,
+    prepared: PreparedUpload,
+    /// Activated fd-bound source for the duration of this session
+    source: UploadSource,
+    /// Effective user metadata (job metadata plus any computed `Metadata` BLAKE3 entries)
+    metadata: ObjectMetadata,
+    /// Precomputed object BLAKE3 when `ContentDigest::Metadata` ran ahead
+    precomputed_blake3: Option<Blake3Hex>,
+    /// File-level BLAKE3 tree when this object is in a `WholeFileDigestMode::Report` group
+    whole_tree: Option<PartTree>,
+    activity: Option<Arc<PlanActivity>>,
+    hash_alloc: Option<HashAllocation>,
     urls: ObjectUrls,
     marker: WriteMarker,
     stats: Stats,
@@ -272,6 +360,8 @@ pub(super) struct Session<'a> {
     completed_parts: Mutex<Vec<PartAck>>,
     /// The object's BLAKE3 from a single `PutObject`
     whole_blake3: Mutex<Option<Blake3Hex>>,
+    /// File-relative subtree hashes from a single `PutObject` in a whole-file report group
+    single_file_hashes: Mutex<Vec<(u64, PartHash)>>,
 }
 
 fn fatal(message: String) -> AttemptError {
@@ -333,142 +423,228 @@ fn whole_crc(acks: &[PartAck], plan: &PartPlan) -> Option<Crc64Nvme> {
     (acks.len() == usize::from(plan.count())).then(|| combined(acks))?
 }
 
-/// Runs one prepared upload; a multipart upload runs under its journal
-pub(super) async fn run(uploader: &Uploader, prepared: &PreparedUpload) -> Result<UploadReport> {
+/// Runs one single-PUT upload
+pub(super) async fn run_single_put(
+    init: SessionInit,
+    signal: Arc<FailureSignal>,
+) -> Result<SessionRun> {
     let started = Instant::now();
-    let job = &prepared.job;
-    let context = || {
+    let context = {
+        let job = &init.prepared.job;
         format!(
             "uploading {} to {}",
             job.source.path().display(),
             job.target
         )
     };
-    // a file changed since prepare would otherwise only be caught after every part was sent
-    job.source.check_unchanged().wrap_err_with(context)?;
-    let session = match prepared.method {
-        UploadMethod::Single => {
-            let session = Session::new(uploader, prepared, WriteMarker::new(), None)?;
-            let outcome = session.single().await.wrap_err_with(context)?;
-            return Ok(session.report(started, outcome, None));
+    if signal.is_stopped() {
+        return Ok(SessionRun::Interrupted);
+    }
+    let source = init
+        .prepared
+        .job
+        .source
+        .activate()
+        .wrap_err(context.clone())?;
+    let session = Session::new(init, source, WriteMarker::new(), None).wrap_err(context.clone())?;
+    let outcome = match session.single(&signal).await {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(SessionRun::Interrupted),
+        Err(err) => return Err(err).wrap_err(context),
+    };
+    let report = session.report(started, outcome, None);
+    let file_hashes = std::mem::take(&mut *session.single_file_hashes.lock().expect("hashes lock"));
+    Ok(SessionRun::Finished(Box::new(SessionOutput {
+        report,
+        file_hashes,
+    })))
+}
+
+/// Runs one multipart upload using `queue` for part execution; `open_seq` sets its priority in
+/// the oldest-open-first part queue
+pub(super) async fn run_multipart(
+    init: SessionInit,
+    plan: PartPlan,
+    open_seq: u64,
+    queue: Arc<LargePartQueue>,
+    signal: Arc<FailureSignal>,
+) -> Result<SessionRun> {
+    let started = Instant::now();
+    let context = {
+        let job = &init.prepared.job;
+        format!(
+            "uploading {} to {}",
+            job.source.path().display(),
+            job.target
+        )
+    };
+    if signal.is_stopped() {
+        return Ok(SessionRun::Interrupted);
+    }
+    let source = init
+        .prepared
+        .job
+        .source
+        .activate()
+        .wrap_err(context.clone())?;
+    let journal = Journal::open(&init.uploader.inner.config.state_dir, &init.prepared.job)
+        .wrap_err(context.clone())?;
+    let binding = Binding::of(
+        &init.prepared,
+        &plan,
+        init.uploader.inner.config.payload,
+        &init.metadata,
+    );
+    let (marker, start, stale) = match journal.load() {
+        Loaded::Missing => (WriteMarker::new(), Start::Fresh { orphans: None }, None),
+        Loaded::Unreadable(why) => {
+            let stale = format!(
+                "ignoring the journal {}: {why}; starting a new upload",
+                journal.path().display()
+            );
+            (
+                WriteMarker::new(),
+                Start::Fresh { orphans: None },
+                Some((stale, None)),
+            )
         }
-        UploadMethod::Multipart { plan } => {
-            let journal =
-                Journal::open(&uploader.inner.config.state_dir, job).wrap_err_with(context)?;
-            let binding = Binding::of(prepared, &plan, uploader.inner.config.payload);
-            let (marker, start, stale) = match journal.load() {
-                Loaded::Missing => (WriteMarker::new(), Start::Fresh { orphans: None }, None),
-                Loaded::Unreadable(why) => {
-                    let stale = format!(
-                        "ignoring the journal {}: {why}; starting a new upload",
-                        journal.path().display()
-                    );
-                    (
-                        WriteMarker::new(),
-                        Start::Fresh { orphans: None },
-                        Some((stale, None)),
-                    )
-                }
-                Loaded::Record(record) => {
-                    let stale = |why: &str| {
-                        (
-                            WriteMarker::new(),
-                            Start::Fresh {
-                                orphans: record.stage.orphans(),
-                            },
-                            Some((
-                                format!("{why}; starting a new upload"),
-                                record.stage.upload_id().cloned(),
-                            )),
-                        )
-                    };
-                    match binding.difference(&record.binding) {
-                        Some(why) => stale(&format!("{why} since the journaled run")),
-                        None => match record.stage.clone() {
-                            Stage::Creating { attempts } => (
+        Loaded::Record(record) => {
+            let stale = |why: &str| {
+                (
+                    WriteMarker::new(),
+                    Start::Fresh {
+                        orphans: record.stage.orphans(),
+                    },
+                    Some((
+                        format!("{why}; starting a new upload"),
+                        record.stage.upload_id().cloned(),
+                    )),
+                )
+            };
+            match binding.difference(&record.binding) {
+                Some(why) => stale(&format!("{why} since the journaled run")),
+                None => match record.stage.clone() {
+                    Stage::Creating { attempts } => (
+                        record.marker.clone(),
+                        Start::Fresh {
+                            orphans: Some(attempts),
+                        },
+                        None,
+                    ),
+                    Stage::Initiated {
+                        upload_id,
+                        orphans,
+                        parts,
+                    } => (
+                        record.marker.clone(),
+                        Start::Resume {
+                            upload: upload_id,
+                            parts,
+                            orphans,
+                        },
+                        None,
+                    ),
+                    Stage::Completing { upload_id, parts } => {
+                        match FullParts::of(
+                            parts,
+                            &plan,
+                            init.prepared.checksum,
+                            &init.prepared.job.digest,
+                        ) {
+                            Some(parts) => (
                                 record.marker.clone(),
-                                Start::Fresh {
-                                    orphans: Some(attempts),
-                                },
-                                None,
-                            ),
-                            Stage::Initiated {
-                                upload_id,
-                                orphans,
-                                parts,
-                            } => (
-                                record.marker.clone(),
-                                Start::Resume {
+                                Start::Completing {
                                     upload: upload_id,
                                     parts,
-                                    orphans,
                                 },
                                 None,
                             ),
-                            Stage::Completing { upload_id, parts } => {
-                                match FullParts::of(parts, &plan, prepared.checksum, job.digest) {
-                                    Some(parts) => (
-                                        record.marker.clone(),
-                                        Start::Completing {
-                                            upload: upload_id,
-                                            parts,
-                                        },
-                                        None,
-                                    ),
-                                    None => stale(
-                                        "the journaled CompleteMultipartUpload does not list every part as planned",
-                                    ),
-                                }
-                            }
-                        },
+                            None => stale(
+                                "the journaled CompleteMultipartUpload does not list every part as planned",
+                            ),
+                        }
                     }
-                }
-            };
-            let record = Record::new(
-                binding,
-                marker.clone(),
-                // replaced before the first write
-                Stage::Creating {
-                    attempts: CreateWindow::at(S3Timestamp::now()),
                 },
-            );
-            let ledger = Ledger {
-                journal,
-                record: Mutex::new(record),
-                dirty: AtomicBool::new(false),
-            };
-            let session = Session::new(uploader, prepared, marker, Some(ledger))?;
-            if let Some((reason, old)) = stale {
-                session.abandon_stale(reason, old).await;
             }
-            let result = session.multipart(&plan, start).await;
-            session.settle_journal(result.is_ok()).await;
-            let outcome = result.wrap_err_with(context)?;
+        }
+    };
+    let record = Record::new(
+        binding,
+        marker.clone(),
+        // replaced before the first write
+        Stage::Creating {
+            attempts: CreateWindow::at(S3Timestamp::now()),
+        },
+    );
+    let ledger = Ledger {
+        journal,
+        record: Mutex::new(record),
+        dirty: AtomicBool::new(false),
+    };
+    let session =
+        Arc::new(Session::new(init, source, marker, Some(ledger)).wrap_err(context.clone())?);
+    if let Some((reason, old)) = stale {
+        session.abandon_stale(reason, old).await;
+    }
+    if signal.is_stopped() {
+        session.settle_journal(false).await;
+        return Ok(SessionRun::Interrupted);
+    }
+    let ctx = MultipartCtx {
+        open_seq,
+        queue: &queue,
+        signal: &signal,
+    };
+    let result = session.multipart(&plan, start, &ctx).await;
+    match result {
+        Ok(Some(outcome)) => {
+            session.settle_journal(true).await;
             let blake3 = session
                 .multipart_blake3(&plan, &outcome)
                 .await
-                .wrap_err_with(context)?;
-            (session, outcome, blake3)
+                .wrap_err(context.clone())?;
+            let file_hashes = session
+                .multipart_file_hashes(&plan, &outcome)
+                .await
+                .wrap_err(context)?;
+            Ok(SessionRun::Finished(Box::new(SessionOutput {
+                report: session.report(started, outcome, blake3),
+                file_hashes,
+            })))
         }
-    };
-    let (session, outcome, blake3) = session;
-    Ok(session.report(started, outcome, blake3))
+        Ok(None) => {
+            // interrupted by another job's fatal error: flush acknowledged parts and keep the
+            // journal on disk for resume
+            session.settle_journal(false).await;
+            Ok(SessionRun::Interrupted)
+        }
+        Err(err) => {
+            session.settle_journal(false).await;
+            Err(err).wrap_err(context)
+        }
+    }
 }
 
-impl<'a> Session<'a> {
+impl Session {
     fn new(
-        uploader: &'a Uploader,
-        prepared: &'a PreparedUpload,
+        init: SessionInit,
+        source: UploadSource,
         marker: WriteMarker,
         ledger: Option<Ledger>,
     ) -> Result<Self> {
         let stats = Stats::default();
         let sent = stats.sent.clone();
-        let inner = uploader.inner.clone();
+        let inner = init.uploader.inner.clone();
         Ok(Self {
-            urls: ObjectUrls::new(&prepared.job.target)?,
-            uploader,
-            prepared,
+            urls: ObjectUrls::new(&init.prepared.job.target)?,
+            uploader: init.uploader,
+            prepared: init.prepared,
+            source,
+            metadata: init.metadata,
+            precomputed_blake3: init.precomputed_blake3,
+            whole_tree: init.whole_tree,
+            activity: init.activity,
+            hash_alloc: init.hash_alloc,
             marker,
             stats,
             progress: Arc::new(move |bytes| {
@@ -480,6 +656,7 @@ impl<'a> Session<'a> {
             undecided: AtomicBool::new(false),
             completed_parts: Mutex::new(Vec::new()),
             whole_blake3: Mutex::new(None),
+            single_file_hashes: Mutex::new(Vec::new()),
         })
     }
 
@@ -492,7 +669,7 @@ impl<'a> Session<'a> {
     }
 
     fn reporting(&self) -> bool {
-        self.job().digest == ContentDigest::Report
+        self.job().digest.is_report()
     }
 
     fn report(
@@ -504,6 +681,7 @@ impl<'a> Session<'a> {
         let job = self.job();
         let uploaded = matches!(outcome, UploadOutcome::Uploaded { .. });
         let blake3 = multipart_blake3
+            .or(self.precomputed_blake3)
             .or_else(|| *self.whole_blake3.lock().expect("blake3 lock"))
             .filter(|_| uploaded);
         UploadReport {
@@ -568,7 +746,8 @@ impl<'a> Session<'a> {
         .await
     }
 
-    /// Sends one write; `counted` bodies add to the sent-bytes totals
+    /// Sends one write; `counted` bodies add to the sent-bytes totals, and `track` counts
+    /// active `UploadPart` / `PutObject` requests while holding a transport slot
     async fn send(
         &self,
         method: WriteMethod,
@@ -576,19 +755,44 @@ impl<'a> Session<'a> {
         headers: HeaderMap,
         body: WriteBody,
         counted: bool,
+        track: TrackKind,
     ) -> Result<WriteResponse, AttemptError> {
         let mut request = crate::transport::WriteRequest::new(method, url, &self.urls.auth, body);
         request.headers = headers;
         if counted {
             request.progress = Some(self.progress.clone());
         }
-        self.uploader.inner.transport.send_write(request).await
+        match track {
+            TrackKind::Control => self.uploader.inner.transport.send_write(request).await,
+            TrackKind::Part => {
+                self.uploader
+                    .inner
+                    .transport
+                    .send_write_tracked(
+                        request,
+                        &self.uploader.inner.active_parts,
+                        self.activity.as_deref().map(PlanActivity::parts_pair),
+                    )
+                    .await
+            }
+            TrackKind::Put => {
+                self.uploader
+                    .inner
+                    .transport
+                    .send_write_tracked(
+                        request,
+                        &self.uploader.inner.active_puts,
+                        self.activity.as_deref().map(PlanActivity::puts_pair),
+                    )
+                    .await
+            }
+        }
     }
 
     /// The metadata and write marker every object-creating request carries
     fn creation_headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
-        self.job().metadata.apply(&self.marker, &mut headers)?;
+        self.metadata.apply(&self.marker, &mut headers)?;
         Ok(headers)
     }
 
@@ -599,55 +803,122 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Reads `len` bytes at `offset` of the source into a pool buffer, then checksums and (for
-    /// signed payloads or a BLAKE3 report) hashes them, all on the blocking pool
-    async fn read(&self, offset: u64, len: u64, hashing: Hashing) -> Result<Chunk> {
-        let mut buffer = self.uploader.inner.pool.acquire(len).await?;
-        let source = self.job().source.clone();
+    /// Reads `len` bytes at `offset` of the source into a pool buffer (respecting `large_cap`
+    /// for multipart parts), then checksums and hashes them on the blocking pool
+    async fn read(
+        &self,
+        offset: u64,
+        len: u64,
+        hashing: Hashing,
+        whole_hashing: WholeHashing,
+        large_cap: Option<&Arc<Semaphore>>,
+    ) -> Result<Chunk> {
+        let mut buffer = self
+            .uploader
+            .inner
+            .pool
+            .acquire_capped(len, large_cap)
+            .await?;
+        let source = self.source.clone();
         let checksummed = self.checksummed();
         let signed = self.uploader.inner.config.payload == PayloadSigning::Sha256
             && matches!(self.urls.auth, Auth::SigV4(_));
-        let (buffer, crc, sha256, blake3) = tokio::task::spawn_blocking(move || -> Result<_> {
-            source.read_exact_at(buffer.as_mut_slice(), offset)?;
-            let bytes = buffer.as_ref();
-            let crc = checksummed.then(|| Crc64Nvme::of(bytes));
-            let sha256 = signed.then(|| Sha256Hex::digest(bytes));
-            let blake3 = match hashing {
-                Hashing::None => None,
-                Hashing::Whole => Some(PartHash::whole(bytes)),
-                Hashing::Part { tree, index } => Some(tree.hash_part(index, bytes)),
-            };
-            Ok((buffer, crc, sha256, blake3))
-        })
-        .await
-        .map_err(|err| eyre!("the read task failed: {err}"))??;
+        let (buffer, crc, sha256, blake3, file_hashes) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                source.read_exact_at(buffer.as_mut_slice(), offset)?;
+                let bytes = buffer.as_ref();
+                let crc = checksummed.then(|| Crc64Nvme::of(bytes));
+                let sha256 = signed.then(|| Sha256Hex::digest(bytes));
+                let blake3 = match hashing {
+                    Hashing::None => None,
+                    Hashing::Whole => Some(PartHash::whole(bytes)),
+                    Hashing::Part { tree, index } => Some(tree.hash_part(index, bytes)),
+                };
+                let file_hashes = match whole_hashing {
+                    WholeHashing::None => Vec::new(),
+                    WholeHashing::Part {
+                        tree,
+                        index,
+                        reuse_object_hash,
+                    } => {
+                        let hash = if reuse_object_hash {
+                            blake3.expect("object hash computed")
+                        } else {
+                            tree.hash_part(index, bytes)
+                        };
+                        vec![(index, hash)]
+                    }
+                    WholeHashing::Range { tree, base_index } => {
+                        if bytes.is_empty() {
+                            vec![(base_index, tree.hash_part(base_index, bytes))]
+                        } else {
+                            let step = usize::try_from(tree.part_size())
+                                .expect("whole-file part size fits usize");
+                            bytes
+                                .chunks(step)
+                                .enumerate()
+                                .map(|(i, slice)| {
+                                    let idx = base_index + i as u64;
+                                    (idx, tree.hash_part(idx, slice))
+                                })
+                                .collect()
+                        }
+                    }
+                };
+                Ok((buffer, crc, sha256, blake3, file_hashes))
+            })
+            .await
+            .map_err(|err| eyre!("the read task failed: {err}"))??;
         Ok(Chunk {
             bytes: buffer.freeze(),
             crc,
             sha256,
             blake3,
+            file_hashes,
         })
     }
 
-    /// Counts acknowledged bytes and lets the page cache drop them
+    /// Counts acknowledged bytes, releases their hash-ahead budget and lets the page cache drop
+    /// them
     fn acknowledged(&self, offset: u64, len: u64) {
         self.stats.confirmed.fetch_add(len, Ordering::Relaxed);
+        self.uploader
+            .inner
+            .bytes_confirmed
+            .fetch_add(len, Ordering::Relaxed);
+        if let Some(alloc) = &self.hash_alloc {
+            alloc.release_part(len);
+        }
         if self.uploader.inner.config.drop_page_cache {
-            self.job().source.drop_cache(offset, len);
+            self.source.drop_cache(offset, len);
         }
     }
 
-    async fn single(&self) -> Result<UploadOutcome> {
-        let len = self.job().source.len();
+    async fn single(&self, signal: &FailureSignal) -> Result<Option<UploadOutcome>> {
+        if signal.is_stopped() {
+            return Ok(None);
+        }
+        let len = self.source.len();
         let hashing = if self.reporting() {
             Hashing::Whole
         } else {
             Hashing::None
         };
-        let chunk = self.read(0, len, hashing).await?;
+        let whole_hashing = match self.whole_tree {
+            Some(tree) => WholeHashing::Range {
+                tree,
+                base_index: self.source.offset() / tree.part_size(),
+            },
+            None => WholeHashing::None,
+        };
+        let chunk = self.read(0, len, hashing, whole_hashing, None).await?;
         let crc = chunk.crc;
         *self.whole_blake3.lock().expect("blake3 lock") = chunk.blake3.map(PartHash::root);
-        self.job().source.check_unchanged()?;
+        *self.single_file_hashes.lock().expect("hashes lock") = chunk.file_hashes.clone();
+        self.source.check_unchanged()?;
+        if signal.is_stopped() {
+            return Ok(None);
+        }
         let mut headers = self.creation_headers()?;
         if let Some(crc) = crc {
             headers.insert(CRC64NVME_HEADER, crc_header(crc));
@@ -655,12 +926,20 @@ impl<'a> Session<'a> {
         self.add_condition(&mut headers)?;
         let url = &self.urls.object;
         let if_match = matches!(self.job().overwrite, Overwrite::IfMatch(_));
+        let stopped_mid_retry = AtomicBool::new(false);
         let step = self
             .retrying("PutObject", |attempt| {
                 let headers = headers.clone();
                 let body = chunk.body();
+                let stopped_mid_retry = &stopped_mid_retry;
                 async move {
-                    let response = self.send(WriteMethod::Put, url, headers, body, true).await?;
+                    if attempt > 0 && signal.is_stopped() {
+                        stopped_mid_retry.store(true, Ordering::Relaxed);
+                        return Err(fatal("stopped after another upload failed".into()));
+                    }
+                    let response = self
+                        .send(WriteMethod::Put, url, headers, body, true, TrackKind::Put)
+                        .await?;
                     match response.status {
                         StatusCode::OK => {
                             check_echo(&response, crc, "PutObject")?;
@@ -690,6 +969,9 @@ impl<'a> Session<'a> {
             })
             .await;
         drop(chunk);
+        if stopped_mid_retry.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let outcome = match step {
             Ok(PutStep::Created { etag, version_id }) => UploadOutcome::Uploaded {
                 etag,
@@ -718,7 +1000,7 @@ impl<'a> Session<'a> {
         if matches!(outcome, UploadOutcome::Uploaded { .. }) {
             self.acknowledged(0, len);
         }
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     /// Best effort: aborts the upload of a journal this run no longer matches, so it does not
@@ -773,14 +1055,31 @@ impl<'a> Session<'a> {
         }
     }
 
-    async fn multipart(&self, plan: &PartPlan, mut start: Start) -> Result<UploadOutcome> {
+    async fn multipart(
+        self: &Arc<Self>,
+        plan: &PartPlan,
+        mut start: Start,
+        ctx: &MultipartCtx<'_>,
+    ) -> Result<Option<UploadOutcome>> {
         let mut restarts = 0u32;
         loop {
+            if ctx.signal.is_stopped() {
+                return Ok(None);
+            }
             let (upload, step) = match start {
                 Start::Fresh { orphans } => {
-                    let upload = self.create(orphans).await?;
+                    let Some(upload) = self.create(orphans, ctx.signal).await? else {
+                        return Ok(None);
+                    };
                     let step = self
-                        .drive(&upload, plan, Vec::new(), plan.numbers().collect(), false)
+                        .drive(
+                            &upload,
+                            plan,
+                            Vec::new(),
+                            plan.numbers().collect(),
+                            false,
+                            ctx,
+                        )
                         .await;
                     (upload, step)
                 }
@@ -800,7 +1099,7 @@ impl<'a> Session<'a> {
                                     self.stats
                                         .resumed
                                         .store(u32::from(plan.count()), Ordering::Relaxed);
-                                    return Ok(outcome);
+                                    return Ok(Some(outcome));
                                 }
                                 Proof::NotOurs(why) | Proof::Unreadable(why) => {
                                     self.emit(UploadEvent::Restarting {
@@ -834,7 +1133,7 @@ impl<'a> Session<'a> {
                             if let Some(window) = orphans {
                                 self.sweep(Some(&upload), window).await;
                             }
-                            let step = self.drive(&upload, plan, done, missing, false).await;
+                            let step = self.drive(&upload, plan, done, missing, false, ctx).await;
                             (upload, step)
                         }
                     }
@@ -851,7 +1150,7 @@ impl<'a> Session<'a> {
                     let reason =
                         "an earlier run was completing this upload when it stopped".to_string();
                     if let Proof::Ours(outcome) = self.look(reason, whole_crc(&parts, plan)).await {
-                        return Ok(outcome);
+                        return Ok(Some(outcome));
                     }
                     self.ledger().replace(Stage::Completing {
                         upload_id: upload.clone(),
@@ -862,19 +1161,22 @@ impl<'a> Session<'a> {
                         parts_done: resumed,
                         parts_total: u32::from(plan.count()),
                     });
-                    let step = self.drive(&upload, plan, parts, Vec::new(), true).await;
+                    let step = self
+                        .drive(&upload, plan, parts, Vec::new(), true, ctx)
+                        .await;
                     (upload, step)
                 }
             };
             let reason = match step {
-                Drive::Done(outcome) => return Ok(outcome),
+                Drive::Done(outcome) => return Ok(Some(outcome)),
+                Drive::Interrupted => return Ok(None),
                 Drive::Failed { error, completing } => {
-                    return self.fail(&upload, error, completing).await;
+                    return self.fail(&upload, error, completing).await.map(Some);
                 }
                 Drive::Conflict => {
                     // a failed condition leaves the upload open
                     return match self.abort(&upload).await {
-                        Ok(_) => Ok(UploadOutcome::Conflict),
+                        Ok(_) => Ok(Some(UploadOutcome::Conflict)),
                         Err(err) => Err(self.left_open(
                             &upload,
                             format!(
@@ -884,7 +1186,10 @@ impl<'a> Session<'a> {
                     };
                 }
                 Drive::Ambiguous { reason, whole } => {
-                    return self.settle_ambiguous(&upload, reason, whole).await;
+                    return self
+                        .settle_ambiguous(&upload, reason, whole)
+                        .await
+                        .map(Some);
                 }
                 Drive::Restart(reason) => reason,
             };
@@ -900,7 +1205,7 @@ impl<'a> Session<'a> {
                 bail!("{reason}, {restarts} times in a row; giving up");
             }
             if !self.condition_still_holds().await {
-                return Ok(UploadOutcome::Conflict);
+                return Ok(Some(UploadOutcome::Conflict));
             }
             self.emit(UploadEvent::Restarting {
                 target: self.urls.object.clone(),
@@ -943,31 +1248,37 @@ impl<'a> Session<'a> {
         done
     }
 
-    /// Uploads parts `send` to `upload`, then completes it with those and `done`, reconciling
-    /// once on `InvalidPart`; `maybe_sent` says an earlier run may already have sent this
-    /// Complete, so its first attempt is read as a retry
+    /// Uploads parts `send` through the shared queue in `ctx`, then completes the upload with
+    /// those and `done`, reconciling once on `InvalidPart`
     async fn drive(
-        &self,
+        self: &Arc<Self>,
         upload: &UploadId,
         plan: &PartPlan,
         done: Vec<PartAck>,
         send: Vec<PartNumber>,
         maybe_sent: bool,
+        ctx: &MultipartCtx<'_>,
     ) -> Drive {
         let mut acks = done;
-        match self.send_parts(upload, plan, send).await {
-            Ok(sent) => acks.extend(sent),
-            Err(error) => {
-                return Drive::Failed {
-                    error,
-                    completing: Completing::No,
-                };
+        if !send.is_empty() {
+            match self.send_parts_via_queue(upload, plan, send, ctx).await {
+                SendPartsOutcome::AllAcked(sent) => acks.extend(sent),
+                SendPartsOutcome::Interrupted => return Drive::Interrupted,
+                SendPartsOutcome::OwnError(error) => {
+                    return Drive::Failed {
+                        error,
+                        completing: Completing::No,
+                    };
+                }
             }
         }
         acks.sort_by_key(|ack| ack.number);
         let mut reconciled = false;
         loop {
-            if let Err(error) = self.job().source.check_unchanged() {
+            if ctx.signal.is_stopped() {
+                return Drive::Interrupted;
+            }
+            if let Err(error) = self.source.check_unchanged() {
                 return Drive::Failed {
                     error,
                     completing: Completing::No,
@@ -999,15 +1310,16 @@ impl<'a> Session<'a> {
                 Ok(CompleteStep::Ambiguous(reason)) => return Drive::Ambiguous { reason, whole },
                 Ok(CompleteStep::InvalidPart) if !reconciled => {
                     reconciled = true;
-                    acks = match self.reconcile(upload, plan, acks).await {
-                        Ok(acks) => acks,
+                    match self.reconcile(upload, plan, acks, ctx).await {
+                        Ok(Some(reconciled_acks)) => acks = reconciled_acks,
+                        Ok(None) => return Drive::Interrupted,
                         Err(error) => {
                             return Drive::Failed {
                                 error,
                                 completing: Completing::No,
                             };
                         }
-                    };
+                    }
                 }
                 Ok(CompleteStep::InvalidPart) => {
                     return Drive::Failed {
@@ -1035,17 +1347,16 @@ impl<'a> Session<'a> {
 
     /// Creates a new multipart upload, journaling each attempt before it is sent and the
     /// upload ID before returning; then aborts any upload a lost Create reply may have left
-    ///
-    /// Any Create attempt that got no definite reply may still have created an upload, and the
-    /// store gives no way to tell it from anyone else's but its key and initiation time. So
-    /// when a Create needed a retry, or an earlier run journaled Create attempts it never saw a
-    /// reply to (`inherited`), every other upload of exactly this key initiated while those
-    /// attempts were sent (give or take [`ORPHAN_CLOCK_SLACK`]) is aborted. That window is
-    /// seconds wide, and only a concurrent writer of the same key inside it could lose an
-    /// upload to this, which then fails rather than writing anything wrong
-    async fn create(&self, inherited: Option<CreateWindow>) -> Result<UploadId> {
+    async fn create(
+        &self,
+        inherited: Option<CreateWindow>,
+        signal: &FailureSignal,
+    ) -> Result<Option<UploadId>> {
         if let Some(window) = inherited {
             self.sweep(None, window).await;
+        }
+        if signal.is_stopped() {
+            return Ok(None);
         }
         self.abandoned.store(false, Ordering::Relaxed);
         let mut headers = self.creation_headers()?;
@@ -1062,14 +1373,19 @@ impl<'a> Session<'a> {
         let url = self.urls.create()?;
         let window: Mutex<Option<CreateWindow>> = Mutex::new(None);
         let retried = AtomicBool::new(false);
-        let upload = self
+        let stopped_mid_retry = AtomicBool::new(false);
+        let created = self
             .retrying("CreateMultipartUpload", |attempt| {
                 if attempt > 0 {
                     retried.store(true, Ordering::Relaxed);
                 }
                 let headers = headers.clone();
-                let (url, window) = (&url, &window);
+                let (url, window, stopped_mid_retry) = (&url, &window, &stopped_mid_retry);
                 async move {
+                    if attempt > 0 && signal.is_stopped() {
+                        stopped_mid_retry.store(true, Ordering::Relaxed);
+                        return Err(fatal("stopped after another upload failed".into()));
+                    }
                     let now = S3Timestamp::now();
                     let attempts = {
                         let mut window = window.lock().expect("window lock");
@@ -1086,7 +1402,14 @@ impl<'a> Session<'a> {
                             )
                         })?;
                     let response = self
-                        .send(WriteMethod::Post, url, headers, WriteBody::empty(), false)
+                        .send(
+                            WriteMethod::Post,
+                            url,
+                            headers,
+                            WriteBody::empty(),
+                            false,
+                            TrackKind::Control,
+                        )
                         .await?;
                     if response.status != StatusCode::OK {
                         return Err(response.into_error("CreateMultipartUpload"));
@@ -1107,8 +1430,11 @@ impl<'a> Session<'a> {
                     }
                 }
             })
-            .await
-            .map_err(GaveUp::into_report)?;
+            .await;
+        if stopped_mid_retry.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let upload = created.map_err(GaveUp::into_report)?;
         // with one attempt, the reply came from the only upload it made
         let orphans = window
             .into_inner()
@@ -1132,7 +1458,7 @@ impl<'a> Session<'a> {
         if let Some(window) = orphans {
             self.sweep(Some(&upload), window).await;
         }
-        Ok(upload)
+        Ok(Some(upload))
     }
 
     /// Best effort: aborts every upload of this key but `own` that Create attempts in `window`
@@ -1190,93 +1516,163 @@ impl<'a> Session<'a> {
         self.ledger().orphans_cleaned();
     }
 
-    /// Sends `numbers` concurrently, up to the prepared worker count, journaling
-    /// acknowledgments about once per checkpoint interval and once more on the way out
-    ///
-    /// The first failure stops every part from starting another attempt, then waits for the
-    /// attempts already on the wire: S3 may still store a part that is in progress during an
-    /// abort, so returning (and aborting) only once none are left means the abort removes
-    /// everything
-    async fn send_parts(
-        &self,
+    /// Submits `numbers` into the shared [`LargePartQueue`] under `ctx.open_seq`, journaling
+    /// acknowledgments every `checkpoint_interval`, and drains any already-popped parts on
+    /// failure or external stop before returning
+    async fn send_parts_via_queue(
+        self: &Arc<Self>,
         upload: &UploadId,
         plan: &PartPlan,
         numbers: Vec<PartNumber>,
-    ) -> Result<Vec<PartAck>> {
-        let stop = AtomicBool::new(false);
-        let mut acks = Vec::with_capacity(numbers.len());
-        let mut failure = None;
+        ctx: &MultipartCtx<'_>,
+    ) -> SendPartsOutcome {
+        let MultipartCtx {
+            open_seq,
+            queue,
+            signal,
+        } = *ctx;
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+        let tasks: Vec<PartTask> = numbers
+            .into_iter()
+            .map(|number| PartTask {
+                session: self.clone(),
+                upload: upload.clone(),
+                plan: *plan,
+                number,
+                reply: reply_tx.clone(),
+            })
+            .collect();
+        drop(reply_tx);
+        let mut expected = tasks.len();
+        queue.enqueue_parts(open_seq, tasks);
+
+        let mut acks = Vec::with_capacity(expected);
+        let mut own_error: Option<eyre::Report> = None;
+        let mut cancelled_pending = false;
         let interval = self.uploader.inner.config.checkpoint_interval;
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut pending = futures::stream::iter(numbers)
-            .map(|number| self.send_part(upload, plan, number, &stop))
-            .buffer_unordered(self.prepared.workers);
-        loop {
+
+        while expected > 0 {
+            if !cancelled_pending && signal.is_stopped() {
+                let dropped = queue.cancel_pending(open_seq);
+                expected = expected.saturating_sub(dropped);
+                cancelled_pending = true;
+                if expected == 0 {
+                    break;
+                }
+            }
             tokio::select! {
-                next = pending.next() => match next {
+                reply = reply_rx.recv() => match reply {
                     None => break,
-                    Some(Ok(ack)) => {
+                    Some(PartResult::Ack(ack)) => {
+                        expected = expected.saturating_sub(1);
                         self.ledger().ack(&ack);
                         acks.push(ack);
                     }
-                    Some(Err(error)) => {
-                        stop.store(true, Ordering::Relaxed);
-                        failure.get_or_insert(error);
+                    Some(PartResult::Stopped) => {
+                        expected = expected.saturating_sub(1);
+                        if !cancelled_pending {
+                            let dropped = queue.cancel_pending(open_seq);
+                            expected = expected.saturating_sub(dropped);
+                            cancelled_pending = true;
+                        }
+                    }
+                    Some(PartResult::Failed(error)) => {
+                        expected = expected.saturating_sub(1);
+                        own_error.get_or_insert(error);
+                        if !cancelled_pending {
+                            let dropped = queue.cancel_pending(open_seq);
+                            expected = expected.saturating_sub(dropped);
+                            cancelled_pending = true;
+                        }
                     }
                 },
                 _ = ticker.tick() => {
                     if let Err(error) = self.ledger().flush().await {
-                        stop.store(true, Ordering::Relaxed);
-                        failure.get_or_insert(error);
+                        signal.stop_only();
+                        own_error.get_or_insert(error);
+                        if !cancelled_pending {
+                            let dropped = queue.cancel_pending(open_seq);
+                            expected = expected.saturating_sub(dropped);
+                            cancelled_pending = true;
+                        }
                     }
+                }
+                () = signal.wait_stopped(), if !cancelled_pending => {
+                    let dropped = queue.cancel_pending(open_seq);
+                    expected = expected.saturating_sub(dropped);
+                    cancelled_pending = true;
                 }
             }
         }
         if let Err(error) = self.ledger().flush().await {
-            failure.get_or_insert(error);
+            own_error.get_or_insert(error);
         }
-        if let Some(error) = failure {
-            return Err(error);
+        if let Some(error) = own_error {
+            return SendPartsOutcome::OwnError(error);
+        }
+        if cancelled_pending || signal.is_stopped() {
+            return SendPartsOutcome::Interrupted;
         }
         acks.sort_by_key(|ack| ack.number);
-        Ok(acks)
+        SendPartsOutcome::AllAcked(acks)
     }
 
-    async fn send_part(
+    /// Executes one part read + checksum/hash + `UploadPart` on a global large-lane worker
+    pub(super) async fn execute_part(
         &self,
         upload: &UploadId,
         plan: &PartPlan,
         number: PartNumber,
-        stop: &AtomicBool,
-    ) -> Result<PartAck> {
-        const STOPPED: &str = "stopped after another part failed";
-        if stop.load(Ordering::Relaxed) {
-            bail!(STOPPED);
+        large_cap: Option<&Arc<Semaphore>>,
+        signal: &FailureSignal,
+    ) -> PartResult {
+        if signal.is_stopped() {
+            return PartResult::Stopped;
         }
         let (offset, len) = plan.range(number);
-        let chunk = self
-            .read(offset, len, self.part_hashing(plan, number)?)
-            .await?;
+        let hashing = match self.part_hashing(plan, number) {
+            Ok(hashing) => hashing,
+            Err(err) => return PartResult::Failed(err),
+        };
+        let whole_hashing = self.part_whole_hashing(plan, number);
+        let chunk = match self
+            .read(offset, len, hashing, whole_hashing, large_cap)
+            .await
+        {
+            Ok(chunk) => chunk,
+            Err(err) => return PartResult::Failed(err),
+        };
+        if signal.is_stopped() {
+            drop(chunk);
+            return PartResult::Stopped;
+        }
         let crc = chunk.crc;
         let blake3 = chunk.blake3;
-        let url = self.urls.part(upload, number)?;
+        let file_blake3 = chunk.file_hashes.first().map(|&(_, hash)| hash);
+        let url = match self.urls.part(upload, number) {
+            Ok(url) => url,
+            Err(err) => return PartResult::Failed(err),
+        };
         let mut headers = HeaderMap::new();
         if let Some(crc) = crc {
             headers.insert(CRC64NVME_HEADER, crc_header(crc));
         }
         let what = format!("UploadPart {number}");
-        let etag = self
+        let stopped_mid_retry = AtomicBool::new(false);
+        let result = self
             .retrying(&what, |_| {
                 let headers = headers.clone();
                 let body = chunk.body();
-                let (url, what) = (&url, &what);
+                let (url, what, stopped_mid_retry) = (&url, &what, &stopped_mid_retry);
                 async move {
-                    if stop.load(Ordering::Relaxed) {
-                        return Err(fatal(STOPPED.to_string()));
+                    if signal.is_stopped() {
+                        stopped_mid_retry.store(true, Ordering::Relaxed);
+                        return Err(fatal("stopped after another part failed".into()));
                     }
                     let response = self
-                        .send(WriteMethod::Put, url, headers, body, true)
+                        .send(WriteMethod::Put, url, headers, body, true, TrackKind::Part)
                         .await?;
                     if response.status != StatusCode::OK {
                         return Err(response.into_error(what));
@@ -1285,16 +1681,23 @@ impl<'a> Session<'a> {
                     etag_of(&response, what)
                 }
             })
-            .await
-            .map_err(GaveUp::into_report)?;
+            .await;
         drop(chunk);
+        if stopped_mid_retry.load(Ordering::Relaxed) {
+            return PartResult::Stopped;
+        }
+        let etag = match result {
+            Ok(etag) => etag,
+            Err(gave_up) => return PartResult::Failed(gave_up.into_report()),
+        };
         self.acknowledged(offset, len);
-        Ok(PartAck {
+        PartResult::Ack(PartAck {
             number,
             etag,
             crc,
             size: len,
             blake3,
+            file_blake3,
         })
     }
 
@@ -1306,6 +1709,21 @@ impl<'a> Session<'a> {
             tree: PartTree::new(plan.len(), plan.part_size())?,
             index: u64::from(number.get() - 1),
         })
+    }
+
+    fn part_whole_hashing(&self, plan: &PartPlan, number: PartNumber) -> WholeHashing {
+        let Some(tree) = self.whole_tree else {
+            return WholeHashing::None;
+        };
+        let local_index = u64::from(number.get() - 1);
+        let file_index = self.source.offset() / tree.part_size() + local_index;
+        let reuse_object_hash =
+            self.reporting() && self.source.offset() == 0 && plan.count() > 1 && tree.parts() > 1;
+        WholeHashing::Part {
+            tree,
+            index: file_index,
+            reuse_object_hash,
+        }
     }
 
     /// The object's BLAKE3 for a report: the part hashes the Complete (or a HEAD proof) used,
@@ -1333,7 +1751,13 @@ impl<'a> Session<'a> {
                 None => {
                     let (offset, len) = plan.range(number);
                     let chunk = self
-                        .read(offset, len, self.part_hashing(plan, number)?)
+                        .read(
+                            offset,
+                            len,
+                            self.part_hashing(plan, number)?,
+                            WholeHashing::None,
+                            None,
+                        )
                         .await?;
                     chunk.blake3.expect("hashed in report mode")
                 }
@@ -1341,6 +1765,56 @@ impl<'a> Session<'a> {
             hashes.push(hash);
         }
         tree.finish(&hashes).map(Some)
+    }
+
+    /// File-relative subtree hashes for every part of this multipart object when it belongs to
+    /// a [`crate::upload::WholeFileDigestMode::Report`] group; any resumed part whose earlier
+    /// journal lacked a file-relative hash is read and hashed once
+    async fn multipart_file_hashes(
+        &self,
+        plan: &PartPlan,
+        outcome: &UploadOutcome,
+    ) -> Result<Vec<(u64, PartHash)>> {
+        let Some(tree) = self.whole_tree else {
+            return Ok(Vec::new());
+        };
+        if !matches!(outcome, UploadOutcome::Uploaded { .. }) {
+            return Ok(Vec::new());
+        }
+        let known: BTreeMap<PartNumber, PartHash> = self
+            .completed_parts
+            .lock()
+            .expect("parts lock")
+            .iter()
+            .filter_map(|ack| Some((ack.number, ack.file_blake3?)))
+            .collect();
+        let base_index = self.source.offset() / tree.part_size();
+        let mut out = Vec::with_capacity(usize::from(plan.count()));
+        for number in plan.numbers() {
+            let file_index = base_index + u64::from(number.get() - 1);
+            let hash = match known.get(&number) {
+                Some(hash) => *hash,
+                None => {
+                    let (offset, len) = plan.range(number);
+                    let chunk = self
+                        .read(
+                            offset,
+                            len,
+                            Hashing::None,
+                            WholeHashing::Part {
+                                tree,
+                                index: file_index,
+                                reuse_object_hash: false,
+                            },
+                            None,
+                        )
+                        .await?;
+                    chunk.file_hashes[0].1
+                }
+            };
+            out.push((file_index, hash));
+        }
+        Ok(out)
     }
 
     async fn complete(
@@ -1377,7 +1851,14 @@ impl<'a> Session<'a> {
             let url = &url;
             async move {
                 let response = self
-                    .send(WriteMethod::Post, url, headers, body, false)
+                    .send(
+                        WriteMethod::Post,
+                        url,
+                        headers,
+                        body,
+                        false,
+                        TrackKind::Control,
+                    )
                     .await?;
                 classify_complete(response, attempt + earlier, whole, if_match)
             }
@@ -1388,11 +1869,12 @@ impl<'a> Session<'a> {
     /// Lists the upload's parts and resends every part whose size, ETag or checksum differs
     /// from its acknowledgment
     async fn reconcile(
-        &self,
+        self: &Arc<Self>,
         upload: &UploadId,
         plan: &PartPlan,
         acks: Vec<PartAck>,
-    ) -> Result<Vec<PartAck>> {
+        ctx: &MultipartCtx<'_>,
+    ) -> Result<Option<Vec<PartAck>>> {
         let Listed::Parts(listed) = self.list_parts(upload).await? else {
             bail!(
                 "the multipart upload no longer exists (aborted elsewhere, or by a lifecycle rule)"
@@ -1413,9 +1895,15 @@ impl<'a> Session<'a> {
             resend: count,
         });
         self.stats.resent.fetch_add(count, Ordering::Relaxed);
-        good.extend(self.send_parts(upload, plan, resend).await?);
-        good.sort_by_key(|ack| ack.number);
-        Ok(good)
+        match self.send_parts_via_queue(upload, plan, resend, ctx).await {
+            SendPartsOutcome::AllAcked(sent) => {
+                good.extend(sent);
+                good.sort_by_key(|ack| ack.number);
+                Ok(Some(good))
+            }
+            SendPartsOutcome::Interrupted => Ok(None),
+            SendPartsOutcome::OwnError(error) => Err(error),
+        }
     }
 
     /// Every part `ListParts` shows for `upload`, page by page, or [`Listed::Gone`] once the
@@ -1587,7 +2075,7 @@ impl<'a> Session<'a> {
             Ok(None) => return Proof::NotOurs(format!("{reason}; HEAD finds no object")),
             Err(err) => return Proof::Unreadable(format!("{reason}; HEAD failed: {err:#}")),
         };
-        let len = self.job().source.len();
+        let len = self.source.len();
         let mismatch = if info.write_marker().as_ref() != Some(&self.marker) {
             Some("the object carries another write's marker".to_string())
         } else if info.size != len {
@@ -1681,7 +2169,10 @@ fn classify_complete(
         StatusCode::NOT_FOUND if code.as_deref() == Some("NoSuchUpload") => no_such_upload(),
         StatusCode::NOT_FOUND if if_match => Ok(CompleteStep::Conflict),
         StatusCode::CONFLICT if code.as_deref() == Some("ConditionalRequestConflict") => Ok(
-            CompleteStep::Restart("CompleteMultipartUpload conflicted with a concurrent write (409 ConditionalRequestConflict)".into()),
+            CompleteStep::Restart(
+                "CompleteMultipartUpload conflicted with a concurrent write (409 ConditionalRequestConflict)"
+                    .into(),
+            ),
         ),
         StatusCode::BAD_REQUEST if code.as_deref() == Some("InvalidPart") => {
             Ok(CompleteStep::InvalidPart)

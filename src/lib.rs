@@ -9,9 +9,12 @@
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
-//! [`upload::Uploader`] sends one local file, or a byte range of one, to one S3 object: one
-//! `PutObject` or a concurrent multipart upload, CRC-64/NVME checked end to end, conditional
-//! writes, and lost replies settled with `HeadObject` instead of guessed
+//! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
+//! [`upload::UploadPlan`] to S3 through one global two-lane scheduler: LPT-ordered multipart
+//! sessions sharing an oldest-open-first part queue alongside an independent small-PUT lane,
+//! CRC-64/NVME checked end to end, optional single-pass or hash-ahead BLAKE3 (including split
+//! ranges and whole-file digests), conditional writes, journaled resume, and lost replies
+//! settled with `HeadObject` instead of guessed
 //!
 //! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and an
 //! uploader can share one ([`Fetcher::with_transport`], [`upload::Uploader::with_transport`]).

@@ -29,21 +29,15 @@ fn entry_size(name: &str, value: &str) -> usize {
     META_PREFIX.len() + name.len() + value.len()
 }
 
-/// User metadata for a new object: lowercase names of `[a-z0-9._-]` (S3 stores names
-/// lowercase), printable US-ASCII values without edge whitespace (HTTP would trim it), at most
-/// 2 KB in all once the write marker is added, and no `blob-beam-*` names
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ObjectMetadata(BTreeMap<String, String>);
+/// A validated S3 user-metadata name (without the `x-amz-meta-` prefix): lowercase `[a-z0-9._-]`,
+/// 1–128 bytes, starting with a letter or digit, and not under the reserved `blob-beam-` prefix
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MetadataName(String);
 
-impl ObjectMetadata {
-    /// No metadata
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds `name` (without the `x-amz-meta-` prefix, any case) set to `value`
-    pub fn insert(&mut self, name: &str, value: &str) -> Result<()> {
-        let name = name.to_ascii_lowercase();
+impl MetadataName {
+    /// Parses and lowercases `raw` against S3's user-metadata naming rules
+    pub fn new(raw: &str) -> Result<Self> {
+        let name = raw.to_ascii_lowercase();
         if name.is_empty()
             || name.len() > 128
             || !name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
@@ -58,21 +52,106 @@ impl ObjectMetadata {
         if name.starts_with(RESERVED_PREFIX) {
             bail!("metadata names starting with {RESERVED_PREFIX:?} are reserved");
         }
+        Ok(Self(name))
+    }
+
+    /// The lowercase metadata name, without `x-amz-meta-`
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for MetadataName {
+    type Err = eyre::Report;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Self::new(text)
+    }
+}
+
+impl fmt::Display for MetadataName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for MetadataName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MetadataName({:?})", self.0)
+    }
+}
+
+impl Serialize for MetadataName {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MetadataName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// User metadata for a new object: lowercase names of `[a-z0-9._-]` (S3 stores names
+/// lowercase), printable US-ASCII values without edge whitespace (HTTP would trim it), at most
+/// 2 KB in all once the write marker is added, and no `blob-beam-*` names
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectMetadata(BTreeMap<String, String>);
+
+impl ObjectMetadata {
+    /// No metadata
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `name` (without the `x-amz-meta-` prefix, any case) set to `value`
+    pub fn insert(&mut self, name: &str, value: &str) -> Result<()> {
+        let name = MetadataName::new(name)?;
         if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) || value.trim() != value {
             bail!(
-                "metadata value for {name:?} must be printable US-ASCII without leading or trailing spaces"
+                "metadata value for {:?} must be printable US-ASCII without leading or trailing spaces",
+                name.as_str()
             );
         }
-        if self.0.contains_key(&name) {
-            bail!("metadata name {name:?} is given twice");
+        if self.0.contains_key(name.as_str()) {
+            bail!("metadata name {:?} is given twice", name.as_str());
         }
-        let total = self.size() + entry_size(&name, value) + WriteMarker::ENTRY_SIZE;
+        let total = self.size() + entry_size(name.as_str(), value) + WriteMarker::ENTRY_SIZE;
         if total > USER_METADATA_LIMIT {
             bail!(
                 "user metadata would be {total} bytes with blob-beam's write marker; S3 allows {USER_METADATA_LIMIT}"
             );
         }
-        self.0.insert(name, value.to_string());
+        self.0.insert(name.0, value.to_string());
+        Ok(())
+    }
+
+    /// Checks that inserting all `extra` `(name, value_len)` entries later (for example,
+    /// computed 64-byte BLAKE3 hex digests) will neither collide with existing keys nor exceed
+    /// [`USER_METADATA_LIMIT`]
+    pub(crate) fn check_additional(&self, extra: &[(&MetadataName, usize)]) -> Result<()> {
+        let mut added = 0usize;
+        for (index, (name, value_len)) in extra.iter().enumerate() {
+            if self.0.contains_key(name.as_str()) {
+                bail!(
+                    "metadata name {:?} is already set on the object",
+                    name.as_str()
+                );
+            }
+            if extra[..index].iter().any(|(prev, _)| prev == name) {
+                bail!("metadata name {:?} is requested twice", name.as_str());
+            }
+            added += META_PREFIX.len() + name.as_str().len() + *value_len;
+        }
+        let total = self.size() + added + WriteMarker::ENTRY_SIZE;
+        if total > USER_METADATA_LIMIT {
+            bail!(
+                "user metadata would be {total} bytes with computed digests and blob-beam's write marker; S3 allows {USER_METADATA_LIMIT}"
+            );
+        }
         Ok(())
     }
 

@@ -340,6 +340,31 @@ impl PartPlan {
             .wrap_err("a BLAKE3 report needs power-of-two parts")
     }
 
+    /// Splits `len` bytes into parts of exactly `part_size`, checking provider and part-count
+    /// limits (used when a whole-file BLAKE3 group pins every split range to one power-of-two
+    /// part size)
+    pub(crate) fn with_exact_part_size(
+        len: u64,
+        part_size: u64,
+        provider: Provider,
+    ) -> Result<Self> {
+        Self::check_object(len, provider)?;
+        if part_size < MIN_PART_SIZE {
+            bail!(
+                "part size {} is below S3's 5 MiB minimum",
+                format_bytes(part_size)
+            );
+        }
+        if len.div_ceil(part_size) > u64::from(MAX_PARTS) {
+            bail!(
+                "{} in {} parts exceeds S3's {MAX_PARTS}-part limit",
+                format_bytes(len),
+                format_bytes(part_size)
+            );
+        }
+        Self::with_part_size(len, part_size, provider)
+    }
+
     fn check_object(len: u64, provider: Provider) -> Result<()> {
         if len == 0 {
             bail!("an empty object is sent with one PutObject, not as a multipart upload");

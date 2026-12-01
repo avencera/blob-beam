@@ -1,5 +1,6 @@
 //! End-to-end tests against in-process HTTP/1.1 servers: a generic object server and a mock S3
 
+mod bulk_upload;
 #[cfg(feature = "cli")]
 mod cli;
 mod crc64;

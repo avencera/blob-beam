@@ -10,6 +10,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -187,6 +188,49 @@ impl Transport {
     ) -> Result<WriteResponse, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         self.inner.client.send_write(request).await
+    }
+
+    /// Like [`Transport::send_write`], counting this request in `active` (and updating `peak`)
+    /// while it holds its request permit on the wire
+    pub(crate) async fn send_write_tracked(
+        &self,
+        request: WriteRequest<'_>,
+        active: &AtomicUsize,
+        plan_active: Option<(&AtomicUsize, &AtomicUsize)>,
+    ) -> Result<WriteResponse, AttemptError> {
+        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
+        let _guard = ActiveGuard::enter(active, plan_active);
+        self.inner.client.send_write(request).await
+    }
+}
+
+/// Decrements active-request counters when a tracked write finishes or is cancelled
+struct ActiveGuard<'a> {
+    active: &'a AtomicUsize,
+    plan_active: Option<&'a AtomicUsize>,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn enter(active: &'a AtomicUsize, plan: Option<(&'a AtomicUsize, &'a AtomicUsize)>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        let plan_active = plan.map(|(current, peak)| {
+            let now = current.fetch_add(1, Ordering::Relaxed) + 1;
+            peak.fetch_max(now, Ordering::Relaxed);
+            current
+        });
+        Self {
+            active,
+            plan_active,
+        }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(plan_active) = self.plan_active {
+            plan_active.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
