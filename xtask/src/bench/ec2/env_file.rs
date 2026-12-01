@@ -89,7 +89,12 @@ impl Target {
         };
         // mint.sh writes STAGE_REGION and STAGE_RUN alongside STAGE_PREFIX and restricts its STS
         // session policy strictly to `<STAGE_PREFIX><STAGE_RUN>/*`
-        let region_raw = lookup("AWS_REGION")
+        // either name in the file beats both in the process environment, so an exported
+        // AWS_REGION never points a minted file's credentials at another region
+        let in_file = |name: &str| file.get(name).filter(|value| !value.is_empty()).cloned();
+        let region_raw = in_file("AWS_REGION")
+            .or_else(|| in_file("STAGE_REGION"))
+            .or_else(|| lookup("AWS_REGION"))
             .or_else(|| lookup("STAGE_REGION"))
             .ok_or_else(|| {
                 eyre!(
@@ -253,6 +258,20 @@ mod tests {
             mint_target.run_prefix("r2"),
             "staging/perf-hillclimb/blob-beam-bench/r2"
         );
+
+        // a minted file's STAGE_REGION beats an exported AWS_REGION
+        let minted = dir.path().join("mint.env");
+        std::fs::write(
+            &minted,
+            "AWS_ACCESS_KEY_ID=ASIAEXAMPLE\nAWS_SECRET_ACCESS_KEY=secret\nSTAGE_REGION=us-east-1\nSTAGE_BUCKET=bench-bucket\n",
+        )
+        .expect("write");
+        let exported: HashMap<&str, &str> = [("AWS_REGION", "us-west-2")].into();
+        let target = Target::load(Some(&minted), &|name| {
+            exported.get(name).map(ToString::to_string)
+        })
+        .expect("loads");
+        assert_eq!(target.region.as_str(), "us-east-1");
     }
 
     #[test]
