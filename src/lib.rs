@@ -54,6 +54,7 @@ pub mod cloudfront;
 pub mod digest;
 pub mod engine;
 pub mod manifest;
+mod resolver;
 pub mod retry;
 pub mod s3proto;
 pub mod sigv4;

@@ -21,6 +21,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
+use crate::resolver::SpreadResolver;
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::sigv4::{AmzDate, PayloadHash};
 use crate::source::{Auth, RemoteObject, StoredCoding};
@@ -47,6 +48,7 @@ const WRITE_SLICE: usize = 64 * 1024;
 pub(crate) struct HttpClient {
     client: reqwest::Client,
     stall_timeout: Duration,
+    resolver: SpreadResolver,
 }
 
 /// A response with the redacted URL of the hop that produced it
@@ -85,7 +87,9 @@ pub(crate) fn describe_reqwest(err: reqwest::Error) -> String {
 impl HttpClient {
     /// Builds the client for `options`
     pub(crate) fn new(options: &TransportConfig) -> Result<Self> {
+        let resolver = SpreadResolver::system();
         let builder = reqwest::Client::builder()
+            .dns_resolver(Arc::new(resolver.clone()))
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -108,6 +112,7 @@ impl HttpClient {
         Ok(Self {
             client: builder.build().wrap_err("building the HTTP client")?,
             stall_timeout: options.stall_timeout,
+            resolver,
         })
     }
 
@@ -328,18 +333,23 @@ impl HttpClient {
         &self,
         response: &mut Response,
     ) -> Result<Option<Bytes>, AttemptError> {
-        match tokio::time::timeout(self.stall_timeout, response.inner.chunk()).await {
-            Err(_) => Err(AttemptError::transient(format!(
+        let failed = match tokio::time::timeout(self.stall_timeout, response.inner.chunk()).await {
+            Ok(Ok(chunk)) => return Ok(chunk),
+            Err(_) => format!(
                 "body from {} stalled for {:?}",
                 response.url, self.stall_timeout
-            ))),
-            Ok(Err(err)) => Err(AttemptError::transient(format!(
+            ),
+            Ok(Err(err)) => format!(
                 "reading body from {} failed: {}",
                 response.url,
                 describe_reqwest(err)
-            ))),
-            Ok(Ok(chunk)) => Ok(chunk),
+            ),
+        };
+        // new connections avoid the frontend this body died on for a while
+        if let Some(addr) = response.inner.remote_addr() {
+            self.resolver.penalize(addr.ip());
         }
+        Err(AttemptError::transient(failed))
     }
 
     /// Reads a whole body of at most `limit` bytes
