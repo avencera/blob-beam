@@ -6,6 +6,7 @@ mod crc64;
 mod download;
 mod manifest;
 mod mock_s3;
+mod resume;
 mod s3;
 mod server;
 mod stage;

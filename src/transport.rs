@@ -18,8 +18,8 @@ use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{HttpClient, failure, status_error};
-use crate::retry::AttemptError;
-use crate::s3proto::S3Error;
+use crate::retry::{AttemptError, is_retryable_status};
+use crate::s3proto::{S3Error, S3Reply};
 use crate::sigv4::PayloadHash;
 use crate::source::{Auth, RemoteObject};
 use crate::types::{RedactedUrl, Sha256Hex};
@@ -111,6 +111,48 @@ impl Transport {
             return Err(status_error(client, response, "GET").await);
         }
         client.read_body(response, limit).await
+    }
+
+    /// One `GET` of a small S3 body under a budget permit: the body on `200`, and the S3 error
+    /// document of any other status that is not worth retrying (so a caller can tell
+    /// `NoSuchUpload` from `AccessDenied`); retryable statuses and bodies that are not S3 errors
+    /// are classified as the read path does
+    pub(crate) async fn get_s3(
+        &self,
+        object: &RemoteObject,
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Result<S3Reply<Bytes>, AttemptError> {
+        let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
+        let client = self.client();
+        let response = client.send(Method::GET, object, headers).await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return client
+                .read_body(response, limit)
+                .await
+                .map(S3Reply::Success);
+        }
+        if is_retryable_status(status) {
+            return Err(status_error(client, response, "GET").await);
+        }
+        let url = response.url.clone();
+        let response_headers = response.inner.headers().clone();
+        let body = client
+            .read_body(response, 16 * 1024)
+            .await
+            .unwrap_or_default();
+        match S3Error::parse(&body) {
+            Some(error) => Ok(S3Reply::Error(error)),
+            None => Err(failure(
+                status,
+                &url,
+                &response_headers,
+                None,
+                "GET",
+                SystemTime::now(),
+            )),
+        }
     }
 
     /// One `HEAD` under a budget permit: `None` for `404`, the headers for any `2xx`, and any

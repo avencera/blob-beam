@@ -154,19 +154,48 @@ impl ResumeState {
 
     /// Writes the record atomically: temp file, fsync, rename
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
-        let tmp = tmp_path(path);
-        {
-            let mut file: File = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        write_atomic(path, &bytes, AtomicWrite::Replace)
     }
+}
+
+/// How far [`write_atomic`] goes to make a write survive a crash
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicWrite {
+    /// Temp file (default mode), fsync, rename: the file is old or new, never torn
+    Replace,
+    /// [`AtomicWrite::Replace`] with an owner-only temp file, plus an fsync of the parent
+    /// directory, so the rename itself is on disk when the call returns
+    PrivateDurable,
+}
+
+/// Writes `bytes` to `<path>.tmp` without following a symlink, syncs it and renames it over
+/// `path`
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], how: AtomicWrite) -> io::Result<()> {
+    let tmp = tmp_path(path);
+    {
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW);
+        if how == AtomicWrite::PrivateDurable {
+            options.mode(0o600);
+        }
+        let mut file: File = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    if how == AtomicWrite::PrivateDurable {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn tmp_path(path: &Path) -> PathBuf {

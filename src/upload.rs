@@ -7,21 +7,38 @@
 //! upload whose reply was lost is proved with `HeadObject` before it counts as done.
 //!
 //! A part is read with `pread` from the source's one descriptor into a buffer from a pool sized
-//! by the [`UploadBudget`], checksummed on the blocking pool, and only then waits for a request
-//! slot on the shared [`Transport`], so disk reads never hold a connection and reading one part
-//! overlaps sending another. There is no journal yet: a process that dies mid-upload leaves its
-//! multipart upload open until an `AbortIncompleteMultipartUpload` lifecycle rule (or a manual
-//! abort) removes it.
+//! by the [`UploadBudget`], checksummed (and, with [`ContentDigest::Report`], hashed as a BLAKE3
+//! subtree) on the blocking pool, and only then waits for a request slot on the shared
+//! [`Transport`], so disk reads never hold a connection and reading one part overlaps sending
+//! another.
+//!
+//! # Resume
+//!
+//! A multipart upload keeps a journal in [`UploadConfig::state_dir`] (see [`StateDir`]): the
+//! upload ID (saved before any part is sent), the write marker, acknowledged parts (saved
+//! about once a second) and everything the upload is bound to. Running the same upload again
+//! (same endpoint, bucket, key, source path and range) after a crash, a failed run or a dropped
+//! future resumes it: `ListParts` decides which parts are still stored with exactly the saved
+//! size, ETag and CRC, and only the others are sent. A journal whose binding no longer matches
+//! (metadata, condition, part layout, checksum, digest mode, or a changed source file) aborts
+//! its old upload and starts over. A run interrupted while completing proves the result with
+//! `HeadObject` before anything is sent again. While a run holds the journal, a second run of
+//! the same upload fails at once with "locked". When a `CreateMultipartUpload` needed a retry
+//! (or a journal shows one whose reply was never saved), the other uploads of the same key
+//! initiated since then are listed with `ListMultipartUploads` and aborted, since a lost reply
+//! may have left one. The journal is removed once the outcome is settled, or once the run has
+//! aborted its own upload.
 //!
 //! ```no_run
 //! use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 //! use blob_beam::upload::{
-//!     ObjectMetadata, Overwrite, S3ObjectTarget, UploadConfig, UploadJob, UploadOutcome,
-//!     UploadSource, Uploader,
+//!     ContentDigest, ObjectMetadata, Overwrite, S3ObjectTarget, StateDir, UploadConfig,
+//!     UploadJob, UploadOutcome, UploadSource, Uploader,
 //! };
 //!
 //! # async fn example() -> eyre::Result<()> {
-//! let uploader = Uploader::new(UploadConfig::default(), blob_beam::upload::silent())?;
+//! let config = UploadConfig::new(StateDir::user_default()?);
+//! let uploader = Uploader::new(config, blob_beam::upload::silent())?;
 //! let target = S3ObjectTarget::new(
 //!     S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
 //!     "my-bucket".parse()?,
@@ -35,8 +52,10 @@
 //!     target,
 //!     metadata,
 //!     overwrite: Overwrite::IfAbsent,
+//!     digest: ContentDigest::Report,
 //! })?;
 //! let report = uploader.upload(&prepared).await?;
+//! println!("BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed);
 //! match report.outcome {
 //!     UploadOutcome::Uploaded { etag, .. } => println!("uploaded, ETag {etag}"),
 //!     UploadOutcome::Conflict => println!("the key already exists"),
@@ -81,8 +100,11 @@
 //! `ChecksumCRC64NVME` and `ChecksumType` elements (and `x-amz-version-id` as a header), and may
 //! arrive as `200 OK` whose body is an `<Error>`. `HeadObject` in checksum mode returns
 //! `x-amz-checksum-crc64nvme` and `x-amz-checksum-type`. `ListParts` lists each part's
-//! `PartNumber`, `ETag`, `Size` and `ChecksumCRC64NVME`. `AbortMultipartUpload` answers `204`,
-//! or `404 NoSuchUpload` for an upload that no longer exists (completed or aborted).
+//! `PartNumber`, `ETag`, `Size` and `ChecksumCRC64NVME`, or `404 NoSuchUpload` once the upload
+//! is completed or aborted. `AbortMultipartUpload` answers `204`, or `404 NoSuchUpload` for an
+//! upload that no longer exists. `ListMultipartUploads` (`GET /?uploads&prefix=…`, paged with
+//! `key-marker` and `upload-id-marker` from `NextKeyMarker`/`NextUploadIdMarker`) lists each
+//! open upload's `Key`, `UploadId` and `Initiated`, sorted by key and then initiation time.
 //!
 //! Sources:
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>
@@ -93,6 +115,7 @@
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html>
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html>
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html>
+//! - <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html>
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html>
 //! - <https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html> (part and object limits)
@@ -112,20 +135,26 @@ use crate::checksum::Crc64Nvme;
 use crate::retry::{GaveUp, RetryPolicy, retry};
 use crate::s3proto::{ETag, UploadId, VersionId};
 use crate::transport::{Transport, TransportConfig};
-use crate::types::RedactedUrl;
+use crate::types::{Blake3Hex, RedactedUrl};
 
+mod digest;
 mod file;
+mod journal;
 mod limits;
+mod listing;
 mod metadata;
 mod pool;
 mod session;
 mod target;
 
+pub use digest::ContentDigest;
 pub use file::{FileIdentity, LocalRange, UploadSource};
+pub use journal::{JournaledUpload, StateDir, endpoint_label};
 pub use limits::{
     ChecksumMode, MAX_PART_SIZE, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART_SIZE, Overwrite, PartPlan,
     PartSize, PayloadSigning, Provider, SinglePutMax, UploadBudget,
 };
+pub use listing::{AbortOutcome, MultipartUploadInfo, S3BucketTarget};
 pub use metadata::{
     META_PREFIX, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
 };
@@ -138,9 +167,12 @@ use target::ObjectUrls;
 /// How many times one upload starts over after `409 ConditionalRequestConflict` on Complete
 pub const MAX_RESTARTS: u32 = 3;
 
+/// How often acknowledged parts are written to an upload's journal by default
+pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Upload engine settings; client settings (connections, stall timeout, HTTP/2) live in
 /// [`TransportConfig`]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct UploadConfig {
     /// Memory for part buffers and the part size aimed for
     pub budget: UploadBudget,
@@ -155,10 +187,17 @@ pub struct UploadConfig {
     pub retry: RetryPolicy,
     /// Drop acknowledged bytes of the source from the page cache
     pub drop_page_cache: bool,
+    /// Where multipart upload journals live
+    pub state_dir: StateDir,
+    /// How often newly acknowledged parts are written to the journal
+    pub checkpoint_interval: Duration,
 }
 
-impl Default for UploadConfig {
-    fn default() -> Self {
+impl UploadConfig {
+    /// The defaults (64 MiB parts in 4 GiB of buffers, 64 MiB single-PUT limit, the provider's
+    /// checksum, unsigned payloads, default retries, page-cache dropping, one-second
+    /// checkpoints) with journals in `state_dir`
+    pub fn new(state_dir: StateDir) -> Self {
         Self {
             budget: UploadBudget::default(),
             single_put_max: SinglePutMax::default(),
@@ -166,6 +205,8 @@ impl Default for UploadConfig {
             payload: PayloadSigning::Unsigned,
             retry: RetryPolicy::default(),
             drop_page_cache: true,
+            state_dir,
+            checkpoint_interval: CHECKPOINT_INTERVAL,
         }
     }
 }
@@ -181,6 +222,8 @@ pub struct UploadJob {
     pub metadata: ObjectMetadata,
     /// What the upload may replace
     pub overwrite: Overwrite,
+    /// Whether the upload also reports the object's BLAKE3
+    pub digest: ContentDigest,
 }
 
 /// How a prepared upload sends its bytes
@@ -295,6 +338,11 @@ pub struct UploadReport {
     pub restarts: u32,
     /// Parts sent again after an `InvalidPart` reconcile
     pub resent_parts: u32,
+    /// Parts a journaled earlier run had sent and `ListParts` still shows, so this run did not
+    /// send them
+    pub parts_resumed: u32,
+    /// The object's BLAKE3, with [`ContentDigest::Report`] and an `Uploaded` outcome
+    pub blake3: Option<Blake3Hex>,
 }
 
 impl UploadReport {
@@ -345,6 +393,22 @@ pub enum UploadEvent {
         /// What was ambiguous
         reason: String,
     },
+    /// A journaled multipart upload from an earlier run continues
+    Resuming {
+        /// The object
+        target: RedactedUrl,
+        /// Parts already stored that are not sent again
+        parts_done: u32,
+        /// Parts in all
+        parts_total: u32,
+    },
+    /// Something about the journal or an old upload could not be done; the upload goes on
+    Notice {
+        /// The object
+        target: RedactedUrl,
+        /// What happened
+        message: String,
+    },
 }
 
 impl fmt::Display for UploadEvent {
@@ -368,6 +432,15 @@ impl fmt::Display for UploadEvent {
             Self::Confirming { target, reason } => {
                 write!(f, "checking {target} with HEAD: {reason}")
             }
+            Self::Resuming {
+                target,
+                parts_done,
+                parts_total,
+            } => write!(
+                f,
+                "resuming {target}: {parts_done} of {parts_total} parts already stored"
+            ),
+            Self::Notice { target, message } => write!(f, "{target}: {message}"),
         }
     }
 }
@@ -406,7 +479,7 @@ impl fmt::Display for UploadLeftOpen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}; the multipart upload for {} could not be aborted and still holds its parts. blob-beam keeps no upload journal yet, so abort it by hand (`aws s3api abort-multipart-upload` with the ID from UploadLeftOpen::upload_id, which `blob-beam put` prints) or let an AbortIncompleteMultipartUpload lifecycle rule remove it",
+            "{}; the multipart upload for {} could not be aborted and still holds its parts. Its journal keeps it, so running the same upload again resumes it (or aborts it, if the upload changed); otherwise `blob-beam uploads abort` or an AbortIncompleteMultipartUpload lifecycle rule removes it",
             self.cause, self.target
         )
     }
@@ -517,10 +590,15 @@ impl Uploader {
         let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
-            let plan = PartPlan::new(len, config.budget.part_size(), provider)?;
+            let plan = match job.digest {
+                ContentDigest::None => PartPlan::new(len, config.budget.part_size(), provider)?,
+                ContentDigest::Report => {
+                    PartPlan::power_of_two(len, config.budget.part_size(), provider)?
+                }
+            };
             if !pool.fits(plan.part_size()) {
                 bail!(
-                    "{} needs {} parts to stay within 10,000, which is more than the {} memory budget; raise the memory budget",
+                    "{} needs {} parts (within 10,000 parts, and a power of two for a BLAKE3 report), which is more than the {} memory budget; raise the memory budget",
                     format_bytes(len),
                     format_bytes(plan.part_size()),
                     format_bytes(config.budget.memory())
@@ -542,11 +620,13 @@ impl Uploader {
         })
     }
 
-    /// Uploads a prepared object; see [`UploadOutcome`] for what `Ok` can mean. Errors are
-    /// failures this upload is sure of: nothing was committed, and a multipart upload was
-    /// aborted (or the error is an [`UploadLeftOpen`])
+    /// Uploads a prepared object; see [`UploadOutcome`] for what `Ok` can mean, and the module
+    /// docs for how a journaled multipart upload resumes. Errors are failures this run is sure
+    /// of: nothing was committed by it. A multipart upload is then either aborted (and its
+    /// journal removed) or left to resume, as is an upload whose future is dropped; an
+    /// [`UploadLeftOpen`] error says the abort itself failed
     pub async fn upload(&self, prepared: &PreparedUpload) -> Result<UploadReport> {
-        session::Session::new(self, prepared)?.run().await
+        session::run(self, prepared).await
     }
 
     /// What the store holds at `target` (`HeadObject` in checksum mode), or `None` when there is

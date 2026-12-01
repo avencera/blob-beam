@@ -1,5 +1,5 @@
-//! An in-process S3 for upload tests: path-style `PutObject`, the multipart verbs and
-//! `HeadObject` over HTTP/1.1, with SigV4 and CRC-64/NVME checked from what arrives on the
+//! An in-process S3 for upload tests: path-style `PutObject`, the multipart verbs,
+//! `ListMultipartUploads` and `HeadObject` over HTTP/1.1, with SigV4 and CRC-64/NVME checked from what arrives on the
 //! wire, in-memory objects, a request log and request-body fault hooks
 //!
 //! It enforces the header and element set pinned in `blob_beam::upload` (see its "Wire
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blob_beam::sigv4::{AmzDate, AwsCredentials, CanonicalRequest, authorization, canonical_query};
 use bytes::Bytes;
@@ -35,6 +35,7 @@ pub enum Op {
     ListParts,
     CompleteMultipartUpload,
     AbortMultipartUpload,
+    ListMultipartUploads,
     HeadObject,
 }
 
@@ -118,6 +119,7 @@ pub struct OpenUpload {
     pub checksum_algorithm: Option<String>,
     pub checksum_type: Option<String>,
     pub parts: BTreeMap<u16, StoredPart>,
+    pub initiated: SystemTime,
 }
 
 pub struct S3State {
@@ -131,8 +133,10 @@ pub struct S3State {
     pub faults: Vec<FaultRule>,
     /// The smallest part `CompleteMultipartUpload` accepts before the last (5 MiB on AWS)
     pub min_part_size: usize,
-    /// The page size `ListParts` uses when the request gives no `max-parts`
+    /// The most parts one `ListParts` page lists, whatever `max-parts` asks
     pub list_parts_page: usize,
+    /// The most uploads one `ListMultipartUploads` page lists, whatever `max-uploads` asks
+    pub list_uploads_page: usize,
     pub next_upload: u64,
     pub inflight: usize,
     pub max_inflight: usize,
@@ -169,6 +173,7 @@ impl MockS3 {
             faults: Vec::new(),
             min_part_size: 5 << 20,
             list_parts_page: 1000,
+            list_uploads_page: 1000,
             next_upload: 1,
             inflight: 0,
             max_inflight: 0,
@@ -236,6 +241,62 @@ impl MockS3 {
     /// Multipart uploads still open
     pub fn open_uploads(&self) -> usize {
         self.state.lock().unwrap().uploads.len()
+    }
+
+    /// The IDs of open multipart uploads of `path`, oldest first
+    pub fn uploads_of(&self, path: &str) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut ids: Vec<(SystemTime, String)> = state
+            .uploads
+            .iter()
+            .filter(|(_, upload)| upload.path == path)
+            .map(|(id, upload)| (upload.initiated, id.clone()))
+            .collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Opens a multipart upload of `path` as another client would, initiated at `initiated`;
+    /// returns its ID
+    pub fn open_upload(&self, path: &str, initiated: SystemTime) -> String {
+        let mut state = self.state.lock().unwrap();
+        let id = format!("mock-upload-{}.x_y", state.next_upload);
+        state.next_upload += 1;
+        state.uploads.insert(
+            id.clone(),
+            OpenUpload {
+                path: path.to_string(),
+                metadata: BTreeMap::new(),
+                checksum_algorithm: None,
+                checksum_type: None,
+                parts: BTreeMap::new(),
+                initiated,
+            },
+        );
+        id
+    }
+
+    /// How many requests have arrived, for [`MockS3::part_requests_since`]
+    pub fn mark(&self) -> usize {
+        self.state.lock().unwrap().requests.len()
+    }
+
+    /// `UploadPart` requests per part number since `mark`
+    pub fn part_requests_since(&self, mark: usize) -> BTreeMap<u16, usize> {
+        let mut counts = BTreeMap::new();
+        for request in &self.state.lock().unwrap().requests[mark..] {
+            if request.op != Some(Op::UploadPart) {
+                continue;
+            }
+            let number = request
+                .target
+                .split(['?', '&'])
+                .find_map(|pair| pair.strip_prefix("partNumber="))
+                .and_then(|number| number.parse().ok())
+                .expect("UploadPart has a part number");
+            *counts.entry(number).or_insert(0) += 1;
+        }
+        counts
     }
 }
 
@@ -308,6 +369,7 @@ fn op_of(method: &str, query: &HashMap<String, String>) -> Option<Op> {
         "POST" if has("uploadId") => Op::CompleteMultipartUpload,
         "DELETE" if has("uploadId") => Op::AbortMultipartUpload,
         "GET" if has("uploadId") => Op::ListParts,
+        "GET" if has("uploads") => Op::ListMultipartUploads,
         "HEAD" => Op::HeadObject,
         _ => return None,
     })
@@ -735,7 +797,7 @@ fn contract(
                 }
             }
         }
-        Op::ListParts | Op::AbortMultipartUpload | Op::HeadObject => {
+        Op::ListParts | Op::AbortMultipartUpload | Op::ListMultipartUploads | Op::HeadObject => {
             if conditional || metadata {
                 return bad("no conditions or metadata here");
             }
@@ -878,6 +940,7 @@ fn route(
                 checksum_algorithm: headers.get("x-amz-checksum-algorithm").cloned(),
                 checksum_type: headers.get("x-amz-checksum-type").cloned(),
                 parts: BTreeMap::new(),
+                initiated: SystemTime::now(),
             };
             state.uploads.insert(id.clone(), upload);
             let (bucket, key) = bucket_and_key(path);
@@ -932,7 +995,8 @@ fn route(
             let max = query
                 .get("max-parts")
                 .and_then(|m| m.parse().ok())
-                .unwrap_or(state.list_parts_page);
+                .unwrap_or(usize::MAX)
+                .min(state.list_parts_page);
             let after: Vec<(&u16, &StoredPart)> = upload.parts.range(marker + 1..).collect();
             let page = &after[..after.len().min(max)];
             let truncated = after.len() > page.len();
@@ -959,6 +1023,7 @@ fn route(
             )
         }
         Op::CompleteMultipartUpload => complete(state, path, &upload_id, headers, &body),
+        Op::ListMultipartUploads => list_uploads(state, path, query),
         Op::AbortMultipartUpload => match state.uploads.remove(&upload_id) {
             Some(_) => Reply::new(204, Bytes::new()),
             None => Reply::error(404, "NoSuchUpload", "no such upload"),
@@ -1138,4 +1203,94 @@ fn complete(
         ),
     )
     .header("x-amz-version-id", version_id)
+}
+
+/// `2025-01-01T00:00:00.000Z` for `time`
+fn iso8601(time: SystemTime) -> String {
+    let millis = time.duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let secs = i64::try_from(millis / 1000).unwrap();
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // days to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        millis % 1000
+    )
+}
+
+/// `ListMultipartUploads` of the bucket at `path`: uploads whose key starts with `prefix`,
+/// sorted by key and then initiation, resuming after `key-marker`/`upload-id-marker`
+fn list_uploads(state: &S3State, path: &str, query: &HashMap<String, String>) -> Reply {
+    let bucket = path.trim_matches('/');
+    let prefix = query.get("prefix").map_or("", String::as_str);
+    let decode = |key: &str| {
+        percent_encoding::percent_decode_str(key)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let mut listed: Vec<(String, SystemTime, &String)> = state
+        .uploads
+        .iter()
+        .filter_map(|(id, upload)| {
+            let (upload_bucket, key) = bucket_and_key(&upload.path);
+            let key = decode(key);
+            (upload_bucket == bucket && key.starts_with(prefix)).then_some((
+                key,
+                upload.initiated,
+                id,
+            ))
+        })
+        .collect();
+    listed.sort();
+    let start = match (query.get("key-marker"), query.get("upload-id-marker")) {
+        (Some(key), Some(id)) => listed
+            .iter()
+            .position(|(k, _, i)| k == key && *i == id)
+            .map_or(listed.len(), |index| index + 1),
+        (Some(key), None) => listed
+            .iter()
+            .position(|(k, _, _)| k > key)
+            .unwrap_or(listed.len()),
+        _ => 0,
+    };
+    let max = query
+        .get("max-uploads")
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(1000usize)
+        .min(state.list_uploads_page);
+    let rest = &listed[start..];
+    let page = &rest[..rest.len().min(max)];
+    let truncated = rest.len() > page.len();
+    let next = match (truncated, page.last()) {
+        (true, Some((key, _, id))) => format!(
+            "<NextKeyMarker>{key}</NextKeyMarker><NextUploadIdMarker>{id}</NextUploadIdMarker>"
+        ),
+        _ => "<NextKeyMarker></NextKeyMarker><NextUploadIdMarker></NextUploadIdMarker>".into(),
+    };
+    let uploads: String = page
+        .iter()
+        .map(|(key, initiated, id)| {
+            format!(
+                "<Upload><Key>{key}</Key><UploadId>{id}</UploadId><Initiator><ID>mock</ID><DisplayName>mock</DisplayName></Initiator><Owner><ID>mock</ID><DisplayName>mock</DisplayName></Owner><StorageClass>STANDARD</StorageClass><Initiated>{}</Initiated></Upload>",
+                iso8601(*initiated)
+            )
+        })
+        .collect();
+    Reply::xml(
+        200,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{bucket}</Bucket><KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker>{next}<Prefix>{prefix}</Prefix><MaxUploads>{max}</MaxUploads><IsTruncated>{truncated}</IsTruncated>{uploads}</ListMultipartUploadsResult>"
+        ),
+    )
 }

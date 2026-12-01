@@ -366,6 +366,37 @@ impl S3Endpoint {
     }
 }
 
+impl S3Endpoint {
+    /// The `ListMultipartUploads` URL for one page of uploads whose keys start with `prefix`,
+    /// starting after `marker` (`key-marker`, `upload-id-marker`)
+    pub fn uploads_url(
+        &self,
+        bucket: &BucketName,
+        prefix: &str,
+        marker: Option<(&str, &str)>,
+    ) -> Result<RedactedUrl> {
+        let (origin, path) = self.bucket_base(bucket);
+        let path = if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        };
+        let mut query = Vec::new();
+        if let Some((key, _)) = marker {
+            query.push(format!("key-marker={}", encode_query_component(key)));
+        }
+        query.push(format!("prefix={}", encode_query_component(prefix)));
+        if let Some((_, upload_id)) = marker {
+            query.push(format!(
+                "upload-id-marker={}",
+                encode_query_component(upload_id)
+            ));
+        }
+        query.push("uploads".to_string());
+        exact_url(&format!("{origin}{path}?{}", query.join("&")))
+    }
+}
+
 /// Parses a URL built from encoded parts and checks the `url` crate kept its path verbatim
 fn exact_url(raw: &str) -> Result<RedactedUrl> {
     let url = RedactedUrl::parse(raw)?;

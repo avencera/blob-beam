@@ -31,7 +31,7 @@ impl std::str::FromStr for S3PrefixUrl {
     fn from_str(text: &str) -> Result<Self> {
         let rest = text
             .strip_prefix("s3://")
-            .ok_or_else(|| eyre!("sync needs an s3://bucket/prefix, got {text:?}"))?;
+            .ok_or_else(|| eyre!("expected an s3://bucket/prefix, got {text:?}"))?;
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
         Ok(Self {
             bucket: bucket.parse()?,

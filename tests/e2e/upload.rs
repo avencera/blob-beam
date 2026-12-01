@@ -14,9 +14,10 @@ use blob_beam::s3proto::ChecksumType;
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::upload::{
-    ChecksumMode, Confirmation, LocalRange, ObjectMetadata, Overwrite, PartSize, PayloadSigning,
-    PreparedUpload, Provider, S3ObjectTarget, SinglePutMax, UploadBudget, UploadConfig, UploadJob,
-    UploadLeftOpen, UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader,
+    ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
+    PayloadSigning, PreparedUpload, Provider, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget,
+    UploadConfig, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome, UploadReport,
+    UploadSource, Uploader,
 };
 
 use crate::crc64::{crc64nvme, to_header};
@@ -25,12 +26,18 @@ use crate::support::{data, transport_config};
 use crate::write::{REGION, credentials, signer};
 use sha2::{Digest, Sha256};
 
-const MIB: u64 = 1 << 20;
+pub const MIB: u64 = 1 << 20;
 
 /// S3's minimum part, so multipart tests use a few of them
-const PART: u64 = 5 * MIB;
+pub const PART: u64 = 5 * MIB;
 
-fn target(mock: &MockS3, key: &str) -> S3ObjectTarget {
+/// A journal directory shared by tests that never look at their journals; every source lives
+/// in its own temporary directory, so no two uploads share a journal
+pub fn shared_state_dir() -> StateDir {
+    StateDir::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("upload-journals")).unwrap()
+}
+
+pub fn target(mock: &MockS3, key: &str) -> S3ObjectTarget {
     S3ObjectTarget {
         endpoint: S3Endpoint::new(Some(&mock.base()), REGION, Addressing::PathStyle).unwrap(),
         bucket: "bucket".parse().unwrap(),
@@ -40,7 +47,12 @@ fn target(mock: &MockS3, key: &str) -> S3ObjectTarget {
     }
 }
 
-fn config(memory: u64, single_put_max: u64) -> UploadConfig {
+pub fn config(memory: u64, single_put_max: u64) -> UploadConfig {
+    config_in(shared_state_dir(), memory, single_put_max)
+}
+
+/// [`config`] with journals in `state_dir` and checkpoints every 20 ms
+pub fn config_in(state_dir: StateDir, memory: u64, single_put_max: u64) -> UploadConfig {
     UploadConfig {
         budget: UploadBudget::new(memory, PartSize::new(PART).unwrap()).unwrap(),
         single_put_max: SinglePutMax::new(single_put_max).unwrap(),
@@ -51,13 +63,14 @@ fn config(memory: u64, single_put_max: u64) -> UploadConfig {
             max_delay: Duration::from_millis(50),
         },
         drop_page_cache: true,
-        ..UploadConfig::default()
+        checkpoint_interval: Duration::from_millis(20),
+        ..UploadConfig::new(state_dir)
     }
 }
 
-type Events = Arc<Mutex<Vec<String>>>;
+pub type Events = Arc<Mutex<Vec<String>>>;
 
-fn uploader_on(transport: TransportConfig, config: UploadConfig) -> (Uploader, Events) {
+pub fn uploader_on(transport: TransportConfig, config: UploadConfig) -> (Uploader, Events) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let uploader = Uploader::with_transport(
@@ -73,28 +86,29 @@ fn uploader() -> (Uploader, Events) {
     uploader_on(transport_config(), config(4 * PART, MIB))
 }
 
-fn source(dir: &Path, name: &str, len: u64, seed: u64) -> (PathBuf, Vec<u8>) {
+pub fn source(dir: &Path, name: &str, len: u64, seed: u64) -> (PathBuf, Vec<u8>) {
     let path = dir.join(name);
     let bytes = data(usize::try_from(len).unwrap(), seed);
     std::fs::write(&path, &bytes).unwrap();
     (path, bytes)
 }
 
-fn job(path: &Path, target: S3ObjectTarget, overwrite: Overwrite) -> UploadJob {
+pub fn job(path: &Path, target: S3ObjectTarget, overwrite: Overwrite) -> UploadJob {
     UploadJob {
         source: UploadSource::open(path).unwrap(),
         target,
         metadata: ObjectMetadata::new(),
         overwrite,
+        digest: ContentDigest::None,
     }
 }
 
-async fn run(uploader: &Uploader, job: UploadJob) -> UploadReport {
+pub async fn run(uploader: &Uploader, job: UploadJob) -> UploadReport {
     let prepared = uploader.prepare(job).unwrap();
     uploader.upload(&prepared).await.unwrap()
 }
 
-fn uploaded(report: &UploadReport) -> (&str, Option<Crc64Nvme>, Confirmation) {
+pub fn uploaded(report: &UploadReport) -> (&str, Option<Crc64Nvme>, Confirmation) {
     match &report.outcome {
         UploadOutcome::Uploaded {
             etag,
@@ -106,12 +120,12 @@ fn uploaded(report: &UploadReport) -> (&str, Option<Crc64Nvme>, Confirmation) {
     }
 }
 
-fn joined(events: &Events) -> String {
+pub fn joined(events: &Events) -> String {
     events.lock().unwrap().join("\n")
 }
 
 /// No upload ID ever reaches an event, error or report
-fn assert_no_upload_id(text: &str) {
+pub fn assert_no_upload_id(text: &str) {
     assert!(!text.contains("mock-upload-"), "upload ID leaked: {text}");
 }
 
@@ -323,6 +337,7 @@ async fn a_range_source_uploads_only_its_bytes() {
         target: target(&mock, "range.part-0002"),
         metadata: ObjectMetadata::new(),
         overwrite: Overwrite::Always,
+        digest: ContentDigest::None,
     };
     let report = run(&uploader, job).await;
     let slice = &bytes[3 * MIB as usize + 7..][..(2 * PART + 11) as usize];

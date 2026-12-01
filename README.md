@@ -11,7 +11,8 @@ Resumable, parallel blob downloads and checksummed S3 uploads, as a Rust library
 
 Uploads (`put`) send one local file, or a byte range of one, to one S3 or S3-compatible object,
 with CRC-64/NVME checked end to end on AWS and conditional writes (`--if-absent`,
-`--if-match`).
+`--if-match`). An interrupted multipart upload resumes on the next run, and `--blake3` reports
+the object's BLAKE3 from the upload's own reads.
 
 It has no AWS SDK: SigV4 and CloudFront RSA signing are pure Rust (`ring`, `sha2`). It runs on
 Unix (Linux and macOS).
@@ -83,11 +84,14 @@ Uploads go through an `Uploader`, which checks a job before anything is sent:
 ```rust
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::upload::{
-    ObjectMetadata, Overwrite, S3ObjectTarget, UploadConfig, UploadJob, UploadOutcome,
-    UploadSource, Uploader,
+    ContentDigest, ObjectMetadata, Overwrite, S3ObjectTarget, StateDir, UploadConfig, UploadJob,
+    UploadOutcome, UploadSource, Uploader,
 };
 
-let uploader = Uploader::with_transport(transport, UploadConfig::default(), blob_beam::upload::silent());
+// multipart upload journals go here ($XDG_STATE_HOME/blob-beam/uploads, else
+// ~/.local/state/blob-beam/uploads)
+let config = UploadConfig::new(StateDir::user_default()?);
+let uploader = Uploader::with_transport(transport, config, blob_beam::upload::silent());
 let prepared = uploader.prepare(UploadJob {
     source: UploadSource::open("/data/x.bin")?,
     target: S3ObjectTarget::new(
@@ -98,25 +102,31 @@ let prepared = uploader.prepare(UploadJob {
     ),
     metadata: ObjectMetadata::new(),
     overwrite: Overwrite::IfAbsent,
+    digest: ContentDigest::Report,
 })?;
-match uploader.upload(&prepared).await?.outcome {
-    UploadOutcome::Uploaded { etag, crc64nvme, .. } => println!("{etag} {crc64nvme:?}"),
+let report = uploader.upload(&prepared).await?;
+match report.outcome {
+    UploadOutcome::Uploaded { etag, crc64nvme, .. } => {
+        println!("{etag} {crc64nvme:?} BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed)
+    }
     UploadOutcome::Conflict => println!("the key already exists; nothing was written"),
     UploadOutcome::Unknown { reason } => println!("a reply was lost and HEAD could not settle it: {reason}"),
 }
 ```
 
 `Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
-type, version ID, user metadata), or `None`.
+type, version ID, user metadata), or `None`. `Uploader::list_uploads` and
+`Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
+`StateDir::journaled_uploads` names the ones a local journal will resume.
 
 | Module | Use |
 |---|---|
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadSource` (one open file, optionally a range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`), `Overwrite`, `ObjectMetadata`, `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`, `Uploader::head` |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadSource` (one open file, optionally a range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`, `ContentDigest`, `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
-| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload` and `ListParts` reply parsers |
+| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |
 | `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
 | `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
 | `bulk` | `run_bulk`: many files under one connection budget, then part joins |
@@ -272,6 +282,8 @@ request budget. It is the building block for S3 uploads, and it differs from the
    A file up to `--single-put-max` (64 MiB) that fits the memory budget goes as one
    `PutObject`. Anything else is a multipart upload of `--part-size` parts (64 MiB, grown to
    the next whole MiB when 10,000 would not cover the file), all the same size but the last.
+   With `--blake3` the part size is rounded up to a power of two (doubled again while 10,000
+   parts would not cover the file), so each part is one subtree of the object's BLAKE3 tree.
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
    so a path renamed or replaced mid-upload cannot mix two files. Its device, inode, size,
    `mtime` and `ctime` are recorded at open and checked again when the upload starts and before
@@ -315,9 +327,62 @@ request budget. It is the building block for S3 uploads, and it differs from the
    aborts the multipart upload. If the abort itself fails, the error says so and `blob-beam put` prints the upload ID (the one place
    it is shown; it is a capability and appears in no URL, event or other error).
 
-There is no upload journal yet: a process killed mid-upload leaves its multipart upload open,
-holding its parts. Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket so such
-uploads are removed. Resume across runs comes later.
+### Resume
+
+Every multipart upload keeps a journal under `--state-dir` (default
+`$XDG_STATE_HOME/blob-beam/uploads/`, else `~/.local/state/blob-beam/uploads/`; never inside
+the source tree). There is one file per upload, named by the BLAKE3 of the endpoint, bucket,
+key, the source's canonical path and its byte range, and readable only by its owner.
+
+- **Lock.** A `.lock` file beside the journal is locked for the whole run, so a second
+  `put` of the same file to the same key fails at once with "locked by another blob-beam
+  upload".
+- **What it binds.** The journal records the destination, the source's identity (device,
+  inode, size, `mtime`, `ctime`) and range, the part layout, the checksum mode, payload
+  signing, `--blake3`, a hash of the user metadata, the overwrite condition, the write marker,
+  the upload ID and each acknowledged part (number, size, ETag, CRC and, with `--blake3`, its
+  subtree hash).
+- **When it is written.** Durably (temp file, `fsync`, rename, directory `fsync`) before
+  `CreateMultipartUpload` is sent, with the upload ID before any part is sent, and before
+  `CompleteMultipartUpload` is sent. Acknowledged parts are batched about once a second, plus
+  once more on the way out.
+- **When it goes away.** Once the outcome is settled (`uploaded`, `conflict` or `unknown`), or
+  once the run aborted its own upload. A run that stops any other way (killed, network down,
+  disk error) keeps it.
+
+The next `put` of the same file to the same key picks it up:
+
+- **Something changed** (the file, the metadata, the part size, the checksum mode, ...): the
+  old upload is aborted (a failed abort is reported and left to the lifecycle rule) and a new
+  one starts.
+- **Parts were being sent**: `ListParts` (every page) shows which parts are stored. A part
+  counts as done only when its size, its exact ETag and (with checksums) its CRC match the
+  journal; every other part is sent again. If the upload no longer exists, `HeadObject` with
+  this write's marker decides between "already uploaded" and a new upload.
+- **Complete may have been sent**: `HeadObject` in checksum mode first. The marker, size and
+  whole-object CRC prove the object is this write, and nothing is sent again. Otherwise
+  `CompleteMultipartUpload` is retried on the same upload ID; if the upload is gone and the
+  object is not this write, the outcome is `unknown`. Nothing is uploaded again blindly.
+- **A Create reply was lost**: a Create whose reply never came may still have created an
+  upload that nobody knows the ID of. When a Create needed a retry, or a journal shows a
+  Create was sent without its reply being saved, the run lists this exact key's uploads
+  (`ListMultipartUploads`) and aborts every other upload initiated since that Create (less
+  60 s for clock skew). Only a concurrent writer of the same key inside that window could
+  lose an upload to this.
+
+Single `PutObject` uploads keep no journal; a killed one is simply sent again.
+
+Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket anyway (for example,
+7 days): it removes uploads whose journal was deleted or whose machine is gone.
+
+### BLAKE3
+
+With `--blake3` (`ContentDigest::Report`), every part buffer is hashed as it is read, with no
+extra read of the file. Each part's subtree chaining value (BLAKE3's `hazmat` API, started at
+the part's offset in the object) is saved in the journal, and at the end the values are merged
+in BLAKE3's own tree shape, which gives exactly what `b3sum` prints for the object (or for the
+byte range). One part, or an empty file, is hashed as an ordinary root. A resumed upload uses
+the saved values of the parts it does not send again.
 
 ## Single files
 
@@ -387,12 +452,34 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--checksum` | `crc64nvme` on AWS, `none` elsewhere | `crc64nvme` or `none` |
 | `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |
 | `--signed-payload` | off | sign each body's SHA-256 instead of `UNSIGNED-PAYLOAD` |
+| `--blake3` | off | also compute the object's BLAKE3 (power-of-two parts) and print it |
+| `--state-dir` | `$XDG_STATE_HOME/blob-beam/uploads` | where multipart upload journals live |
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
 `--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report
-gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, version ID, how
-success was confirmed (`reply` or `head`), bytes sent and acknowledged, parts, retries,
-restarts and resent parts. `conflict` and `unknown` print the report, then exit with status 1.
+gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3 (with
+`--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
+acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
+`conflict` and `unknown` print the report, then exit with status 1.
+
+### Open uploads: `uploads`
+
+```sh
+# open multipart uploads under a prefix; IDs are shown only with --show-ids
+blob-beam uploads list s3://my-bucket/data/
+
+# abort the ones under data/ older than a day, keeping those a local journal will resume
+blob-beam uploads abort s3://my-bucket/data/ --older-than 24h
+
+# one key, including an upload a local journal holds (its next put starts over)
+blob-beam uploads abort s3://my-bucket/data/ --key data/x.parquet --include-journaled
+```
+
+`list` prints each upload's initiation time, a short fingerprint of its ID (or the ID with
+`--show-ids`), its key, and whether a journal in `--state-dir` owns it; `--json` prints the same
+as JSON. `abort` always needs a prefix: across a whole bucket (`s3://bucket/`) it needs
+`--key`, so it never aborts by age alone. It skips uploads a local journal owns unless
+`--include-journaled` is given. `--older-than` takes `s`, `m`, `h` or `d`.
 
 ## cloudlease staging runs: `pull-stage`
 

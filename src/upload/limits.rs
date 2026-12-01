@@ -5,10 +5,10 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use http::header::{IF_MATCH, IF_NONE_MATCH};
 use http::{HeaderName, HeaderValue};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Host;
 
 use crate::s3proto::{ETag, PartNumber};
@@ -47,7 +47,7 @@ pub const MAX_SINGLE_PUT: u64 = 5 * GIB;
 /// `CompleteMultipartUpload` are from Cloudflare's S3 API page
 /// (<https://developers.cloudflare.com/r2/api/s3/api/>); MinIO's are from MinIO's own
 /// description of the feature and depend on the server version
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     /// Amazon S3
@@ -133,7 +133,7 @@ impl fmt::Display for Provider {
 }
 
 /// Which end-to-end checksum an upload sends
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChecksumMode {
     /// CRC-64/NVME per part and for the whole object (`FULL_OBJECT`), verified by the store
@@ -155,7 +155,7 @@ impl FromStr for ChecksumMode {
 }
 
 /// Whether request bodies are inside the SigV4 signature
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PayloadSigning {
     /// `UNSIGNED-PAYLOAD`: integrity rests on TLS and the checksum headers, with no extra hashing
@@ -322,6 +322,25 @@ impl PartPlan {
     /// would not cover the object; refuses an empty object, one larger than `provider` stores,
     /// and parts larger than one `provider` request
     pub fn new(len: u64, part_size: PartSize, provider: Provider) -> Result<Self> {
+        Self::check_object(len, provider)?;
+        let needed = len.div_ceil(u64::from(MAX_PARTS)).div_ceil(MIB) * MIB;
+        Self::with_part_size(len, part_size.get().max(needed), provider)
+    }
+
+    /// Like [`PartPlan::new`], but with a power-of-two part size: `part_size` rounded up to one,
+    /// then doubled until 10,000 parts cover the object. Every part is then one subtree of the
+    /// object's BLAKE3 tree, which [`crate::upload::ContentDigest::Report`] needs
+    pub fn power_of_two(len: u64, part_size: PartSize, provider: Provider) -> Result<Self> {
+        Self::check_object(len, provider)?;
+        let mut size = part_size.get().next_power_of_two();
+        while len.div_ceil(size) > u64::from(MAX_PARTS) {
+            size *= 2;
+        }
+        Self::with_part_size(len, size, provider)
+            .wrap_err("a BLAKE3 report needs power-of-two parts")
+    }
+
+    fn check_object(len: u64, provider: Provider) -> Result<()> {
         if len == 0 {
             bail!("an empty object is sent with one PutObject, not as a multipart upload");
         }
@@ -332,8 +351,10 @@ impl PartPlan {
                 format_bytes(provider.max_object())
             );
         }
-        let needed = len.div_ceil(u64::from(MAX_PARTS)).div_ceil(MIB) * MIB;
-        let part_size = part_size.get().max(needed);
+        Ok(())
+    }
+
+    fn with_part_size(len: u64, part_size: u64, provider: Provider) -> Result<Self> {
         if part_size > provider.max_request() {
             bail!(
                 "{} needs {} parts, larger than the {} one {provider} request takes",
@@ -429,6 +450,29 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn power_of_two_plans_round_up_and_double() {
+        let plan =
+            PartPlan::power_of_two(20 * MIB + 1, PartSize::new(5 * MIB).unwrap(), Provider::Aws)
+                .unwrap();
+        assert_eq!((plan.part_size(), plan.count()), (8 * MIB, 3));
+        let plan = PartPlan::power_of_two(
+            10_000 * 8 * MIB + 1,
+            PartSize::new(5 * MIB).unwrap(),
+            Provider::Aws,
+        )
+        .unwrap();
+        assert_eq!((plan.part_size(), plan.count()), (16 * MIB, 5_001));
+        let plan = PartPlan::power_of_two(10_000 * 64 * MIB + 1, PartSize::DEFAULT, Provider::Aws)
+            .unwrap();
+        assert_eq!(plan.part_size(), 128 * MIB);
+        // 5 GiB parts are not a power of two, so the largest is 4 GiB: 10,000 of them
+        assert!(
+            PartPlan::power_of_two(10_000 * 4 * GIB + 1, PartSize::DEFAULT, Provider::Aws).is_err()
+        );
+        assert!(PartPlan::power_of_two(0, PartSize::DEFAULT, Provider::Aws).is_err());
     }
 
     #[test]

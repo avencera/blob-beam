@@ -8,7 +8,7 @@ use std::str::FromStr;
 use eyre::{Result, bail, eyre};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rand::Rng;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The prefix S3 user-metadata headers carry
 pub const META_PREFIX: &str = "x-amz-meta-";
@@ -94,6 +94,18 @@ impl ObjectMetadata {
     /// Whether there are no entries
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// A BLAKE3 of every entry, for telling two runs' metadata apart without storing it
+    pub(crate) fn fingerprint(&self) -> crate::types::Blake3Hex {
+        let mut hasher = blake3::Hasher::new();
+        for (name, value) in self.iter() {
+            for field in [name, value] {
+                hasher.update(&(field.len() as u64).to_le_bytes());
+                hasher.update(field.as_bytes());
+            }
+        }
+        crate::types::Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
     }
 
     fn size(&self) -> usize {
@@ -184,6 +196,14 @@ impl fmt::Debug for WriteMarker {
 impl Serialize for WriteMarker {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for WriteMarker {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
