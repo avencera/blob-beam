@@ -86,7 +86,7 @@ pub struct Args {
     #[arg(long)]
     out_dir: Option<PathBuf>,
     /// An S3-compatible endpoint instead of AWS (smoke tests against `cargo xtask loopback-s3`)
-    #[arg(long)]
+    #[arg(long, value_parser = crate::bench::parse_endpoint)]
     endpoint_url: Option<Url>,
     /// Download loopback-s3's synthetic objects instead of objects this run uploads (smoke
     /// tests only)

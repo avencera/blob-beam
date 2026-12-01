@@ -49,7 +49,7 @@ pub struct Args {
     conn_mbps: u64,
     /// Use a loopback-s3 that is already running instead of starting one (its --ttfb-ms and
     /// --conn-mbps are then only recorded)
-    #[arg(long)]
+    #[arg(long, value_parser = crate::bench::parse_endpoint)]
     endpoint_url: Option<Url>,
     /// A prebuilt blob-beam binary; otherwise blob-beam is built in release mode
     #[arg(long)]

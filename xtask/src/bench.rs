@@ -194,6 +194,23 @@ pub fn run_id() -> String {
     )
 }
 
+/// An `--endpoint-url`: an http(s) origin and path with no user, password, query or fragment,
+/// so the benches can print it without leaking credentials or a presigned signature
+pub fn parse_endpoint(text: &str) -> Result<url::Url> {
+    let url = url::Url::parse(text).wrap_err("not a URL")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        bail!("the endpoint must be an http or https URL with a host");
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("the endpoint must not carry credentials, a query or a fragment");
+    }
+    Ok(url)
+}
+
 /// Extra arguments as one shell-style string, split on whitespace
 pub fn split_args(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_string).collect()
@@ -203,7 +220,7 @@ pub fn split_args(text: &str) -> Vec<String> {
 mod tests {
     use clap::ValueEnum;
 
-    use super::{Tool, split_args};
+    use super::{Tool, parse_endpoint, split_args};
 
     #[test]
     fn tool_names_match_their_cli_and_json_spelling() {
@@ -216,5 +233,20 @@ mod tests {
             );
         }
         assert_eq!(split_args(" --concurrency 64  --connections 64 ").len(), 4);
+    }
+
+    #[test]
+    fn endpoints_with_secrets_are_refused_without_echoing_them() {
+        let url = parse_endpoint("http://127.0.0.1:9000/").expect("plain endpoint");
+        assert_eq!(url.as_str(), "http://127.0.0.1:9000/");
+        for bad in [
+            "http://user:hunter2@127.0.0.1:9000/",
+            "https://s3.example.com/?X-Amz-Signature=hunter2",
+            "https://s3.example.com/#hunter2",
+            "ftp://s3.example.com/",
+        ] {
+            let err = parse_endpoint(bad).expect_err(bad);
+            assert!(!format!("{err:#}").contains("hunter2"), "{err:#}");
+        }
     }
 }
