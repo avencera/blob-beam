@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use blob_beam::upload::{
-    ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, StateDir,
-    UploadConfig, UploadJob, UploadMethod, UploadSource, Uploader,
+    ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
+    StateDir, UploadBudget, UploadConfig, UploadJob, UploadMethod, UploadSource, Uploader,
 };
 use serde_json::Value;
 
@@ -768,5 +768,51 @@ async fn a_whole_file_that_grew_finds_and_aborts_its_old_upload() {
     assert_eq!(mock.open_uploads(), 0);
     let events = joined(&events);
     assert!(events.contains("since the journaled run"), "{events}");
+    setup.assert_no_journal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rerun_with_another_part_size_limit_keeps_the_journaled_parts() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let setup = Setup::new();
+    // six 5 MiB parts and a 1-byte seventh
+    let len = 6 * PART + 1;
+    let (path, bytes) = source(&setup.files, "layout.bin", len, 73);
+    hold_parts(&mock, 4, 7);
+    let (uploader, _) = setup.uploader(PART);
+    interrupt(
+        &uploader,
+        &setup,
+        job(&path, target(&mock, "layout"), Overwrite::Always),
+        |journal| {
+            stage_of(journal) == "initiated"
+                && journaled_parts(journal) == 3
+                && held_arrived(&mock, 4, 7)
+        },
+    )
+    .await;
+    drop(uploader);
+
+    // a fresh plan would now use 8 MiB parts (the scaled floor under a 16 MiB limit)
+    let mark = mock.mark();
+    let (uploader, _) = setup.uploader_with(PART, |config| UploadConfig {
+        budget: UploadBudget::new(64 * MIB, PartSize::new(16 * MIB).unwrap()).unwrap(),
+        ..config
+    });
+    let report = run(
+        &uploader,
+        job(&path, target(&mock, "layout"), Overwrite::Always),
+    )
+    .await;
+    uploaded(&report);
+    assert_eq!(mock.object("/bucket/layout").unwrap().data, bytes);
+    assert_eq!(report.parts_resumed, 3);
+    assert_eq!(
+        mock.part_requests_since(mark),
+        [(4, 1), (5, 1), (6, 1), (7, 1)].into()
+    );
+    assert_eq!(mock.requests_of(Op::CreateMultipartUpload).len(), 1);
+    assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 0);
+    assert_eq!(mock.open_uploads(), 0);
     setup.assert_no_journal();
 }

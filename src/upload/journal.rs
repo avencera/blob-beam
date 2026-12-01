@@ -450,6 +450,21 @@ pub(crate) enum Loaded {
     Record(Box<Record>),
 }
 
+/// The part size a readable journal of `job` planned, without taking its lock; the upload
+/// re-checks the whole binding once it holds the lock
+pub(crate) fn journaled_part_size(dir: &StateDir, job: &UploadJob) -> Option<u64> {
+    let name = journal_name(&job.target, job);
+    match read_record(&dir.path().join(format!("{name}{JOURNAL_SUFFIX}"))) {
+        Loaded::Record(record)
+            if record.binding.len == job.source.len()
+                && record.binding.offset == job.source.offset() =>
+        {
+            Some(record.binding.part_size)
+        }
+        _ => None,
+    }
+}
+
 fn read_record(path: &Path) -> Loaded {
     let mut text = Vec::new();
     let read = OpenOptions::new()

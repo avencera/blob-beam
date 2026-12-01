@@ -365,9 +365,11 @@ length still finds its old upload), and readable only by its owner.
 
 The next `put` of the same file to the same key picks it up:
 
-- **Something changed** (the file, the metadata, the part size, the checksum mode, ...): the
-  old upload is aborted (a failed abort is reported and left to the lifecycle rule) and a new
-  one starts.
+- **Something changed** (the file, the metadata, the checksum mode, ...): the old upload is
+  aborted (a failed abort is reported and left to the lifecycle rule) and a new one starts.
+  The part layout is not one of those changes: it scales with `--connections` and
+  `--part-size`, so the next run keeps the journaled part size whenever it still plans the
+  same parts and fits `--memory`, whatever those flags say now.
 - **Parts were being sent**: `ListParts` (every page) shows which parts are stored. A part
   counts as done only when its size, its exact ETag and (with checksums) its CRC match the
   journal; every other part is sent again. If the upload no longer exists, `HeadObject` with

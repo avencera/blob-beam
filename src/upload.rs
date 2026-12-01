@@ -594,11 +594,20 @@ impl Uploader {
         let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
-            let part_size = config.budget.part_size().scaled(len, connections);
-            let plan = match job.digest {
-                ContentDigest::None => PartPlan::new(len, part_size, provider)?,
-                ContentDigest::Report => PartPlan::power_of_two(len, part_size, provider)?,
+            let plan_with = |part_size| match job.digest {
+                ContentDigest::None => PartPlan::new(len, part_size, provider),
+                ContentDigest::Report => PartPlan::power_of_two(len, part_size, provider),
             };
+            let plan = plan_with(config.budget.part_size().scaled(len, connections))?;
+            // the layout scales with the connection count and the defaults, so a journaled
+            // upload of this file keeps the parts it planned, or a rerun with other settings
+            // would abort it and start over
+            let journaled = journal::journaled_part_size(&config.state_dir, &job)
+                .filter(|&size| size != plan.part_size())
+                .and_then(|size| PartSize::new(size).ok())
+                .and_then(|size| plan_with(size).ok())
+                .filter(|resumed| pool.fits(resumed.part_size()));
+            let plan = journaled.unwrap_or(plan);
             if !pool.fits(plan.part_size()) {
                 bail!(
                     "{} needs {} parts (within 10,000 parts, and a power of two for a BLAKE3 report), which is more than the {} memory budget; raise the memory budget",
