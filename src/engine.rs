@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 
 use crate::client::{Response, status_error};
 use crate::digest::digest_file_like;
-use crate::retry::{AttemptError, RetryPolicy};
+use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
 use crate::state::{ResumeState, Validator};
 use crate::transport::{Transport, TransportConfig};
@@ -433,55 +433,28 @@ impl Fetcher {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, AttemptError>>,
     {
-        let policy = self.inner.config.retry;
-        let mut retries = 0u32;
-        loop {
-            match attempt().await {
-                Ok(value) => return Ok(value),
-                Err(AttemptError::Fatal(report)) => return Err(report),
-                Err(err @ AttemptError::Transient { .. }) if retries >= policy.max_retries => {
-                    return Err(err.into_report(retries + 1));
-                }
-                Err(AttemptError::Transient {
-                    reason,
-                    retry_after,
-                }) => {
-                    retries += 1;
-                    if let Some(stats) = stats {
-                        stats.retries.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let delay = policy.delay(retries, retry_after);
-                    self.emit(FetchEvent::Retrying {
-                        source: source.clone(),
-                        attempt: retries,
-                        delay,
-                        reason,
-                    });
-                    tokio::time::sleep(delay).await;
-                }
+        let notify = |notice: RetryNotice| {
+            if let Some(stats) = stats {
+                stats.retries.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            self.emit(FetchEvent::Retrying {
+                source: source.clone(),
+                attempt: notice.attempt,
+                delay: notice.delay,
+                reason: notice.reason,
+            });
+        };
+        retry(&self.inner.config.retry, notify, |_| attempt())
+            .await
+            .map_err(GaveUp::into_report)
     }
 
     /// Fetches a whole small object into memory (manifests, checksum lists, listings), with
     /// retries, refusing bodies over `limit` bytes
     pub async fn fetch_bytes(&self, object: &RemoteObject, limit: usize) -> Result<Bytes> {
-        self.with_retries(&object.url, None, || async {
-            let _permit = self.connection().await.map_err(AttemptError::Fatal)?;
-            let response = self
-                .inner
-                .transport
-                .client()
-                .send(Method::GET, object, &HeaderMap::new())
-                .await?;
-            if response.status() != StatusCode::OK {
-                return Err(status_error(self.inner.transport.client(), response, "GET").await);
-            }
-            self.inner
-                .transport
-                .client()
-                .read_body(response, limit)
-                .await
+        let headers = HeaderMap::new();
+        self.with_retries(&object.url, None, || {
+            self.inner.transport.get_bytes(object, &headers, limit)
         })
         .await
     }

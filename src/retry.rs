@@ -54,6 +54,75 @@ impl From<std::io::Error> for AttemptError {
     }
 }
 
+/// Why [`retry`] stopped without a value
+#[derive(Debug)]
+pub(crate) enum GaveUp {
+    /// An attempt failed in a way retrying cannot fix
+    Fatal(eyre::Report),
+    /// Every attempt failed transiently; the last one's reason, with the attempt count
+    Exhausted(eyre::Report),
+}
+
+impl GaveUp {
+    /// The error, whichever way the retries ended
+    pub(crate) fn into_report(self) -> eyre::Report {
+        match self {
+            Self::Fatal(report) | Self::Exhausted(report) => report,
+        }
+    }
+}
+
+/// A retry about to happen, for the caller's events and counters
+#[derive(Debug)]
+pub(crate) struct RetryNotice {
+    /// The retry number, 1-based
+    pub(crate) attempt: u32,
+    /// The wait before it
+    pub(crate) delay: Duration,
+    /// Why the last attempt failed
+    pub(crate) reason: String,
+}
+
+/// Runs `attempt` (given its 0-based index) until it succeeds, fails fatally, or fails
+/// transiently `policy.max_retries + 1` times, calling `notify` before each backoff
+///
+/// The index lets an attempt tell a first try from a retry, which a write needs: a retried
+/// conditional write that meets its own earlier, unacknowledged result is ambiguous, not a
+/// conflict
+pub(crate) async fn retry<T, F, Fut>(
+    policy: &RetryPolicy,
+    mut notify: impl FnMut(RetryNotice),
+    mut attempt: F,
+) -> Result<T, GaveUp>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, AttemptError>>,
+{
+    let mut retries = 0u32;
+    loop {
+        match attempt(retries).await {
+            Ok(value) => return Ok(value),
+            Err(AttemptError::Fatal(report)) => return Err(GaveUp::Fatal(report)),
+            Err(err @ AttemptError::Transient { .. }) if retries >= policy.max_retries => {
+                return Err(GaveUp::Exhausted(err.into_report(retries + 1)));
+            }
+            Err(AttemptError::Transient {
+                reason,
+                retry_after,
+            }) => {
+                retries += 1;
+                let delay = policy.delay(retries, retry_after);
+                notify(RetryNotice {
+                    attempt: retries,
+                    delay,
+                    reason,
+                });
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// Whether a status is worth retrying
 pub fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT

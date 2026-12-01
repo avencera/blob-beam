@@ -1,6 +1,15 @@
 //! An in-process S3 for upload tests: path-style `PutObject`, the multipart verbs and
 //! `HeadObject` over HTTP/1.1, with SigV4 and CRC-64/NVME checked from what arrives on the
 //! wire, in-memory objects, a request log and request-body fault hooks
+//!
+//! It enforces the header and element set pinned in `blob_beam::upload` (see its "Wire
+//! protocol" docs), refusing anything outside it with `400`: checksum headers only where AWS
+//! takes them (`x-amz-checksum-algorithm: CRC64NVME` with `x-amz-checksum-type: FULL_OBJECT` on
+//! Create, a part CRC on every part of such an upload and on no other part, the full-object CRC
+//! plus `x-amz-checksum-type: FULL_OBJECT` and a `<ChecksumCRC64NVME>` per `<Part>` on its
+//! Complete, a bare CRC on `PutObject`), conditions only on `PutObject` and Complete, user
+//! metadata only on `PutObject` and Create and within 2 KB, and never
+//! `x-amz-sdk-checksum-algorithm`. The bucket behaves as versioned
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -54,6 +63,11 @@ pub enum Fault {
     /// Read the whole body, send `status` headers promising a body, send half of it and go
     /// silent for `pause`
     StallReplyBody { status: u16, pause: Duration },
+    /// Serve the request (its effect sticks) but close the connection instead of replying;
+    /// with `clobber`, another writer then replaces the object it created
+    LoseResponse { clobber: bool },
+    /// Serve the request but reply with a wrong ETag
+    WrongETag,
 }
 
 /// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`)
@@ -85,6 +99,7 @@ pub struct StoredObject {
     /// The CRC-64/NVME, when the upload sent one
     pub crc64nvme: Option<u64>,
     pub checksum_type: Option<String>,
+    pub version_id: String,
 }
 
 /// An uploaded part
@@ -121,6 +136,7 @@ pub struct S3State {
     pub next_upload: u64,
     pub inflight: usize,
     pub max_inflight: usize,
+    pub next_version: u64,
 }
 
 pub struct MockS3 {
@@ -156,6 +172,7 @@ impl MockS3 {
             next_upload: 1,
             inflight: 0,
             max_inflight: 0,
+            next_version: 1,
         }));
         let shared = state.clone();
         let task = tokio::spawn(async move {
@@ -191,6 +208,42 @@ impl MockS3 {
 
     pub fn object(&self, path: &str) -> Option<StoredObject> {
         self.state.lock().unwrap().objects.get(path).cloned()
+    }
+
+    /// Stores an object as if another client had written it
+    pub fn put_object(&self, path: &str, data: &[u8]) -> StoredObject {
+        let mut state = self.state.lock().unwrap();
+        let object = StoredObject {
+            data: Bytes::copy_from_slice(data),
+            etag: etag_of(data),
+            metadata: BTreeMap::new(),
+            crc64nvme: Some(crc64nvme(data)),
+            checksum_type: Some("FULL_OBJECT".into()),
+            version_id: state.version(),
+        };
+        state.objects.insert(path.to_string(), object.clone());
+        object
+    }
+
+    /// Requests of `op`, in arrival order
+    pub fn requests_of(&self, op: Op) -> Vec<S3Request> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.op == Some(op))
+            .collect()
+    }
+
+    /// Multipart uploads still open
+    pub fn open_uploads(&self) -> usize {
+        self.state.lock().unwrap().uploads.len()
+    }
+}
+
+impl S3State {
+    fn version(&mut self) -> String {
+        let id = format!("mock-version-{}", self.next_version);
+        self.next_version += 1;
+        id
     }
 }
 
@@ -446,10 +499,39 @@ async fn serve_request(
                     reply.headers.clone_from(headers);
                     reply
                 }
-                _ => route(&mut state, op, &path, &query, &headers, body),
+                _ => match contract(op, &state, &query, &headers) {
+                    Err(reply) => reply,
+                    Ok(()) => route(&mut state, op, &path, &query, &headers, body),
+                },
             },
         }
     };
+    match &fault {
+        Some(Fault::LoseResponse { clobber }) => {
+            if *clobber {
+                let version = state.lock().unwrap().version();
+                if let Some(object) = state.lock().unwrap().objects.get_mut(&path) {
+                    object.metadata.insert(
+                        "x-amz-meta-blob-beam-write".into(),
+                        "00000000-0000-4000-8000-000000000000".into(),
+                    );
+                    object.etag = "\"clobbered\"".into();
+                    object.version_id = version;
+                }
+            }
+            return Ok(());
+        }
+        Some(Fault::WrongETag) => {
+            let mut reply = reply;
+            for (name, value) in &mut reply.headers {
+                if name.eq_ignore_ascii_case("etag") {
+                    *value = "\"wrong-etag\"".into();
+                }
+            }
+            return write_reply(reader.into_inner(), &method, reply).await;
+        }
+        _ => {}
+    }
     if let Some(Fault::DelayResponse(pause)) = fault {
         tokio::time::sleep(pause).await;
     }
@@ -569,6 +651,115 @@ fn verify_sigv4(
     Ok(())
 }
 
+/// Refuses anything outside the pinned AWS header set (see the module docs); body-level rules
+/// for Complete live in [`complete`]
+fn contract(
+    op: Option<Op>,
+    state: &S3State,
+    query: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+) -> Result<(), Reply> {
+    let bad = |message: &str| Err(Reply::error(400, "InvalidRequest", message));
+    let has = |name: &str| headers.contains_key(name);
+    let Some(op) = op else {
+        return Ok(());
+    };
+    if has("x-amz-sdk-checksum-algorithm") {
+        return bad("x-amz-sdk-checksum-algorithm is for SDKs, not REST clients");
+    }
+    let conditional = has("if-none-match") || has("if-match");
+    let metadata = headers.keys().any(|name| name.starts_with("x-amz-meta-"));
+    // an unknown upload is answered with NoSuchUpload by the route, whatever its headers
+    let upload = query.get("uploadId").and_then(|id| state.uploads.get(id));
+    let declared =
+        upload.is_some_and(|upload| upload.checksum_algorithm.as_deref() == Some("CRC64NVME"));
+    match op {
+        Op::PutObject => {
+            if has("x-amz-checksum-type") || has("x-amz-checksum-algorithm") {
+                return bad("PutObject takes only the checksum value header");
+            }
+            if headers
+                .get("if-none-match")
+                .is_some_and(|value| value != "*")
+            {
+                return bad("If-None-Match must be *");
+            }
+        }
+        Op::CreateMultipartUpload => {
+            if conditional {
+                return bad("conditions belong on PutObject or CompleteMultipartUpload");
+            }
+            match (
+                headers.get("x-amz-checksum-algorithm").map(String::as_str),
+                headers.get("x-amz-checksum-type").map(String::as_str),
+            ) {
+                (None, None) | (Some("CRC64NVME"), Some("FULL_OBJECT")) => {}
+                _ => return bad("Create takes CRC64NVME with FULL_OBJECT, or no checksum"),
+            }
+            if has("x-amz-checksum-crc64nvme") {
+                return bad("Create takes no checksum value");
+            }
+        }
+        Op::UploadPart => {
+            if conditional || metadata {
+                return bad("UploadPart takes no conditions or metadata");
+            }
+            if has("x-amz-checksum-type") || has("x-amz-checksum-algorithm") {
+                return bad("UploadPart takes only the checksum value header");
+            }
+            if upload.is_some() && has("x-amz-checksum-crc64nvme") != declared {
+                return bad(
+                    "a part carries a CRC64NVME exactly when its upload declared CRC64NVME",
+                );
+            }
+        }
+        Op::CompleteMultipartUpload => {
+            if metadata {
+                return bad("metadata belongs on CreateMultipartUpload");
+            }
+            if has("x-amz-checksum-algorithm") {
+                return bad("Complete takes no checksum algorithm");
+            }
+            let full = (
+                has("x-amz-checksum-crc64nvme"),
+                headers.get("x-amz-checksum-type").map(String::as_str),
+            );
+            match (upload.map(|_| declared), full) {
+                (None, _)
+                | (Some(true), (true, Some("FULL_OBJECT")))
+                | (Some(false), (false, None)) => {}
+                _ => {
+                    return bad(
+                        "Complete sends the full-object CRC64NVME and FULL_OBJECT exactly when Create declared them",
+                    );
+                }
+            }
+        }
+        Op::ListParts | Op::AbortMultipartUpload | Op::HeadObject => {
+            if conditional || metadata {
+                return bad("no conditions or metadata here");
+            }
+        }
+    }
+    if matches!(op, Op::PutObject | Op::CreateMultipartUpload) {
+        let size: usize = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                name.strip_prefix("x-amz-meta-")
+                    .map(|name| name.len() + value.len())
+            })
+            .sum();
+        if size > 2048 {
+            return Err(Reply::error(
+                400,
+                "MetadataTooLarge",
+                "user metadata over 2 KB",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn etag_of(data: &[u8]) -> String {
     format!("\"{}\"", &hex::encode(Sha256::digest(data))[..32])
 }
@@ -658,15 +849,19 @@ fn route(
                 Err(reply) => return reply,
             };
             let etag = etag_of(&body);
+            let version_id = state.version();
             let object = StoredObject {
                 data: body,
                 etag: etag.clone(),
                 metadata: metadata_of(headers),
                 crc64nvme: crc,
                 checksum_type: crc.map(|_| "FULL_OBJECT".to_string()),
+                version_id: version_id.clone(),
             };
             state.objects.insert(path.to_string(), object);
-            let mut reply = Reply::new(200, Bytes::new()).header("ETag", etag);
+            let mut reply = Reply::new(200, Bytes::new())
+                .header("ETag", etag)
+                .header("x-amz-version-id", version_id);
             if let Some(crc) = crc {
                 reply = reply
                     .header("x-amz-checksum-crc64nvme", to_header(crc))
@@ -774,6 +969,7 @@ fn route(
                 let mut reply = Reply::new(200, Bytes::new())
                     .header("Content-Length", object.data.len().to_string())
                     .header("ETag", object.etag.clone())
+                    .header("x-amz-version-id", object.version_id.clone())
                     .header("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT");
                 for (name, value) in &object.metadata {
                     reply = reply.header(name, value.clone());
@@ -864,6 +1060,14 @@ fn complete(
         return Reply::error(400, "MalformedXML", "bad complete body");
     };
     let upload = &state.uploads[upload_id];
+    let declared = upload.checksum_algorithm.as_deref() == Some("CRC64NVME");
+    if requested.iter().any(|part| part.crc.is_some() != declared) {
+        return Reply::error(
+            400,
+            "InvalidRequest",
+            "each Part carries ChecksumCRC64NVME exactly when Create declared CRC64NVME",
+        );
+    }
     let mut data = Vec::new();
     let mut previous = 0u16;
     for (index, want) in requested.iter().enumerate() {
@@ -895,6 +1099,7 @@ fn complete(
         return Reply::error(400, "BadDigest", "full-object CRC64NVME mismatch");
     }
     let upload = state.uploads.remove(upload_id).expect("checked above");
+    let version_id = state.version();
     let etag = format!(
         "\"{}-{}\"",
         &hex::encode(Sha256::digest(&data))[..32],
@@ -914,6 +1119,7 @@ fn complete(
             metadata: upload.metadata,
             crc64nvme: checksummed.then_some(whole),
             checksum_type: checksum_type.clone(),
+            version_id: version_id.clone(),
         },
     );
     let (bucket, key) = bucket_and_key(path);
@@ -931,4 +1137,5 @@ fn complete(
             etag.replace('"', "&quot;")
         ),
     )
+    .header("x-amz-version-id", version_id)
 }

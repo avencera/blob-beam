@@ -1,5 +1,6 @@
 //! High-throughput, resumable blob downloads from AWS S3, S3-compatible stores (R2, B2, MinIO,
-//! Wasabi, Tigris, GCS interop), CloudFront signed URLs, GCS and plain HTTPS
+//! Wasabi, Tigris, GCS interop), CloudFront signed URLs, GCS and plain HTTPS, and checksummed
+//! uploads to S3
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
 //! over one HTTP/1.1 connection each, writes them positionally into a locked
@@ -8,10 +9,14 @@
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
-//! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and other
-//! engines can share one ([`Fetcher::with_transport`]). Its write path
-//! ([`Transport::send_write`]), the typed S3 replies in [`s3proto`] and CRC-64/NVME in
-//! [`checksum`] are the groundwork for S3 uploads
+//! [`upload::Uploader`] sends one local file, or a byte range of one, to one S3 object: one
+//! `PutObject` or a concurrent multipart upload, CRC-64/NVME checked end to end, conditional
+//! writes, and lost replies settled with `HeadObject` instead of guessed
+//!
+//! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and an
+//! uploader can share one ([`Fetcher::with_transport`], [`upload::Uploader::with_transport`]).
+//! Writes go through [`Transport::send_write`], S3 replies parse into the typed values of
+//! [`s3proto`], and [`checksum`] holds CRC-64/NVME
 //!
 //! ```no_run
 //! use std::path::PathBuf;
@@ -58,6 +63,7 @@ pub mod state;
 pub mod sync;
 pub mod transport;
 pub mod types;
+pub mod upload;
 mod workfile;
 mod writer;
 
