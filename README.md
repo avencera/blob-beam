@@ -521,10 +521,13 @@ the saved values of the parts it does not send again.
 ### Streams and growing files
 
 A stream (`blob-beam put -`, `Uploader::writer`) or a growing file (`GrowingFile`) has no length
-until it ends, so the part size is fixed up front: the configured `--part-size`, grown until
-10,000 parts cover a size hint or expected length, or exactly `--part-size` (a power of two with
-`--blake3`). A stream that outgrows those 10,000 parts fails before part 10,001 is sent, and its
-upload is aborted.
+until it ends, so the part size is fixed up front from the configured `--part-size`: as given,
+or grown until 10,000 parts cover a size hint (`--size-hint`, `StreamPartSize::SizeHint`) or
+expected length. With `--blake3` it is first rounded up to a power of two (`--part-size 96MiB
+--blake3` sends 128 MiB parts, which `--memory` must hold). Only the library's
+`StreamPartSize::Exact` takes a part size exactly as given, and refuses one that is not a power
+of two with a BLAKE3 report. A stream that outgrows those 10,000 parts fails before part
+10,001 is sent, and its upload is aborted.
 
 - **Lazy create.** Nothing is sent until the stream is known to be longer than one part; one
   that ends within one part (an empty one included) goes as a single `PutObject`. A full part
@@ -546,8 +549,11 @@ upload is aborted.
   keeps that buffer once it frees, until the writer is used, finished or dropped. The end of
   the stream is the commit: `finish` completes whatever was written, so a caller that learns
   its producer failed calls `abort` instead. Every later write returns the failure. Streams keep
-  no journal and never resume: a killed process completes nothing and leaves its multipart
-  upload to `blob-beam uploads abort` or the bucket's lifecycle rule. A writer dropped outside
+  no journal and never resume. A process killed before the store accepted its `PutObject` or
+  `CompleteMultipartUpload` completes nothing and leaves any multipart upload to `blob-beam
+  uploads abort` or the bucket's lifecycle rule; one killed after that leaves the object
+  committed, though it never printed a report. `uploads abort` removes open multipart
+  uploads only, never objects. A writer dropped outside
   a Tokio runtime cannot abort; `UploadWriter::abort` waits for the abort.
 
 A `GrowingFile` is opened once and read with `pread` as its producer commits bytes. The producer
@@ -668,11 +674,15 @@ zstd -c big.log | blob-beam put - s3://my-bucket/logs/big.log.zst --part-size 12
 
 `put -` reads stdin until it closes and uploads it as one object (see
 [Streams and growing files](#streams-and-growing-files)). Without `--size-hint` the stream may
-reach 10,000 parts of `--part-size` (625 GiB at 64 MiB). A stream that ends within one part is
+reach 10,000 parts of `--part-size` (625 GiB at 64 MiB; `--blake3` first rounds the part
+size up to a power of two). A stream that ends within one part is
 one `PutObject`. `--if-absent`, `--if-match`, `--meta`, `--blake3`, `--json`, `-q` and the
 transport and S3 flags work as for files; `--blake3-meta` is refused. Nothing is journaled:
-if reading stdin fails, the upload is aborted, and a killed `put -` completes nothing (its
-multipart upload is left for `blob-beam uploads abort` or a lifecycle rule).
+if reading stdin fails, or the upload fails while stdin is still open, the upload is aborted
+and `put -` exits with the error at once. A `put -` killed before the store accepted its
+`PutObject` or `CompleteMultipartUpload` completes nothing (its multipart upload is left for
+`blob-beam uploads abort` or a lifecycle rule); one killed after that leaves the object
+committed without printing a report, and `uploads abort` does not remove objects.
 
 End of stdin is the commit. `put -` cannot see the exit status of the command feeding it, so
 when that command fails part way (a dump that errors out after writing half its output),

@@ -23,6 +23,9 @@ struct Inner {
     total_units: u64,
     memory: Arc<Semaphore>,
     free: Mutex<FreeList>,
+    /// [`UNIT`]s charged to buffers lent out now; counted on lend and return rather than read
+    /// from the semaphore, whose free permits also drop for ones reserved by waiters
+    lent_units: AtomicU64,
     /// The most [`UNIT`]s lent out at once so far
     peak_units: AtomicU64,
 }
@@ -55,6 +58,7 @@ impl BufferPool {
                     buffers: Vec::new(),
                     allocated: 0,
                 }),
+                lent_units: AtomicU64::new(0),
                 peak_units: AtomicU64::new(0),
             }),
         }
@@ -81,8 +85,7 @@ impl BufferPool {
     }
 
     fn lent_units(&self) -> u64 {
-        let available = self.inner.memory.available_permits() as u64;
-        self.inner.total_units.min(Semaphore::MAX_PERMITS as u64) - available
+        self.inner.lent_units.load(Ordering::Relaxed)
     }
 
     /// Whether one buffer of `len` bytes fits the budget at all
@@ -124,15 +127,16 @@ impl BufferPool {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| eyre!("buffer pool closed"))?;
-        self.inner
-            .peak_units
-            .fetch_max(self.lent_units(), Ordering::Relaxed);
+        let charge = u64::from(permits);
+        let lent = self.inner.lent_units.fetch_add(charge, Ordering::Relaxed) + charge;
+        self.inner.peak_units.fetch_max(lent, Ordering::Relaxed);
         let len = usize::try_from(len).map_err(|_| eyre!("buffer too large"))?;
         let mut buffer = self.take(len);
         buffer.resize(len, 0);
         Ok(PoolBuffer {
             buffer,
             pool: self.inner.clone(),
+            charge,
             _permit: permit,
             _cap: cap_permit,
         })
@@ -180,6 +184,8 @@ impl BufferPool {
 pub(crate) struct PoolBuffer {
     buffer: Vec<u8>,
     pool: Arc<Inner>,
+    /// Budget [`UNIT`]s this buffer holds, whatever its length after a truncate
+    charge: u64,
     // released after `Drop::drop` has put the buffer back
     _permit: OwnedSemaphorePermit,
     // optional lane-cap permit released after `_permit`
@@ -212,6 +218,9 @@ impl AsRef<[u8]> for PoolBuffer {
 
 impl Drop for PoolBuffer {
     fn drop(&mut self) {
+        self.pool
+            .lent_units
+            .fetch_sub(self.charge, Ordering::Relaxed);
         let buffer = std::mem::take(&mut self.buffer);
         if buffer.capacity() > 0 {
             self.pool

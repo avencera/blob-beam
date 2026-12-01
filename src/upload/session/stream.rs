@@ -177,17 +177,10 @@ impl Pipeline {
         match upload {
             None => self.put(tail, len).await,
             Some(upload) => {
+                // a part is only sent once a byte after it is taken, so a tail always follows
                 let Some((buffer, slot)) = tail else {
-                    // a write cancelled after it sent the full buffer but before it took a byte
-                    // of the next part leaves no tail: the part already sent is the last one
-                    if self.session.reporting() && acks.len() == 1 {
-                        let error = eyre!(
-                            "the stream's one part went out before finish(), hashed as the first of several, so its BLAKE3 cannot be reported; nothing was committed"
-                        );
-                        return Err(self.abandon(error, &mut sends).await);
-                    }
-                    acks.sort_by_key(|ack| ack.number);
-                    return self.complete(upload, acks, len).await;
+                    let error = eyre!("a multipart stream ended without its last part");
+                    return Err(self.abandon(error, &mut sends).await);
                 };
                 let number = u16::try_from(acks.len() + 1).ok().and_then(PartNumber::new);
                 let Some(number) = number else {

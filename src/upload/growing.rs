@@ -2,8 +2,8 @@
 //! producer commits bytes ([`GrowingLen`]), so the upload overlaps the writing
 
 use std::fmt;
-use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -77,7 +77,13 @@ impl GrowingFile {
     /// `progress` for how much of it is ready
     pub fn open(path: impl AsRef<Path>, progress: watch::Receiver<GrowingLen>) -> Result<Self> {
         let path = path.as_ref();
-        let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+        // non-blocking, so a FIFO with no writer reaches the regular-file check instead of
+        // hanging the open; the flag changes nothing for reads of a regular file
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .wrap_err_with(|| format!("opening {}", path.display()))?;
         let meta = file
             .metadata()
             .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;

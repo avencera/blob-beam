@@ -25,7 +25,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 default = ["cli"]
 # the `blob_beam::cli` module and the `blob-beam` binary; library users can turn it off with
 # `default-features = false` to leave out clap and color-eyre
-cli = ["dep:clap", "dep:color-eyre", "tokio/io-std"]
+cli = ["dep:clap", "dep:color-eyre"]
 # HTTP/2 is opt-in at build time: turning on reqwest's `http2` here would otherwise unify into every
 # downstream workspace crate's reqwest and make their HTTPS clients negotiate h2 through ALPN
 http2 = ["reqwest/http2"]

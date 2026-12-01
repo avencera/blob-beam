@@ -212,7 +212,15 @@ async fn a_fast_writer_waits_for_parts_on_the_wire_within_the_budget() {
     });
     // both buffers are on the wire, held by the mock: part 1, then part 2 once part 3's first
     // byte came
-    let held = arrived.acquire_many(2).await.unwrap();
+    let held = tokio::time::timeout(Duration::from_secs(10), arrived.acquire_many(2))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "only {} of 2 parts reached the store",
+                mock.requests_of(Op::UploadPart).len()
+            )
+        })
+        .unwrap();
     held.forget();
     // the producer cannot get a third buffer, so it stops
     assert!(
@@ -535,36 +543,96 @@ async fn an_upload_made_by_a_lost_create_is_aborted_when_create_then_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_cancelled_after_sending_a_full_part_still_finishes_the_stream() {
+async fn a_cancelled_write_takes_no_bytes_and_the_stream_still_finishes() {
     use futures::FutureExt;
 
     let mock = MockS3::start(Some(credentials()), REGION).await;
-    // one part buffer, and part 1 held at the store so no second buffer frees up
-    let (uploader, _) = uploader(1, 8);
-    let gate = Arc::new(Semaphore::new(0));
+    // a budget of one part buffer: 5 MiB parts, or 8 MiB ones with a BLAKE3 report in 10 MiB
+    for (key, digest, buffers) in [
+        ("plain", StreamDigest::None, 1),
+        ("hashed", StreamDigest::Report, 2),
+    ] {
+        let (uploader, _) = uploader(buffers, 8);
+        let mut writer = uploader
+            .writer(WriterJob {
+                digest,
+                ..writer_job(&mock, key, Overwrite::Always)
+            })
+            .unwrap();
+        let part = writer.layout().part_size();
+        // the part goes out and is held at the store, so no buffer frees up
+        let gate = Arc::new(Semaphore::new(0));
+        mock.fault(
+            Op::UploadPart,
+            Some(1),
+            Fault::WaitThen {
+                arrived: None,
+                gate: gate.clone(),
+                then: None,
+            },
+            1,
+        );
+        let mut bytes = data(usize::try_from(part).unwrap(), 12);
+        writer.write_all(&bytes).await.unwrap();
+        // the byte after a full part is taken by the write that sends the part
+        assert_eq!(writer.write(b"!").now_or_never().unwrap().unwrap(), 1);
+        bytes.push(b'!');
+        // the next write waits for a buffer without taking anything, and is given up on
+        assert!(writer.write(b"?").now_or_never().is_none());
+        assert_eq!(writer.written(), part + 1);
+        gate.add_permits(1);
+        let report = writer.finish().await.unwrap();
+        uploaded(&report);
+        assert!(matches!(report.method, UploadMethod::Multipart { .. }));
+        assert_eq!(mock.object(&format!("/bucket/{key}")).unwrap().data, bytes);
+        if digest == StreamDigest::Report {
+            assert_eq!(
+                report.blake3.unwrap().as_bytes(),
+                blake3::hash(&bytes).as_bytes()
+            );
+        }
+        assert_eq!(uploader.counters().buffered_bytes, 0);
+    }
+    assert_eq!(mock.requests_of(Op::UploadPart).len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_part_on_a_stream_completes_when_list_parts_matches_and_aborts_when_not() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let (uploader, _) = uploader(4, 8);
+    let bytes = data(usize::try_from(PART + 5).unwrap(), 13);
+
+    // Complete says InvalidPart, but ListParts shows every part as sent: Complete again
     mock.fault(
-        Op::UploadPart,
-        Some(1),
-        Fault::WaitThen {
-            arrived: None,
-            gate: gate.clone(),
-            then: None,
+        Op::CompleteMultipartUpload,
+        None,
+        Fault::Reply {
+            status: 400,
+            headers: Vec::new(),
+            body: "<Error><Code>InvalidPart</Code><Message>One or more parts could not be found</Message></Error>".into(),
         },
         1,
     );
-    let bytes = data(usize::try_from(PART).unwrap(), 12);
     let mut writer = uploader
-        .writer(writer_job(&mock, "cancelled", Overwrite::Always))
+        .writer(writer_job(&mock, "listed", Overwrite::Always))
         .unwrap();
     writer.write_all(&bytes).await.unwrap();
-    // one more byte sends the full part, then waits for a buffer; the caller gives up on it
-    assert!(writer.write(b"!").now_or_never().is_none());
-    assert_eq!(writer.written(), PART);
-    gate.add_permits(1);
-    let report = writer.finish().await.unwrap();
-    uploaded(&report);
-    assert!(matches!(report.method, UploadMethod::Multipart { .. }));
-    assert_eq!(mock.object("/bucket/cancelled").unwrap().data, bytes);
-    assert_eq!(mock.requests_of(Op::UploadPart).len(), 1);
-    assert_eq!(uploader.counters().buffered_bytes, 0);
+    uploaded(&writer.finish().await.unwrap());
+    assert_eq!(mock.object("/bucket/listed").unwrap().data, bytes);
+    assert_eq!(mock.requests_of(Op::ListParts).len(), 1);
+    assert_eq!(mock.requests_of(Op::CompleteMultipartUpload).len(), 2);
+    assert_eq!(mock.requests_of(Op::UploadPart).len(), 2);
+
+    // part 2's reply names another ETag, so it would need sending again: abort
+    mock.fault(Op::UploadPart, Some(2), Fault::WrongETag, 1);
+    let mut writer = uploader
+        .writer(writer_job(&mock, "stale", Overwrite::Always))
+        .unwrap();
+    writer.write_all(&bytes).await.unwrap();
+    let error = format!("{:#}", writer.finish().await.unwrap_err());
+    assert!(error.contains("need sending again"), "{error}");
+    assert_no_upload_id(&error);
+    assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
+    assert_eq!(mock.open_uploads(), 0);
+    assert!(mock.object("/bucket/stale").is_none());
 }

@@ -387,3 +387,23 @@ async fn dropping_a_growing_upload_aborts_its_multipart_upload() {
     assert!(mock.object("/bucket/dropped").is_none());
     drop(producer);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fifo_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe");
+    let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo reads a valid NUL-terminated path
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let (_progress, follow) = watch::channel(GrowingLen::Committed(0));
+    // no writer ever opens the FIFO, so a blocking open would never return
+    let error = tokio::task::spawn_blocking(move || GrowingFile::open(&fifo, follow).unwrap_err());
+    let error = tokio::time::timeout(Duration::from_secs(10), error)
+        .await
+        .expect("opening a FIFO did not block")
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("not a regular file"),
+        "{error:#}"
+    );
+}

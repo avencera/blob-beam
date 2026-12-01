@@ -1997,9 +1997,15 @@ impl Session {
         let (mut inflight, mut replies) = Inflight::new(parts);
         inflight.submit(self, upload, specs);
         inflight.seal();
-        let interval = self.uploader.inner.config.checkpoint_interval;
-        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // only a journal has anything to flush (and only a journaled upload checked that the
+        // interval is positive)
+        let mut ticker = self.ledger.is_some().then(|| {
+            let interval = self.uploader.inner.config.checkpoint_interval;
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        });
 
         while inflight.expected > 0 {
             if signal.is_stopped() {
@@ -2014,7 +2020,7 @@ impl Session {
                         break;
                     }
                 }
-                _ = ticker.tick() => {
+                Some(_) = tick(ticker.as_mut()) => {
                     if let Err(error) = self.journal_flush().await {
                         signal.stop_only();
                         inflight.fail(error);
@@ -2432,11 +2438,6 @@ impl Session {
         acks: Vec<PartAck>,
         ctx: &MultipartCtx<'_>,
     ) -> Result<Option<Vec<PartAck>>> {
-        let Some(parts) = ctx.parts else {
-            bail!(
-                "CompleteMultipartUpload answered InvalidPart, and a streamed part is gone once sent, so it cannot be sent again"
-            );
-        };
         let Some(listed) = self.list_parts(upload, ctx.signal).await? else {
             return Ok(None);
         };
@@ -2459,6 +2460,14 @@ impl Session {
             target: self.urls.object.clone(),
             resend: count,
         });
+        if resend.is_empty() {
+            return Ok(Some(good));
+        }
+        let Some(parts) = ctx.parts else {
+            bail!(
+                "CompleteMultipartUpload answered InvalidPart and ListParts shows {count} parts that need sending again, but a streamed part is gone once sent"
+            );
+        };
         self.stats.resent.fetch_add(count, Ordering::Relaxed);
         match self
             .send_parts_via_queue(upload, plan, resend, parts, ctx.signal)
@@ -2802,4 +2811,12 @@ fn verify_complete_acks(plan: &PartPlan, acks: &[PartAck]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The next tick of `ticker`, or never without one
+async fn tick(ticker: Option<&mut tokio::time::Interval>) -> Option<tokio::time::Instant> {
+    match ticker {
+        Some(ticker) => Some(ticker.tick().await),
+        None => std::future::pending().await,
+    }
 }

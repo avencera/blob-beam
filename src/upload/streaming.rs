@@ -15,6 +15,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::s3proto::PartNumber;
+use crate::upload::UploadReport;
 use crate::upload::digest::ContentDigest;
 use crate::upload::limits::{MAX_PARTS, Overwrite, PartSize, Provider, format_bytes};
 use crate::upload::metadata::ObjectMetadata;
@@ -22,7 +23,6 @@ use crate::upload::pool::{BufferPool, PoolBuffer};
 use crate::upload::scheduler::FailureSignal;
 use crate::upload::session::WriterMsg;
 use crate::upload::target::S3ObjectTarget;
-use crate::upload::{UploadLeftOpen, UploadReport};
 
 const MIB: u64 = 1 << 20;
 
@@ -175,11 +175,32 @@ pub struct WriterJob {
     pub part_size: StreamPartSize,
 }
 
+/// Why [`UploadWriter::abort`] stopped a stream
+#[derive(Debug)]
+struct Abandoned;
+
+impl fmt::Display for Abandoned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the stream was abandoned by its writer")
+    }
+}
+
+impl std::error::Error for Abandoned {}
+
 /// The partly filled part a writer holds between writes
 struct Filling {
     buffer: PoolBuffer,
     slot: OwnedSemaphorePermit,
     filled: usize,
+}
+
+impl Filling {
+    /// The buffer with `byte` as its first byte
+    fn starting_with(mut self, byte: u8) -> Self {
+        self.buffer.as_mut_slice()[0] = byte;
+        self.filled = 1;
+        self
+    }
 }
 
 type Acquiring = Pin<Box<dyn Future<Output = Result<Filling>> + Send>>;
@@ -327,6 +348,10 @@ pub struct UploadWriter {
     parts: mpsc::UnboundedSender<WriterMsg>,
     done: oneshot::Receiver<Result<UploadReport>>,
     filling: Option<Filling>,
+    /// The first byte of the next part, taken with the write that sent the full part before
+    /// it, so no write sends a part and then waits without taking a byte (which a cancelled
+    /// write would leave as a sent part with nothing after it)
+    staged: Option<u8>,
     acquiring: Option<Acquiring>,
     /// Bytes accepted so far
     written: u64,
@@ -362,6 +387,7 @@ impl UploadWriter {
             parts,
             done,
             filling: None,
+            staged: None,
             acquiring: None,
             written: 0,
             sent_parts: 0,
@@ -383,11 +409,28 @@ impl UploadWriter {
         self.written
     }
 
+    /// Resolves once the writer has failed (a part failed for good, the stream outgrew its
+    /// parts, or it was abandoned), and never for a healthy writer; lets a caller that waits
+    /// on its own input notice the failure without writing
+    pub async fn stopped(&self) {
+        self.link.stopped.wait_stopped().await;
+    }
+
     /// Sends what is buffered as the last part, then completes the upload (or sends the whole
     /// stream as one `PutObject` when it fits one part), and reports the outcome; after a
     /// failure, returns that failure once the upload is aborted
     pub async fn finish(mut self) -> Result<UploadReport> {
         self.acquiring = None;
+        if let Some(byte) = self.staged.take()
+            && !self.link.is_stopped()
+        {
+            match self.acquire().await {
+                Ok(filling) => self.filling = Some(filling.starting_with(byte)),
+                Err(error) => {
+                    self.fail(error);
+                }
+            }
+        }
         if !self.link.is_stopped() {
             let tail = self
                 .filling
@@ -408,14 +451,16 @@ impl UploadWriter {
     }
 
     /// Abandons the stream: nothing is committed, and the multipart upload (if one was
-    /// created) is aborted before this returns. Fails with the writer's earlier failure if it
-    /// had one, or with [`crate::upload::UploadLeftOpen`] if the abort itself failed
+    /// created) is aborted before this returns. Fails with the writer's own failure if it had
+    /// one, even one that raced this call (such as a `CreateMultipartUpload` whose reply was
+    /// lost, which may have left an upload this run could not name), or with
+    /// [`crate::upload::UploadLeftOpen`] if the abort itself failed
     pub async fn abort(mut self) -> Result<()> {
         self.acquiring = None;
         self.filling = None;
-        let failed_before = self.link.is_stopped();
-        if !failed_before {
-            let reason = eyre!("the stream was abandoned by its writer");
+        self.staged = None;
+        if !self.link.is_stopped() {
+            let reason = eyre::Report::new(Abandoned);
             self.link.fail(&reason);
             let _ = self.parts.send(WriterMsg::Fail(reason));
         }
@@ -424,15 +469,16 @@ impl UploadWriter {
         })?;
         match ended {
             Ok(_) => bail!("the stream was completed before it could be abandoned"),
-            Err(error) if failed_before || error.downcast_ref::<UploadLeftOpen>().is_some() => {
-                Err(error)
-            }
-            Err(_) => Ok(()),
+            // only the abandonment itself, cleanly aborted, is a successful abort; an earlier
+            // failure, one that raced it (a Create whose reply was lost), or a failed abort
+            // (`UploadLeftOpen`, which carries its cause as text) is returned
+            Err(error) if error.chain().any(<dyn std::error::Error>::is::<Abandoned>) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
     /// The failure that ended this writer, as a write error
-    fn failed(&self) -> Option<io::Error> {
+    fn failure_error(&self) -> Option<io::Error> {
         if !self.link.is_stopped() {
             return None;
         }
@@ -447,7 +493,7 @@ impl UploadWriter {
     fn fail(&mut self, error: eyre::Report) -> io::Error {
         self.link.fail(&error);
         let _ = self.parts.send(WriterMsg::Fail(error));
-        self.failed()
+        self.failure_error()
             .unwrap_or_else(|| io::Error::other("the upload failed"))
     }
 
@@ -465,7 +511,7 @@ impl UploadWriter {
         };
         if self.parts.send(message).is_err() {
             return Err(self
-                .failed()
+                .failure_error()
                 .unwrap_or_else(|| io::Error::other("the upload task ended")));
         }
         Ok(())
@@ -511,7 +557,7 @@ impl AsyncWrite for UploadWriter {
         }
         let part_size = usize::try_from(this.layout.part_size).expect("a part fits in memory");
         loop {
-            if let Some(error) = this.failed() {
+            if let Some(error) = this.failure_error() {
                 return Poll::Ready(Err(error));
             }
             if let Some(filling) = &mut this.filling {
@@ -531,12 +577,19 @@ impl AsyncWrite for UploadWriter {
                     this.written += take as u64;
                     return Poll::Ready(Ok(take));
                 }
-                // full, and more bytes are coming, so it is not the last part
+                // full, and more bytes are coming, so it is not the last part: send it and take
+                // the next part's first byte in the same write
+                if this.written == this.layout.max_len {
+                    let error = this.layout.too_long();
+                    return Poll::Ready(Err(this.fail(error)));
+                }
                 let full = this.filling.take().expect("checked above");
                 if let Err(error) = this.dispatch(full) {
                     return Poll::Ready(Err(error));
                 }
-                continue;
+                this.staged = Some(buf[0]);
+                this.written += 1;
+                return Poll::Ready(Ok(1));
             }
             if this.written == this.layout.max_len {
                 let error = this.layout.too_long();
@@ -550,7 +603,10 @@ impl AsyncWrite for UploadWriter {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(filling)) => {
                     this.acquiring = None;
-                    this.filling = Some(filling);
+                    this.filling = Some(match this.staged.take() {
+                        Some(byte) => filling.starting_with(byte),
+                        None => filling,
+                    });
                 }
                 Poll::Ready(Err(error)) => {
                     this.acquiring = None;
@@ -561,7 +617,7 @@ impl AsyncWrite for UploadWriter {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.failed() {
+        match self.failure_error() {
             Some(error) => Poll::Ready(Err(error)),
             None => Poll::Ready(Ok(())),
         }

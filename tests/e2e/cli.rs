@@ -826,27 +826,55 @@ async fn put_tree_uploads_skips_by_size_honors_if_absent_and_refuses_symlinks() 
     }
 }
 
-/// Runs the binary with `stdin` piped in and closed after it
+/// How long a `put -` run may take before it is killed and the test fails
+const STDIN_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Runs the binary with `stdin` piped in, then closed (or, with `keep_open`, held open until
+/// the binary exits); kills it and fails the test if it outlives [`STDIN_DEADLINE`]
 async fn run_with_stdin(
     args: Vec<String>,
     env: Vec<(&'static str, String)>,
     stdin: Vec<u8>,
+    keep_open: bool,
 ) -> Output {
     tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::sync::mpsc;
+
         let mut child = command(&args, &env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
         let mut pipe = child.stdin.take().unwrap();
+        let (exited, wait_exit) = mpsc::channel::<()>();
         let feeder = std::thread::spawn(move || {
-            use std::io::Write;
             // the binary may refuse its arguments before reading, closing the pipe early
             let _ = pipe.write_all(&stdin);
+            if keep_open {
+                let _ = wait_exit.recv();
+            }
+        });
+        let (done, wait_done) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let late = wait_done.recv_timeout(STDIN_DEADLINE).is_err();
+            if late {
+                // SAFETY: kill only sends a signal to the child this test spawned
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            late
         });
         let output = child.wait_with_output().unwrap();
+        let _ = done.send(());
+        let _ = exited.send(());
         feeder.join().unwrap();
+        assert!(
+            !watchdog.join().unwrap(),
+            "put - was still running after {STDIN_DEADLINE:?}: {}",
+            text(&output)
+        );
         output
     })
     .await
@@ -877,7 +905,7 @@ async fn put_stdin_streams_with_json() {
     // BLAKE3 parts are a power of two: 8 MiB within the 16 MiB budget
     let memory = args.iter().position(|arg| arg == "--memory").unwrap();
     args[memory + 1] = "16MiB".into();
-    let output = run_with_stdin(args.clone(), upload_env(), body.clone()).await;
+    let output = run_with_stdin(args.clone(), upload_env(), body.clone(), false).await;
     assert!(output.status.success(), "{}", text(&output));
     assert!(output.stderr.is_empty(), "{}", text(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -902,7 +930,7 @@ async fn put_stdin_streams_with_json() {
     // a short stream is one PUT; nothing is journaled for either
     let mut args = put_args(&mock, &state, Path::new("-"), "short");
     args.extend(["-q", "--json"].map(String::from));
-    let output = run_with_stdin(args, upload_env(), b"hello from stdin".to_vec()).await;
+    let output = run_with_stdin(args, upload_env(), b"hello from stdin".to_vec(), false).await;
     assert!(output.status.success(), "{}", text(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["method"]["kind"], "single");
@@ -910,7 +938,7 @@ async fn put_stdin_streams_with_json() {
         mock.object("/bucket/short").unwrap().data,
         &b"hello from stdin"[..]
     );
-    assert_eq!(journaled_parts(&state), 0);
+    assert!(journals(&state).is_empty(), "a stream keeps no journal");
     assert_eq!(mock.open_uploads(), 0);
 }
 
@@ -924,7 +952,7 @@ async fn put_stdin_refuses_what_a_stream_cannot_do() {
 
     let mut args = put_args(&mock, &state, Path::new("-"), "meta");
     args.push("--blake3-meta".into());
-    let output = run_with_stdin(args, upload_env(), b"bytes".to_vec()).await;
+    let output = run_with_stdin(args, upload_env(), b"bytes".to_vec(), false).await;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -939,4 +967,32 @@ async fn put_stdin_refuses_what_a_stream_cannot_do() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--size-hint is for `put -`"), "{stderr}");
     assert!(mock.requests().is_empty(), "nothing was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_stdin_fails_at_once_when_the_upload_fails_while_stdin_stays_open() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    mock.fault(
+        Op::UploadPart,
+        None,
+        S3Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>".into(),
+        },
+        10,
+    );
+    // one part and a byte, so part 1 goes out; then stdin goes quiet without closing
+    let body = data((5 << 20) + 1, 62);
+    let args = put_args(&mock, &state, Path::new("-"), "quiet");
+    let output = run_with_stdin(args, upload_env(), body, true).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("AccessDenied"), "{stderr}");
+    assert!(!stderr.contains("mock-upload-"), "{stderr}");
+    assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
+    assert_eq!(mock.open_uploads(), 0);
+    assert!(mock.object("/bucket/quiet").is_none());
 }

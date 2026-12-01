@@ -758,16 +758,72 @@ async fn put_stdin(
             None => StreamPartSize::Default,
         },
     })?;
-    let mut stdin = tokio::io::stdin();
-    if let Err(error) = tokio::io::copy(&mut stdin, &mut writer).await {
-        // a failed writer reports its own failure; a failed read of stdin must not commit
-        // what arrived before it
-        return Err(match writer.abort().await {
-            Err(failure) => failure,
-            Ok(()) => eyre!(error).wrap_err("reading stdin failed, so the upload was aborted"),
-        });
+    use tokio::io::AsyncWriteExt;
+
+    let mut chunks = read_stdin()?;
+    loop {
+        // an idle stdin must not hide a failed upload, so wait on both
+        let chunk = tokio::select! {
+            biased;
+            () = writer.stopped() => break,
+            chunk = chunks.recv() => chunk,
+        };
+        match chunk {
+            None => break,
+            // a failed write leaves its failure for finish() to return
+            Some(Ok(bytes)) => {
+                if writer.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+            // a failed read of stdin must not commit what arrived before it
+            Some(Err(error)) => {
+                return Err(match writer.abort().await {
+                    Err(failure) => failure,
+                    Ok(()) => {
+                        eyre!(error).wrap_err("reading stdin failed, so the upload was aborted")
+                    }
+                });
+            }
+        }
     }
     writer.finish().await
+}
+
+/// Reads stdin on a thread of its own, in chunks of at most 1 MiB, two ahead at most; the
+/// channel closes at end of input
+///
+/// A plain thread rather than Tokio's blocking pool, whose reads cannot be cancelled and so
+/// would hold up the runtime's shutdown after an upload failed while stdin stayed open; the
+/// process exits with the thread still blocked
+fn read_stdin() -> Result<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    use std::io::{ErrorKind, Read};
+
+    const CHUNK: usize = 1 << 20;
+    let (chunks, received) = tokio::sync::mpsc::channel(2);
+    std::thread::Builder::new()
+        .name("blob-beam-stdin".into())
+        .spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                let mut chunk = vec![0; CHUNK];
+                let read = match stdin.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(read) => read,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        let _ = chunks.blocking_send(Err(error));
+                        return;
+                    }
+                };
+                chunk.truncate(read);
+                if chunks.blocking_send(Ok(chunk)).is_err() {
+                    return;
+                }
+            }
+        })
+        .wrap_err("starting the stdin reader")?;
+    Ok(received)
 }
 
 /// A short stand-in for an upload ID, enough to tell uploads apart without the capability
