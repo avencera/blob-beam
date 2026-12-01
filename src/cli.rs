@@ -28,6 +28,7 @@ use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
 use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -337,9 +338,13 @@ impl EngineArgs {
             self.concurrency
                 .max(NonZeroUsize::new(32).expect("non-zero"))
         });
+        let transport = Transport::new(TransportConfig {
+            connections,
+            stall_timeout: self.stall_timeout.0,
+            http2: self.http2,
+        })?;
         let config = FetchConfig {
             concurrency: self.concurrency,
-            connections,
             chunk_size: NonZeroU64::new(self.chunk_size.0)
                 .ok_or_else(|| eyre!("--chunk-size must be positive"))?,
             min_parallel_size: self.min_parallel_size.0,
@@ -347,8 +352,6 @@ impl EngineArgs {
                 max_retries: self.max_retries,
                 ..RetryPolicy::default()
             },
-            stall_timeout: self.stall_timeout.0,
-            http2: self.http2,
             drop_page_cache: self.drop_page_cache,
             ..FetchConfig::default()
         };
@@ -357,7 +360,7 @@ impl EngineArgs {
         } else {
             Arc::new(move |event| eprintln!("{program}: {event}"))
         };
-        Fetcher::new(config, events)
+        Ok(Fetcher::with_transport(transport, config, events))
     }
 }
 

@@ -2,17 +2,30 @@
 //! per-read stall timeout instead of a whole-request timeout, and manual redirects that drop
 //! auth when they leave the original origin, never downgrade to `http`, and never carry a
 //! signed query to another origin
+//!
+//! Writes take a separate path that never follows redirects and watches body progress; see
+//! [`crate::transport::Transport::send_write`]
 
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
-use http::header::{ACCEPT_ENCODING, AUTHORIZATION, LOCATION, RETRY_AFTER};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, LOCATION, RETRY_AFTER, TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http_body::{Frame, SizeHint};
+use tokio::time::Instant;
 
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
-use crate::sigv4::AmzDate;
+use crate::sigv4::{AmzDate, PayloadHash};
 use crate::source::{Auth, RemoteObject, StoredCoding};
+use crate::transport::{SendProgress, TransportConfig, WriteRequest, WriteResponse};
 use crate::types::RedactedUrl;
 
 /// Redirect hops followed before giving up
@@ -26,20 +39,13 @@ const CROSS_ORIGIN_STRIP: [&str; 4] = [
     "x-amz-content-sha256",
 ];
 
-/// Client construction settings
-#[derive(Clone, Copy, Debug)]
-pub struct ClientOptions {
-    /// Allow HTTP/2 through ALPN instead of forcing HTTP/1.1 (needs the `http2` feature)
-    pub http2: bool,
-    /// Upper bound on concurrent connections, used to size the idle pool
-    pub max_connections: usize,
-    /// The longest wait for response headers or for any single body read
-    pub stall_timeout: Duration,
-}
+/// The largest slice of a write body handed to the connection at once; small enough that
+/// progress (and so the stall timer) moves several times per socket buffer
+const WRITE_SLICE: usize = 64 * 1024;
 
-/// The shared HTTP client
+/// The shared HTTP client, owned by a [`crate::transport::Transport`]
 #[derive(Clone, Debug)]
-pub struct HttpClient {
+pub(crate) struct HttpClient {
     client: reqwest::Client,
     stall_timeout: Duration,
 }
@@ -78,15 +84,15 @@ pub(crate) fn describe_reqwest(err: reqwest::Error) -> String {
 }
 
 impl HttpClient {
-    /// Builds the client
-    pub fn new(options: ClientOptions) -> Result<Self> {
+    /// Builds the client for `options`
+    pub(crate) fn new(options: &TransportConfig) -> Result<Self> {
         let builder = reqwest::Client::builder()
             .no_gzip()
             .no_brotli()
             .no_deflate()
             .no_zstd()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(options.max_connections.max(32))
+            .pool_max_idle_per_host(options.connections.get().max(32))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
@@ -104,11 +110,6 @@ impl HttpClient {
             client: builder.build().wrap_err("building the HTTP client")?,
             stall_timeout: options.stall_timeout,
         })
-    }
-
-    /// The per-read stall timeout
-    pub fn stall_timeout(&self) -> Duration {
-        self.stall_timeout
     }
 
     /// Sends `method` to `target` with `headers`, following up to [`MAX_REDIRECTS`] redirects
@@ -132,8 +133,23 @@ impl HttpClient {
                 hop_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
             }
             if same_origin {
-                apply_auth(&target.auth, &method, &url, &mut hop_headers)
-                    .map_err(AttemptError::Fatal)?;
+                // a read signs host and its x-amz-* headers only: If-Match on a ranged GET
+                // guards against a changed object and, like Range, is not what the request asks
+                // the store to do
+                let mut signed: HeaderMap = hop_headers
+                    .iter()
+                    .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                apply_auth(
+                    &target.auth,
+                    &method,
+                    &url,
+                    &mut signed,
+                    PayloadHash::Unsigned,
+                )
+                .map_err(AttemptError::Fatal)?;
+                hop_headers.extend(signed);
             } else {
                 for name in CROSS_ORIGIN_STRIP {
                     hop_headers.remove(name);
@@ -195,6 +211,98 @@ impl HttpClient {
         )))
     }
 
+    /// Sends one write without following redirects; see
+    /// [`crate::transport::Transport::send_write`] for the contract
+    pub(crate) async fn send_write(
+        &self,
+        request: WriteRequest<'_>,
+    ) -> Result<WriteResponse, AttemptError> {
+        let WriteRequest {
+            method,
+            url,
+            auth,
+            mut headers,
+            body,
+            progress,
+            response_limit,
+        } = request;
+        let method = method.as_method();
+        let len = body.len();
+        headers.remove(TRANSFER_ENCODING);
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        apply_auth(auth, &method, url, &mut headers, body.payload())
+            .map_err(AttemptError::Fatal)?;
+        let watch = Arc::new(BodyWatch::new(len));
+        let counting = CountingBody {
+            bytes: body.into_bytes(),
+            watch: watch.clone(),
+            progress,
+        };
+        let send = self
+            .client
+            .request(method.clone(), url.expose().clone())
+            .headers(headers)
+            .body(reqwest::Body::wrap(counting))
+            .send();
+        tokio::pin!(send);
+        let response = loop {
+            tokio::select! {
+                result = &mut send => break result,
+                () = tokio::time::sleep_until(watch.deadline(self.stall_timeout)) => {
+                    if Instant::now() < watch.deadline(self.stall_timeout) {
+                        continue;
+                    }
+                    let sent = watch.sent();
+                    return Err(AttemptError::transient(if sent < len {
+                        format!(
+                            "{method} {url}: request body stalled, no bytes accepted for {:?} after {sent} of {len} bytes",
+                            self.stall_timeout
+                        )
+                    } else {
+                        format!(
+                            "{method} {url}: no response headers within {:?} of sending the {len}-byte body",
+                            self.stall_timeout
+                        )
+                    }));
+                }
+            }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                let fatal = err.is_builder();
+                let reason = format!("{method} {url} failed: {}", describe_reqwest(err));
+                return Err(if fatal {
+                    AttemptError::Fatal(eyre!(reason))
+                } else {
+                    AttemptError::transient(reason)
+                });
+            }
+        };
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(AttemptError::fatal(eyre!(
+                "{method} {url} returned {status}; writes never follow redirects"
+            )));
+        }
+        let headers = response.headers().clone();
+        let body = self
+            .read_body(
+                Response {
+                    inner: response,
+                    url: url.clone(),
+                },
+                response_limit,
+            )
+            .await?;
+        Ok(WriteResponse {
+            status,
+            headers,
+            body,
+            url: url.clone(),
+        })
+    }
+
     /// Reads the next body chunk, failing transiently if none arrives within the stall timeout
     pub(crate) async fn next_chunk(
         &self,
@@ -234,6 +342,79 @@ impl HttpClient {
     }
 }
 
+/// When a write body last moved: the stall timer runs from the last slice handed to the
+/// connection while bytes remain, then from the final slice while waiting for headers
+struct BodyWatch {
+    started: Instant,
+    len: u64,
+    sent: AtomicU64,
+    /// Nanoseconds after `started` of the latest progress
+    last_progress: AtomicU64,
+}
+
+impl BodyWatch {
+    fn new(len: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            len,
+            sent: AtomicU64::new(0),
+            last_progress: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, bytes: usize) {
+        let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_progress.store(elapsed, Ordering::Release);
+        self.sent.fetch_add(bytes as u64, Ordering::AcqRel);
+    }
+
+    fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Acquire).min(self.len)
+    }
+
+    fn deadline(&self, timeout: Duration) -> Instant {
+        self.started + Duration::from_nanos(self.last_progress.load(Ordering::Acquire)) + timeout
+    }
+}
+
+/// A write body cut into [`WRITE_SLICE`] slices of one shared buffer (no copies) with an exact
+/// length, recording progress as hyper pulls each slice; hyper only pulls when its write
+/// buffer has room, so a peer that stops reading stops the progress
+struct CountingBody {
+    bytes: Bytes,
+    watch: Arc<BodyWatch>,
+    progress: Option<SendProgress>,
+}
+
+impl http_body::Body for CountingBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        if this.bytes.is_empty() {
+            return Poll::Ready(None);
+        }
+        let slice = this.bytes.split_to(this.bytes.len().min(WRITE_SLICE));
+        this.watch.record(slice.len());
+        if let Some(progress) = &this.progress {
+            progress(slice.len() as u64);
+        }
+        Poll::Ready(Some(Ok(Frame::data(slice))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.bytes.len() as u64)
+    }
+}
+
 /// Refuses a redirect from `from` to `to` that would downgrade `https` to `http`, or that would
 /// take signature parameters to another origin when the original request carried credentials
 /// (a signed query or auth headers), since that hands a still-valid signature to a third party
@@ -259,10 +440,17 @@ fn apply_auth(
     method: &Method,
     url: &RedactedUrl,
     headers: &mut HeaderMap,
+    payload: PayloadHash,
 ) -> Result<()> {
     match auth {
         Auth::None => Ok(()),
-        Auth::SigV4(signer) => signer.sign(method.as_str(), url.expose(), headers, &AmzDate::now()),
+        Auth::SigV4(signer) => signer.sign_request(
+            method.as_str(),
+            url.expose(),
+            headers,
+            payload,
+            &AmzDate::now(),
+        ),
         Auth::Bearer(token) => {
             let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
                 .map_err(|_| eyre!("bearer token has characters not allowed in a header"))?;
@@ -282,20 +470,33 @@ pub(crate) async fn status_error(
 ) -> AttemptError {
     let status = response.status();
     let url = response.url.clone();
-    let retry_after = response
-        .header(RETRY_AFTER.as_str())
-        .and_then(|value| parse_retry_after(value, SystemTime::now()));
-    let region = response.header("x-amz-bucket-region").map(str::to_string);
+    let headers = response.inner.headers().clone();
     // a HEAD response has an empty body, so this returns at once
     let body = client
         .read_body(response, 16 * 1024)
         .await
         .unwrap_or_default();
+    failure(status, &url, &headers, &body, context, SystemTime::now())
+}
+
+/// Classifies a failed response from its status, headers and (already read) body: `408`, `429`
+/// and `5xx` are transient with any `Retry-After`, the rest fatal, and the message names the
+/// redacted URL, the filtered S3 error detail and the bucket's region when S3 sends it
+pub(crate) fn failure(
+    status: StatusCode,
+    url: &RedactedUrl,
+    headers: &HeaderMap,
+    body: &[u8],
+    context: &str,
+    now: SystemTime,
+) -> AttemptError {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let retry_after = header(RETRY_AFTER.as_str()).and_then(|value| parse_retry_after(value, now));
     let mut message = format!("{context}: {url} returned {status}");
-    if let Some(detail) = error_detail(&body) {
+    if let Some(detail) = error_detail(body) {
         message.push_str(&format!(" ({detail})"));
     }
-    if let Some(region) = region {
+    if let Some(region) = header("x-amz-bucket-region") {
         message.push_str(&format!(
             "; the bucket is in region {region}, pass --region {region}"
         ));

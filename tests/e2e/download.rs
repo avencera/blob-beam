@@ -9,7 +9,7 @@ use blob_beam::state::ResumeState;
 use blob_beam::types::{Blake3Hex, ExpectedDigest, Sha256Hex};
 
 use crate::server::{Fault, Logged, TestServer};
-use crate::support::{CHUNK, config, data, fetcher, job, part_paths};
+use crate::support::{CHUNK, config, data, fetcher, fetcher_on, job, part_paths, transport_config};
 
 const OBJ: &str = "/bucket/data.bin";
 const ETAG: &str = "\"v1\"";
@@ -290,9 +290,9 @@ async fn mid_chunk_drop_and_retry_after_resume_sub_ranges() {
     );
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("d.bin");
-    let mut cfg = config();
-    cfg.stall_timeout = Duration::from_millis(300);
-    let (fetcher, events) = fetcher(cfg);
+    let mut transport = transport_config();
+    transport.stall_timeout = Duration::from_millis(300);
+    let (fetcher, events) = fetcher_on(transport, config());
 
     let started = Instant::now();
     let report = fetcher

@@ -21,7 +21,7 @@ cargo install --git https://github.com/avencera/blob-beam --features http2   # o
 | Feature | Default | What it adds |
 |---|---|---|
 | `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
-| `http2` | off | `--http2` / `FetchConfig::http2`, through reqwest's `http2` |
+| `http2` | off | `--http2` / `TransportConfig::http2`, through reqwest's `http2` |
 
 `http2` is opt-in because turning on reqwest's `http2` unifies into every crate of a downstream
 workspace, whose HTTPS clients would then negotiate h2 through ALPN.
@@ -55,11 +55,32 @@ let job = DownloadJob {
 let report = fetcher.download(&job).await?;
 ```
 
+`Fetcher::new` builds its own transport with `TransportConfig::default()`. To set the
+connection budget, stall timeout or HTTP/2, or to share one budget between several engines,
+build a `Transport` and pass it in:
+
+```rust
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
+
+let transport = Transport::new(TransportConfig {
+    connections: NonZeroUsize::new(64).unwrap(),
+    stall_timeout: Duration::from_secs(30),
+    http2: false,
+})?;
+let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
+```
+
 | Module | Use |
 |---|---|
+| `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
-| `sigv4` | `S3Signer` and `load_credentials` (environment, then `~/.aws/credentials`) |
+| `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
+| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload` and `ListParts` reply parsers |
+| `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
 | `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
 | `bulk` | `run_bulk`: many files under one connection budget, then part joins |
 | `manifest` | `Manifest::load` / `Manifest::plan`: a JSON file list into a `BulkPlan` |
@@ -168,6 +189,29 @@ S3 and GCS error bodies contribute only their `<Code>`, and only when it is
 `[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature
 (no `://`, `?`, `Signature=`, `X-Amz-` or `X-Goog-`). The CLI takes source URLs and signed
 queries as plain strings and parses them itself, so a malformed one is never echoed back.
+
+## Write requests
+
+`Transport::send_write` sends one `PUT`, `POST` or `DELETE` under a permit from the shared
+request budget. It is the building block for S3 uploads, and it differs from the download path:
+
+- It never follows a redirect. Any `3xx` is a fatal error naming the redacted URL.
+- The body is one `Bytes` buffer, sent with its exact `Content-Length` in 64 KiB slices of that
+  buffer (no copies). `WriteBody::unsigned` sends it as `UNSIGNED-PAYLOAD`; `WriteBody::sha256`
+  puts its SHA-256 in the signature, for buckets that require signed payloads.
+- The attempt fails as transient when no slice is taken for `--stall-timeout`, or when no
+  response headers arrive within `--stall-timeout` of the last slice.
+- The progress callback counts bytes handed to the connection. That is bytes sent, not bytes
+  the server accepted.
+- SigV4 signs `host`, every `x-amz-*` header (metadata, checksums, checksum type) and
+  `If-Match`/`If-None-Match`. Downloads sign only `host` and their `x-amz-*` headers.
+- Any other status comes back as a `WriteResponse`. `s3_error()` parses the S3 error code and
+  request ID, and `into_error()` classifies it as downloads do: `408`, `429` and `5xx` are
+  transient, honoring `Retry-After`.
+
+`s3proto` parses the replies into typed values. A `CompleteMultipartUpload` that answers
+`200 OK` and then an `<Error>` document (after whitespace) parses as an error, and
+`InternalError`, `SlowDown`, `ServiceUnavailable` and `RequestTimeout` count as transient.
 
 ## Single files
 
@@ -313,8 +357,9 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 just check   # fmt, clippy and tests for default, --no-default-features and --all-features
 ```
 
-The tests are unit tests plus an in-process HTTP/1.1 server suite (`tests/e2e/`). The suite
-covers:
+The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
+server and a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and
+CRC-64/NVME checked from the wire). The suite covers:
 
 - parallel work-stealing ranges with exact bytes and digests
 - interrupted runs resuming only unfinished chunks, stale-`ETag` restarts, and source
@@ -333,6 +378,14 @@ covers:
 - `pull-stage` round trips, reruns, and refusals: bad signature, traversal, digest mismatches
 - `manifest` (including joins sharing a part, and `data` next to `data.part`), and paginated
   `sync`, looping continuation tokens, early stop and `--keys-file`
+- signed `PutObject` and multipart round trips through the write path: metadata, checksums and
+  `If-None-Match` in the signature, paginated `ListParts`, a full-object CRC-64/NVME combined
+  from parts, and a `200` `Complete` carrying an `<Error>`
+- write faults: a connection dropped mid-body, a stalled body, late response headers,
+  `503 SlowDown`, and refused redirects
+- SigV4 for a `PUT` with metadata and a checksum against botocore
+  (`tests/fixtures/sigv4-put-vector.py`), and CRC-64/NVME against the catalogue check value
+  and a bitwise reference
 
 `tests/fixtures/` holds a test-only RSA key and the query `pull.sh`'s openssl pipeline signs
 with it.

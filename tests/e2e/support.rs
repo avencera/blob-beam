@@ -8,6 +8,7 @@ use std::time::Duration;
 use blob_beam::engine::{DownloadJob, FetchConfig, Fetcher, Verification};
 use blob_beam::retry::RetryPolicy;
 use blob_beam::source::RemoteObject;
+use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::types::RedactedUrl;
 
 pub const CHUNK: u64 = 64 * 1024;
@@ -27,11 +28,19 @@ pub fn data(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// A small request budget and a short stall timeout
+pub fn transport_config() -> TransportConfig {
+    TransportConfig {
+        connections: NonZeroUsize::new(8).unwrap(),
+        stall_timeout: Duration::from_secs(5),
+        http2: false,
+    }
+}
+
 /// Small chunks, fast retries and checkpoints, so tests exercise many ranges quickly
 pub fn config() -> FetchConfig {
     FetchConfig {
         concurrency: NonZeroUsize::new(4).unwrap(),
-        connections: NonZeroUsize::new(8).unwrap(),
         chunk_size: NonZeroU64::new(CHUNK).unwrap(),
         min_parallel_size: 16 * 1024,
         retry: RetryPolicy {
@@ -39,22 +48,29 @@ pub fn config() -> FetchConfig {
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
         },
-        stall_timeout: Duration::from_secs(5),
         write_buffer: NonZeroUsize::new(16 * 1024).unwrap(),
         checkpoint_interval: Duration::from_millis(20),
         ..FetchConfig::default()
     }
 }
 
-/// A fetcher whose events are captured as display strings
+/// A fetcher on [`transport_config`] whose events are captured as display strings
 pub fn fetcher(config: FetchConfig) -> (Fetcher, Arc<Mutex<Vec<String>>>) {
+    fetcher_on(transport_config(), config)
+}
+
+/// A fetcher on its own transport built from `transport`
+pub fn fetcher_on(
+    transport: TransportConfig,
+    config: FetchConfig,
+) -> (Fetcher, Arc<Mutex<Vec<String>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let fetcher = Fetcher::new(
+    let fetcher = Fetcher::with_transport(
+        Transport::new(transport).unwrap(),
         config,
         Arc::new(move |event| sink.lock().unwrap().push(event.to_string())),
-    )
-    .unwrap();
+    );
     (fetcher, events)
 }
 
