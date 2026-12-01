@@ -195,7 +195,7 @@ pub struct UploadConfig {
 }
 
 impl UploadConfig {
-    /// The defaults (64 MiB parts in 4 GiB of buffers, 64 MiB single-PUT limit, the provider's
+    /// The defaults (parts of up to 64 MiB in 4 GiB of buffers, 16 MiB single-PUT limit, the provider's
     /// checksum, unsigned payloads, default retries, page-cache dropping, one-second
     /// checkpoints) with journals in `state_dir`
     pub fn new(state_dir: StateDir) -> Self {
@@ -594,11 +594,10 @@ impl Uploader {
         let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
+            let part_size = config.budget.part_size().scaled(len, connections);
             let plan = match job.digest {
-                ContentDigest::None => PartPlan::new(len, config.budget.part_size(), provider)?,
-                ContentDigest::Report => {
-                    PartPlan::power_of_two(len, config.budget.part_size(), provider)?
-                }
+                ContentDigest::None => PartPlan::new(len, part_size, provider)?,
+                ContentDigest::Report => PartPlan::power_of_two(len, part_size, provider)?,
             };
             if !pool.fits(plan.part_size()) {
                 bail!(

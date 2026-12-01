@@ -310,14 +310,15 @@ struct PutArgs {
     /// User metadata, sent as x-amz-meta-NAME (repeatable)
     #[arg(long = "meta", value_name = "NAME=VALUE")]
     meta: Vec<String>,
-    /// Part size for multipart uploads, 5MiB to 5GiB (grown if 10,000 parts would not cover the file)
+    /// Largest part for multipart uploads, 5MiB to 5GiB; smaller files use parts of
+    /// max(8MiB, size / connections), and parts grow if 10,000 would not cover the file
     #[arg(long, default_value = "64MiB")]
     part_size: ByteSize,
     /// Memory for part buffers; parts in flight are min(connections, memory / part size)
     #[arg(long, default_value = "4GiB")]
     memory: ByteSize,
     /// Files up to this size go as one PUT
-    #[arg(long, default_value = "64MiB")]
+    #[arg(long, default_value = "16MiB")]
     single_put_max: ByteSize,
     /// End-to-end checksum: crc64nvme or none [default: crc64nvme on AWS, none elsewhere]
     #[arg(long)]

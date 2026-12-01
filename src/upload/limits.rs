@@ -206,6 +206,9 @@ impl PartSize {
     /// The default: 64 MiB, so 4 GiB of buffers keep 64 parts in flight
     pub const DEFAULT: Self = Self(NonZeroU64::new(64 * MIB).expect("non-zero"));
 
+    /// The smallest part [`PartSize::scaled`] picks on its own
+    pub const MIN_SCALED: Self = Self(NonZeroU64::new(8 * MIB).expect("non-zero"));
+
     /// `bytes`, if it is within the provider limits
     pub fn new(bytes: u64) -> Result<Self> {
         if !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&bytes) {
@@ -221,6 +224,17 @@ impl PartSize {
     pub fn get(self) -> u64 {
         self.0.get()
     }
+
+    /// The part size for an object of `len` bytes sent over `streams` connections: this size
+    /// as the largest, shrunk (to a whole MiB, never below [`PartSize::MIN_SCALED`] unless this
+    /// size is smaller) so a medium object still splits into at least `streams` parts and
+    /// every connection carries one
+    pub fn scaled(self, len: u64, streams: usize) -> Self {
+        let streams = u64::try_from(streams.max(1)).unwrap_or(u64::MAX);
+        let even = len.div_ceil(streams).div_ceil(MIB) * MIB;
+        let size = even.max(Self::MIN_SCALED.get()).min(self.get());
+        Self(NonZeroU64::new(size).expect("at least 5 MiB"))
+    }
 }
 
 impl Default for PartSize {
@@ -234,8 +248,10 @@ impl Default for PartSize {
 pub struct SinglePutMax(u64);
 
 impl SinglePutMax {
-    /// The default: 64 MiB, above which parallel parts win
-    pub const DEFAULT: Self = Self(64 * MIB);
+    /// The default: 16 MiB, above which parallel parts win; a single connection moves about
+    /// 100 MB/s, so a larger single `PutObject` costs more than the two extra round trips of a
+    /// multipart upload save
+    pub const DEFAULT: Self = Self(16 * MIB);
 
     /// `bytes`, if one `PutObject` can carry it
     pub fn new(bytes: u64) -> Result<Self> {
@@ -260,8 +276,8 @@ impl Default for SinglePutMax {
     }
 }
 
-/// The memory an [`crate::upload::Uploader`] may hold in part buffers and the part size it aims
-/// for; at least one part must fit, or no upload could ever start
+/// The memory an [`crate::upload::Uploader`] may hold in part buffers and the largest part size
+/// it uses; at least one part must fit, or no upload could ever start
 ///
 /// Request concurrency is not part of the budget: the [`crate::Transport`] owns the connection
 /// count, and an upload's send streams are `min(connections, memory / part size)`
@@ -296,7 +312,8 @@ impl UploadBudget {
         self.memory
     }
 
-    /// The part size aimed for (a huge object may need larger parts to stay within 10,000)
+    /// The largest part size (a medium object uses smaller parts, see [`PartSize::scaled`], and
+    /// a huge one may need larger parts to stay within 10,000)
     pub fn part_size(self) -> PartSize {
         self.part_size
     }
@@ -490,5 +507,24 @@ mod tests {
         assert_eq!(Provider::detect(&r2), Provider::R2);
         assert_eq!(Provider::detect(&S3Endpoint::default()), Provider::Aws);
         assert_eq!(Provider::R2.default_checksum(), ChecksumMode::None);
+    }
+
+    #[test]
+    fn part_size_scales_down_for_medium_objects() {
+        let max = PartSize::DEFAULT;
+        // 100 MiB over 32 connections: 4 MiB each, floored at 8 MiB
+        assert_eq!(max.scaled(100 * MIB, 32).get(), 8 * MIB);
+        // 1 GiB over 32 connections: 32 MiB parts, so all 32 connections carry one
+        assert_eq!(max.scaled(GIB, 32).get(), 32 * MIB);
+        // uneven sizes round up to a whole MiB
+        assert_eq!(max.scaled(GIB + 1, 32).get(), 33 * MIB);
+        // large objects keep the configured size
+        assert_eq!(max.scaled(10 * GIB, 32).get(), 64 * MIB);
+        // a configured size below the floor is kept
+        let small = PartSize::new(5 * MIB).unwrap();
+        assert_eq!(small.scaled(GIB, 1).get(), 5 * MIB);
+        assert_eq!(max.scaled(GIB, 0).get(), 64 * MIB);
+        let plan = PartPlan::new(GIB, max.scaled(GIB, 32), Provider::Aws).unwrap();
+        assert_eq!(plan.count(), 32);
     }
 }

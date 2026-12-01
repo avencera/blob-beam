@@ -287,9 +287,11 @@ request budget. It is the building block for S3 uploads, and it differs from the
      5 GiB and requests (a `PutObject` or one part) up to 5 GiB less 5 MiB; the others take
      5 GiB requests and 10,000 parts.
 
-   A file up to `--single-put-max` (64 MiB) that fits the memory budget goes as one
-   `PutObject`. Anything else is a multipart upload of `--part-size` parts (64 MiB, grown to
-   the next whole MiB when 10,000 would not cover the file), all the same size but the last.
+   A file up to `--single-put-max` (16 MiB) that fits the memory budget goes as one
+   `PutObject`. Anything else is a multipart upload, all parts the same size but the last. The
+   part size is `--part-size` (64 MiB) at most, shrunk for a medium file to
+   `max(8 MiB, size / connections)` (in whole MiB) so every connection carries a part, and grown
+   to the next whole MiB when 10,000 parts would not cover the file.
    With `--blake3` the part size is rounded up to a power of two (doubled again while 10,000
    parts would not cover the file), so each part is one subtree of the object's BLAKE3 tree.
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
@@ -456,9 +458,9 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--if-absent` | off | `If-None-Match: *` on the `PutObject` or `CompleteMultipartUpload` |
 | `--if-match <etag>` | off | `If-Match`; quotes are added when missing |
 | `--meta name=value` | none | user metadata (repeatable), lowercase names of `[a-z0-9._-]`, printable ASCII values, 2 KB in all |
-| `--part-size` | `64MiB` | multipart part size, 5 MiB to 5 GiB |
+| `--part-size` | `64MiB` | largest multipart part, 5 MiB to 5 GiB (smaller files use `max(8 MiB, size / connections)`) |
 | `--memory` | `4GiB` | part buffer memory; at least one part |
-| `--single-put-max` | `64MiB` | largest file sent as one `PutObject` |
+| `--single-put-max` | `16MiB` | largest file sent as one `PutObject` |
 | `--checksum` | `crc64nvme` on AWS, `none` elsewhere | `crc64nvme` or `none` |
 | `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |
 | `--signed-payload` | off | sign each body's SHA-256 instead of `UNSIGNED-PAYLOAD` |
