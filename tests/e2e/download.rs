@@ -42,6 +42,12 @@ async fn parallel_ranges_match_bytes_and_sha256() {
     let (part, state) = part_paths(&dest);
     assert!(!part.exists() && !state.exists());
 
+    // no HEAD: the opening GET of chunk 0 brought the size and ETag, then every other chunk
+    // went out pinned to that ETag
+    let requests = server.requests();
+    assert!(requests.iter().all(|req| req.method == "GET"));
+    assert_eq!(requests[0].range(), Some((0, CHUNK - 1)));
+    assert!(!requests[0].headers.contains_key("if-match"));
     let gets = server.gets(OBJ);
     let starts: BTreeSet<u64> = gets.iter().map(|req| req.range().unwrap().0).collect();
     let expected: BTreeSet<u64> = (0..17).map(|index| index * CHUNK).collect();
@@ -49,6 +55,7 @@ async fn parallel_ranges_match_bytes_and_sha256() {
     assert_eq!(gets.len(), 17, "each chunk fetched once");
     assert!(
         gets.iter()
+            .filter(|req| req.range() != Some((0, CHUNK - 1)))
             .all(|req| req.headers.get("if-match").map(String::as_str) == Some(ETAG))
     );
     assert!(server.state.lock().unwrap().max_inflight <= 8);
@@ -354,6 +361,10 @@ async fn head_403_falls_back_to_ranged_get() {
     let dest = dir.path().join("h.bin");
     let (fetcher, _) = fetcher(config());
 
+    // only a download that may resume probes with HEAD; an unreadable state file is enough to
+    // make it ask, and is then thrown away
+    let (_, state) = part_paths(&dest);
+    std::fs::write(&state, b"not a resume state").unwrap();
     let report = fetcher
         .download(&job(&server.url(OBJ), &dest, sha(&body)))
         .await
@@ -443,9 +454,10 @@ async fn zero_byte_objects() {
     }
     let probe = server.gets("/empty-416");
     assert_eq!(probe.len(), 1);
+    let opening = format!("bytes=0-{}", CHUNK - 1);
     assert_eq!(
         probe[0].headers.get("range").map(String::as_str),
-        Some("bytes=0-0")
+        Some(opening.as_str())
     );
 }
 
@@ -464,8 +476,11 @@ async fn small_files_use_one_range() {
         ))
         .await
         .unwrap();
+    // the opening request asks for up to one chunk and gets the whole file
     assert_eq!(report.chunks_total, 1);
-    assert_eq!(server.gets("/small")[0].range(), Some((0, 9_999)));
+    let gets = server.gets("/small");
+    assert_eq!(gets.len(), 1);
+    assert_eq!(gets[0].range(), Some((0, CHUNK - 1)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -523,7 +538,8 @@ async fn without_strong_etag_or_digest_one_whole_body_get_is_used() {
     // a weak ETag can not go in If-Match, and nothing hashes the result
     server.put("/weak.bin", body.clone(), Some("W/\"v1\""));
     server.put("/none.bin", body.clone(), None);
-    server.fault("/weak.bin", None, Fault::DropAfter(3 * CHUNK as usize), 1);
+    // the opening GET and then the first whole-body GET are cut short
+    server.fault("/weak.bin", None, Fault::DropAfter(3 * CHUNK as usize), 2);
     let dir = tempfile::tempdir().unwrap();
     let (fetcher, _) = fetcher(config());
 
@@ -535,17 +551,31 @@ async fn without_strong_etag_or_digest_one_whole_body_get_is_used() {
             .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body, "{path}");
         assert_eq!(report.chunks_total, 0, "{path}");
+        // only the opening GET asks for a range, and its body is not used
         let gets = server.gets(path);
+        assert_eq!(gets[0].range(), Some((0, CHUNK - 1)), "{path}");
         assert!(
-            gets.iter().all(|req| req.range().is_none()),
+            gets[1..].iter().all(|req| req.range().is_none()),
             "{path} was fetched in ranges: {gets:?}"
         );
         let (part, state) = part_paths(&dest);
         assert!(!part.exists() && !state.exists());
     }
     // the dropped whole-body GET started again from byte 0
-    assert_eq!(server.gets("/weak.bin").len(), 2);
-    assert_eq!(server.gets("/none.bin").len(), 1);
+    assert_eq!(server.gets("/weak.bin").len(), 3);
+    assert_eq!(server.gets("/none.bin").len(), 2);
+
+    // a weak file the opening GET holds whole needs no second request
+    server.clear_log();
+    let tiny = data(100, 15);
+    server.put("/tiny.bin", tiny.clone(), Some("W/\"v1\""));
+    let dest = dir.path().join("tiny.bin");
+    fetcher
+        .download(&job(&server.url("/tiny.bin"), &dest, Verification::None))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), tiny);
+    assert_eq!(server.gets("/tiny.bin").len(), 1);
 
     // a digest makes ranges safe again, even with a weak ETag
     server.clear_log();
@@ -782,4 +812,44 @@ async fn stored_gzip_coding_is_requested_only_when_asked() {
             .iter()
             .all(|req| !req.headers.contains_key("accept-encoding"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opening_shorter_than_chunk_zero_is_continued() {
+    const MIB: u64 = 1 << 20;
+    let server = TestServer::start().await;
+    let body = data(9 * MIB as usize + 5, 21);
+    server.put(OBJ, body.clone(), Some(ETAG));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("o.bin");
+    // 4 MiB chunks: the 2 MiB opening is half of chunk 0
+    let mut big_chunks = config();
+    big_chunks.chunk_size = std::num::NonZeroU64::new(4 * MIB).unwrap();
+    big_chunks.concurrency = NonZeroUsize::new(2).unwrap();
+    let (fetcher, _) = fetcher(big_chunks);
+
+    let report = fetcher
+        .download(&job(&server.url(OBJ), &dest, sha(&body)))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(report.chunks_total, 3);
+    assert_eq!(report.fetched_bytes, body.len() as u64);
+    let gets = server.gets(OBJ);
+    let ranges: BTreeSet<(u64, u64)> = gets.iter().map(|req| req.range().unwrap()).collect();
+    let expected: BTreeSet<(u64, u64)> = [
+        (0, 2 * MIB - 1),
+        (2 * MIB, 4 * MIB - 1),
+        (4 * MIB, 8 * MIB - 1),
+        (8 * MIB, 9 * MIB + 4),
+    ]
+    .into();
+    assert_eq!(ranges, expected);
+    assert_eq!(gets.len(), 4);
+    // the rest of chunk 0 is pinned to the ETag the opening brought
+    let rest = gets
+        .iter()
+        .find(|req| req.range() == Some((2 * MIB, 4 * MIB - 1)))
+        .unwrap();
+    assert_eq!(rest.headers.get("if-match").map(String::as_str), Some(ETAG));
 }

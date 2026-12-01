@@ -145,12 +145,19 @@ fn main() -> blob_beam::cli::Result<()> {
 
 ## How a download runs
 
-1. **Probe.** `HEAD` first. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject`
-   URL does not cover `HEAD`), it sends `GET Range: bytes=0-0` instead:
-   - `206` gives the size.
+1. **Probe.** A fresh download (no resume state beside the destination) opens with
+   `GET Range: bytes=0-<2 MiB - 1>` instead of a `HEAD`, so no round trip goes to metadata
+   alone:
+   - `206` gives the size and validators from its exact `Content-Range`, and its body becomes
+     the start of the first chunk while the other range workers start; if that one response
+     already holds the whole file, nothing else is fetched.
    - `416 bytes */0` is an empty file.
    - `200` means the server ignores ranges, and that same body is streamed straight to the part
      file.
+
+   A download that may resume sends `HEAD` first, since its first chunk may already be on
+   disk. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject` URL does not cover
+   `HEAD`), it sends `GET Range: bytes=0-0` instead, read the same way.
 2. **Lock.** `<dest>.blob-beam.part` is opened without following a symlink and locked with a
    non-blocking exclusive `flock` before the resume state is read or the file resized. A second
    download of the same destination, in this process or another, fails at once with "locked".

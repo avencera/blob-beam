@@ -298,12 +298,26 @@ impl RemoteMeta {
 /// The probe's verdict
 enum Probe {
     Known(RemoteMeta),
+    /// The opening range request came back `206`: the object's size and validators, and the
+    /// response still streaming its first bytes
+    Opened {
+        meta: RemoteMeta,
+        first: Opened,
+    },
     /// The server answered the range probe with the whole body (`200`); stream it as is
     Streaming {
         response: Response,
         permit: OwnedSemaphorePermit,
         total: Option<u64>,
     },
+}
+
+/// A `206` whose headers have been checked and whose body has not been read yet
+struct Opened {
+    response: Response,
+    permit: OwnedSemaphorePermit,
+    /// The bytes the body holds
+    range: ByteRange,
 }
 
 fn header_u64(response: &Response, name: &str) -> Option<u64> {
@@ -459,9 +473,89 @@ impl Fetcher {
         .await
     }
 
-    async fn probe(&self, object: &RemoteObject) -> Result<Probe> {
-        self.with_retries(&object.url, None, || self.probe_once(object))
-            .await
+    /// Learns the object's size and validators: with `opening`, from a `GET` of its first
+    /// `opening` bytes whose body becomes the start of chunk 0, so a fresh download spends no
+    /// round trip on a `HEAD`; without, from a `HEAD`
+    async fn probe(&self, object: &RemoteObject, opening: Option<u64>) -> Result<Probe> {
+        self.with_retries(&object.url, None, || async move {
+            match opening {
+                Some(len) => self.open_once(object, len).await,
+                None => self.probe_once(object).await,
+            }
+        })
+        .await
+    }
+
+    async fn open_once(&self, object: &RemoteObject, len: u64) -> Result<Probe, AttemptError> {
+        let client = self.inner.transport.client();
+        let permit = self.connection().await.map_err(AttemptError::Fatal)?;
+        let mut headers = HeaderMap::new();
+        let wanted = ByteRange::new(0, len.max(1) - 1).expect("start <= end");
+        headers.insert(
+            RANGE,
+            HeaderValue::from_str(&wanted.header_value()).expect("a range is a valid header"),
+        );
+        let response = client.send(Method::GET, object, &headers).await?;
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => {
+                let ContentRange::Bytes { range, total } = parse_content_range(&response)? else {
+                    return Err(AttemptError::fatal(eyre!(
+                        "{} sent 206 without a byte range",
+                        response.url
+                    )));
+                };
+                // the store may only shorten the range to the object's end
+                let expected = ByteRange::new(0, wanted.end().min(total - 1));
+                if Some(range) != expected {
+                    return Err(AttemptError::fatal(eyre!(
+                        "{} answered {} with {range:?} of {total}",
+                        response.url,
+                        wanted.header_value()
+                    )));
+                }
+                if header_u64(&response, CONTENT_LENGTH.as_str())
+                    .is_some_and(|length| length != range.len())
+                {
+                    return Err(AttemptError::fatal(eyre!(
+                        "{} sent a Content-Length that disagrees with its Content-Range",
+                        response.url
+                    )));
+                }
+                Ok(Probe::Opened {
+                    meta: RemoteMeta {
+                        total,
+                        accepts_ranges: true,
+                        validator: validator_of(&response),
+                    },
+                    first: Opened {
+                        response,
+                        permit,
+                        range,
+                    },
+                })
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE => match parse_content_range(&response)? {
+                ContentRange::Unsatisfied { total: 0 } => Ok(Probe::Known(RemoteMeta {
+                    total: 0,
+                    accepts_ranges: true,
+                    validator: validator_of(&response),
+                })),
+                other => Err(AttemptError::fatal(eyre!(
+                    "{} refused {} with Content-Range {other:?}",
+                    response.url,
+                    wanted.header_value()
+                ))),
+            },
+            StatusCode::OK => {
+                let total = header_u64(&response, CONTENT_LENGTH.as_str());
+                Ok(Probe::Streaming {
+                    response,
+                    permit,
+                    total,
+                })
+            }
+            _ => Err(status_error(client, response, "GET").await),
+        }
     }
 
     async fn probe_once(&self, object: &RemoteObject) -> Result<Probe, AttemptError> {
@@ -586,9 +680,16 @@ impl Fetcher {
             }
         }
 
-        let probe = self.probe(&job.object).await?;
+        // a fresh download opens with its first bytes; one that may resume asks with a HEAD,
+        // since its first chunk may well be on disk already
+        let opening = (!paths.state.exists()).then(|| {
+            // never past the end of chunk 0, whatever the plan turns out to be (see
+            // `FetchConfig::chunk_size_for`)
+            MIN_AUTO_CHUNK.min(self.inner.config.chunk_size.get())
+        });
+        let probe = self.probe(&job.object, opening).await?;
         let remote_total = match &probe {
-            Probe::Known(meta) => Some(meta.total),
+            Probe::Known(meta) | Probe::Opened { meta, .. } => Some(meta.total),
             Probe::Streaming { total, .. } => *total,
         };
         if let (Some(expected), Some(remote)) = (job.size, remote_total)
@@ -627,7 +728,19 @@ impl Fetcher {
                 part.reset(Some(0))?;
                 (0, 0, 0)
             }
-            Probe::Known(meta) if !meta.ranges_are_safe(&job.verification) => {
+            // one response holding the whole object needs no stitching, so no validator
+            Probe::Opened { meta, first }
+                if !meta.ranges_are_safe(&job.verification) && first.range.len() == meta.total =>
+            {
+                let first = Some((first.response, first.permit));
+                let size = self
+                    .stream_whole(job, &paths, &part, first, Some(meta.total), &stats)
+                    .await?;
+                (size, 0, 0)
+            }
+            Probe::Known(meta) | Probe::Opened { meta, .. }
+                if !meta.ranges_are_safe(&job.verification) =>
+            {
                 let size = self
                     .stream_whole(job, &paths, &part, None, Some(meta.total), &stats)
                     .await?;
@@ -635,7 +748,13 @@ impl Fetcher {
             }
             Probe::Known(meta) => {
                 let (total_chunks, resumed) = self
-                    .download_ranges(job, &paths, &part, &meta, &stats)
+                    .download_ranges(job, &paths, &part, &meta, &stats, None)
+                    .await?;
+                (meta.total, total_chunks, resumed)
+            }
+            Probe::Opened { meta, first } => {
+                let (total_chunks, resumed) = self
+                    .download_ranges(job, &paths, &part, &meta, &stats, Some(first))
                     .await?;
                 (meta.total, total_chunks, resumed)
             }
@@ -812,6 +931,7 @@ impl Fetcher {
         part: &Arc<PartFile>,
         meta: &RemoteMeta,
         stats: &Arc<RunStats>,
+        first: Option<Opened>,
     ) -> Result<(u64, u64)> {
         let source = &job.object.url;
         let fresh_chunk = self.inner.config.chunk_size_for(meta.total);
@@ -879,6 +999,11 @@ impl Fetcher {
             }
         };
         let already = flags.iter().filter(|done| **done).count() as u64;
+        // the opening response is the start of chunk 0, as long as chunk 0 is still to fetch
+        // and holds all of it
+        let first = first.filter(|first| {
+            !flags[0] && first.range.start() == 0 && first.range.end() <= plan.range(0).end()
+        });
         if already > 0 {
             self.emit(FetchEvent::Resuming {
                 source: source.clone(),
@@ -914,6 +1039,7 @@ impl Fetcher {
             validator: meta.validator.clone(),
             part: part.clone(),
             queue: Mutex::new(pending),
+            first: Mutex::new(first),
             done: done_tx,
             stats: stats.clone(),
             drop_cache: self.inner.config.drop_page_cache && job.verification.digest().is_none(),
@@ -979,6 +1105,8 @@ struct RangeTask {
     validator: Validator,
     part: Arc<PartFile>,
     queue: Mutex<VecDeque<u64>>,
+    /// The probe's response with the first bytes of chunk 0, until chunk 0 takes it
+    first: Mutex<Option<Opened>>,
     done: mpsc::UnboundedSender<u64>,
     stats: Arc<RunStats>,
     drop_cache: bool,
@@ -1012,12 +1140,28 @@ impl RangeTask {
             let before = writer.next_offset();
             let remaining =
                 ByteRange::new(before, range.end()).expect("a complete chunk was rewound above");
-            let result = {
-                let _permit = self.fetcher.connection().await?;
-                self.fetch_range(remaining, &mut writer).await
+            let opened = if index == 0 {
+                self.first.lock().expect("first lock").take()
+            } else {
+                None
+            };
+            let result = match opened {
+                Some(Opened {
+                    response,
+                    permit: _permit,
+                    range: opened,
+                }) if opened.start() == before => {
+                    self.read_range(response, opened, &mut writer).await
+                }
+                _ => {
+                    let _permit = self.fetcher.connection().await?;
+                    self.fetch_range(remaining, &mut writer).await
+                }
             };
             match result {
-                Ok(()) => break,
+                Ok(()) if writer.next_offset() > range.end() => break,
+                // the opening response held only the start of the chunk
+                Ok(()) => {}
                 Err(AttemptError::Fatal(err)) => {
                     return Err(err.wrap_err(format!("chunk {index} ({range:?})")));
                 }
@@ -1076,7 +1220,7 @@ impl RangeTask {
         {
             headers.insert(IF_MATCH, value);
         }
-        let mut response = client.send(Method::GET, &self.object, &headers).await?;
+        let response = client.send(Method::GET, &self.object, &headers).await?;
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
             StatusCode::PRECONDITION_FAILED => {
@@ -1106,7 +1250,17 @@ impl RangeTask {
             )));
         }
         check_validator(&self.validator, &response)?;
+        self.read_range(response, range, writer).await
+    }
 
+    /// Streams the body of a checked `206` for `range` into `writer`
+    async fn read_range(
+        &self,
+        mut response: Response,
+        range: ByteRange,
+        writer: &mut crate::writer::ChunkWriter<'_>,
+    ) -> Result<(), AttemptError> {
+        let client = self.fetcher.inner.transport.client();
         let mut received = 0u64;
         let outcome = loop {
             match client.next_chunk(&mut response).await {
