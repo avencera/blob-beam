@@ -135,13 +135,21 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     let dir = tempfile::tempdir().unwrap();
     // an uneven last part: 5 MiB + 5 MiB + 123 bytes
     let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 123, 1);
-    // part 1's reply is held so the other parts are on the wire at the same time
-    mock.fault(
-        Op::UploadPart,
-        Some(1),
-        Fault::DelayResponse(Duration::from_millis(300)),
-        1,
-    );
+    // parts 1 and 2 each wait for the other to arrive, so both are on the wire at once
+    let part_1 = Arc::new(tokio::sync::Semaphore::new(0));
+    let part_2 = Arc::new(tokio::sync::Semaphore::new(0));
+    for (number, arrived, gate) in [(1, &part_1, &part_2), (2, &part_2, &part_1)] {
+        mock.fault(
+            Op::UploadPart,
+            Some(number),
+            Fault::WaitThen {
+                arrived: Some(arrived.clone()),
+                gate: gate.clone(),
+                then: None,
+            },
+            1,
+        );
+    }
     let (uploader, events) = uploader();
     let mut job = job(&path, target(&mock, "dir/a b.bin"), Overwrite::Always);
     job.metadata.insert("Run", "p1 test").unwrap();

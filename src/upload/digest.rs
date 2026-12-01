@@ -136,8 +136,15 @@ impl PartTree {
         if self.parts() == 1 {
             return PartHash::whole(bytes);
         }
+        Self::hash_subtree(self.part_size, index, bytes)
+    }
+
+    /// Hashes part `index` (0-based) of parts of `part_size` (a power of two of at least one
+    /// chunk) in an object known to have more than one part, before its length is known: such
+    /// a part is never the root, so its chaining value does not depend on the total length
+    pub(crate) fn hash_subtree(part_size: u64, index: u64, bytes: &[u8]) -> PartHash {
         let mut hasher = Hasher::new();
-        hasher.set_input_offset(index * self.part_size);
+        hasher.set_input_offset(index * part_size);
         hasher.update(bytes);
         PartHash(hasher.finalize_non_root())
     }
@@ -228,6 +235,25 @@ mod tests {
         }
         // an empty object is one empty part, hashed as the root
         assert_eq!(tree_hash(&[], 1024), Blake3Hex::digest(&[]));
+    }
+
+    #[test]
+    fn subtrees_hashed_before_the_length_is_known_merge_to_blake3_hash() {
+        // a stream hashes each part without knowing how many follow; once it ends with more
+        // than one part, the tree of its final length merges them into the ordinary hash
+        for parts in 2..=9u64 {
+            for tail in [1u64, 512, 1024] {
+                let len = (parts - 1) * 1024 + tail;
+                let data = bytes(len as usize);
+                let hashes: Vec<PartHash> = data
+                    .chunks(1024)
+                    .enumerate()
+                    .map(|(index, part)| PartTree::hash_subtree(1024, index as u64, part))
+                    .collect();
+                let tree = PartTree::new(len, 1024).unwrap();
+                assert_eq!(tree.finish(&hashes).unwrap(), Blake3Hex::digest(&data));
+            }
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(meta: &Metadata) -> Self {
+    pub(crate) fn of(meta: &Metadata) -> Self {
         let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
         Self {
             dev: meta.dev(),
@@ -369,7 +369,12 @@ fn check_meta_unchanged(meta: &Metadata, path: &Path, expected: FileIdentity) ->
     Ok(())
 }
 
-fn read_file_exact_at(file: &File, path: &Path, buf: &mut [u8], mut at: u64) -> Result<()> {
+pub(crate) fn read_file_exact_at(
+    file: &File,
+    path: &Path,
+    buf: &mut [u8],
+    mut at: u64,
+) -> Result<()> {
     for slice in buf.chunks_mut(READ_SLICE) {
         file.read_exact_at(slice, at).map_err(|err| {
             if err.kind() == io::ErrorKind::UnexpectedEof {

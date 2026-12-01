@@ -4,6 +4,7 @@
 //! made from it drops, so a request body still held by the connection can never be overwritten
 //! by the next part's read
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -22,6 +23,8 @@ struct Inner {
     total_units: u64,
     memory: Arc<Semaphore>,
     free: Mutex<FreeList>,
+    /// The most [`UNIT`]s lent out at once so far
+    peak_units: AtomicU64,
 }
 
 /// Buffers not lent out, and the capacity of every buffer that exists, lent or not
@@ -52,6 +55,7 @@ impl BufferPool {
                     buffers: Vec::new(),
                     allocated: 0,
                 }),
+                peak_units: AtomicU64::new(0),
             }),
         }
     }
@@ -64,6 +68,21 @@ impl BufferPool {
     /// How many KiB [`UNIT`]s a `len`-byte buffer consumes
     pub(crate) fn units_for(len: u64) -> u64 {
         units(len)
+    }
+
+    /// Bytes of the budget lent out now
+    pub(crate) fn lent_bytes(&self) -> u64 {
+        self.lent_units() * UNIT
+    }
+
+    /// The most bytes of the budget lent out at once so far
+    pub(crate) fn peak_lent_bytes(&self) -> u64 {
+        self.inner.peak_units.load(Ordering::Relaxed) * UNIT
+    }
+
+    fn lent_units(&self) -> u64 {
+        let available = self.inner.memory.available_permits() as u64;
+        self.inner.total_units.min(Semaphore::MAX_PERMITS as u64) - available
     }
 
     /// Whether one buffer of `len` bytes fits the budget at all
@@ -105,6 +124,9 @@ impl BufferPool {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| eyre!("buffer pool closed"))?;
+        self.inner
+            .peak_units
+            .fetch_max(self.lent_units(), Ordering::Relaxed);
         let len = usize::try_from(len).map_err(|_| eyre!("buffer too large"))?;
         let mut buffer = self.take(len);
         buffer.resize(len, 0);
@@ -168,6 +190,12 @@ impl PoolBuffer {
     /// The buffer, to fill
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.buffer
+    }
+
+    /// Shortens the buffer to its first `len` bytes (a stream's last part); its budget share
+    /// is kept until it comes back
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.buffer.truncate(len);
     }
 
     /// Shares the filled buffer without copying

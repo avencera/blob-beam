@@ -37,9 +37,10 @@ use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
     AbortOutcome, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
     JournaledUpload, MetadataName, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize,
-    PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget,
-    UploadConfig, UploadEvent, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod,
-    UploadOutcome, UploadPlan, UploadReport, UploadSource, Uploader, endpoint_label, walk_tree,
+    PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, StreamDigest,
+    StreamPartSize, UploadBudget, UploadConfig, UploadEvent, UploadEventSink, UploadJob,
+    UploadLeftOpen, UploadMethod, UploadOutcome, UploadPlan, UploadReport, UploadSource, Uploader,
+    WriterJob, endpoint_label, walk_tree,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -157,8 +158,11 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// Upload one local FILE to an s3://bucket/key TARGET (one PUT, or a multipart upload)
+    /// Upload one local FILE to an s3://bucket/key TARGET (one PUT, or a multipart upload);
+    /// FILE `-` streams stdin until it closes
     Put {
+        /// A local file, or `-` for stdin (streamed as it arrives: no journal and no resume, and
+        /// a killed run leaves its multipart upload for `uploads abort` or a lifecycle rule)
         file: PathBuf,
         /// An s3://bucket/key URL
         // parsed after clap, like get's source
@@ -405,6 +409,10 @@ impl UploadSharedArgs {
 
 #[derive(Args)]
 struct PutArgs {
+    /// With FILE `-`: the size stdin is expected to reach, which grows the part size so 10,000
+    /// parts cover it (without it, a stream may reach 10,000 parts of --part-size)
+    #[arg(long, value_name = "BYTES")]
+    size_hint: Option<ByteSize>,
     /// Only create the object; if the key exists nothing is written (If-None-Match: *)
     #[arg(long, conflicts_with = "if_match")]
     if_absent: bool,
@@ -688,7 +696,10 @@ fn print_report(report: &DownloadReport) {
 fn print_upload(report: &UploadReport) {
     let object = format!(
         "{} ({:.1} MB) to {}",
-        report.source.display(),
+        report
+            .source
+            .as_ref()
+            .map_or_else(|| "stdin".to_string(), |path| path.display().to_string()),
         report.size as f64 / 1e6,
         report.target
     );
@@ -720,6 +731,43 @@ fn print_upload(report: &UploadReport) {
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
     println!("{line}");
+}
+
+/// Streams stdin to `target` through an [`UploadWriter`] until stdin closes
+async fn put_stdin(
+    uploader: &Uploader,
+    target: S3ObjectTarget,
+    put: &PutArgs,
+) -> Result<UploadReport> {
+    if put.shared.blake3_meta.is_some() {
+        bail!(
+            "--blake3-meta needs the BLAKE3 before the upload starts, which a stream from stdin cannot give; --blake3 reports it after the upload instead"
+        );
+    }
+    let mut writer = uploader.writer(WriterJob {
+        target,
+        metadata: put.shared.metadata()?,
+        overwrite: put.overwrite(),
+        digest: if put.shared.blake3 {
+            StreamDigest::Report
+        } else {
+            StreamDigest::None
+        },
+        part_size: match put.size_hint {
+            Some(hint) => StreamPartSize::SizeHint(hint.0),
+            None => StreamPartSize::Default,
+        },
+    })?;
+    let mut stdin = tokio::io::stdin();
+    if let Err(error) = tokio::io::copy(&mut stdin, &mut writer).await {
+        // a failed writer reports its own failure; a failed read of stdin must not commit
+        // what arrived before it
+        return Err(match writer.abort().await {
+            Err(failure) => failure,
+            Ok(()) => eyre!(error).wrap_err("reading stdin failed, so the upload was aborted"),
+        });
+    }
+    writer.finish().await
 }
 
 /// A short stand-in for an upload ID, enough to tell uploads apart without the capability
@@ -1044,17 +1092,26 @@ impl Cli {
                     put.shared
                         .config(engine.max_retries, engine.drop_page_cache)?,
                 )?;
-                let prepared = uploader.prepare(UploadJob {
-                    source: UploadSource::open(file)?,
-                    target,
-                    metadata: put.shared.metadata()?,
-                    overwrite: put.overwrite(),
-                    digest: put.shared.digest()?,
-                })?;
+                let streamed = file.as_os_str() == "-";
+                if put.size_hint.is_some() && !streamed {
+                    bail!("--size-hint is for `put -`; a file's size is known");
+                }
                 let counter = uploader.clone();
                 let _ticker =
                     Ticker::counting(move || counter.bytes_sent(), "sent", program, engine.quiet);
-                let report = match uploader.upload(&prepared).await {
+                let uploaded = if streamed {
+                    put_stdin(&uploader, target, put).await
+                } else {
+                    let prepared = uploader.prepare(UploadJob {
+                        source: UploadSource::open(file)?,
+                        target,
+                        metadata: put.shared.metadata()?,
+                        overwrite: put.overwrite(),
+                        digest: put.shared.digest()?,
+                    })?;
+                    uploader.upload(&prepared).await
+                };
+                let report = match uploaded {
                     Ok(report) => report,
                     Err(err) => {
                         if let Some(open) = err.downcast_ref::<UploadLeftOpen>() {

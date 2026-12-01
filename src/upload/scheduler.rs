@@ -35,9 +35,32 @@
 //! `Transport`. Because no holder of `Transport` ever waits on `BufferPool`, `large_cap` or
 //! `hash_budget`, and no holder of `BufferPool` ever waits on `large_cap` or `hash_budget`,
 //! circular wait is impossible.
+//!
+//! # Streams
+//!
+//! A [`crate::upload::GrowingFile`] runs as a large-lane session (in a plan, or alone through
+//! [`Uploader::upload_growing`] on a queue of its own) that queues a part only once its bytes
+//! are committed. While it waits for its producer it holds one `max_open_uploads` slot and
+//! nothing in the order above, so the workers and every other session's parts go on. Its parts
+//! then follow the order above like any other.
+//!
+//! An [`crate::upload::UploadWriter`] has no queue: its pipeline task sends each part as the
+//! writer hands it over. Its order is
+//!
+//! `writer slot` → `BufferPool` → `spawn_blocking` (checksum) → `Transport`,
+//!
+//! where a writer slot is one of that writer's own [`crate::upload::UploadWriter::max_in_flight`]
+//! permits. Only the writer's own `poll_write` waits on its slots, and it holds no pool buffer
+//! while it waits (a full buffer is handed over before the next is taken), so this is the same
+//! acyclic order with a lane cap of its own. A part in flight needs only `Transport` to finish
+//! and free its slot and buffer. Writers, plans and single uploads sharing one [`Uploader`]
+//! therefore cannot deadlock one another; what a writer holds indefinitely is the one buffer
+//! it is filling between two writes of its producer, which only that producer frees.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -46,10 +69,11 @@ use eyre::{Result, WrapErr, bail, eyre};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use crate::s3proto::{PartNumber, UploadId};
+use crate::s3proto::UploadId;
 use crate::types::Blake3Hex;
 use crate::upload::digest::{PartHash, PartTree};
-use crate::upload::limits::PartPlan;
+use crate::upload::growing::PreparedGrowing;
+use crate::upload::limits::MAX_PARTS;
 use crate::upload::metadata::{MetadataName, ObjectMetadata};
 use crate::upload::plan::{
     BulkUploadOptions, BulkUploadReport, PreparedUploadPlan, PreparedWholeFileMode,
@@ -57,7 +81,8 @@ use crate::upload::plan::{
 };
 use crate::upload::pool::BufferPool;
 use crate::upload::session::{
-    PartAck, Session, SessionInit, SessionRun, run_multipart, run_single_put,
+    GrowingInit, PartAck, PartSpec, Session, SessionInit, SessionRun, run_growing, run_multipart,
+    run_single_put,
 };
 use crate::upload::{
     PreparedUpload, UploadEvent, UploadMethod, UploadOutcome, UploadReport, Uploader,
@@ -91,14 +116,14 @@ impl PlanActivity {
 }
 
 /// Coordinates stop-on-first-fatal-error across every lane, session, worker and hash-ahead task
-pub(super) struct FailureSignal {
+pub(crate) struct FailureSignal {
     stopped: AtomicBool,
     notify: Notify,
     first_error: Mutex<Option<eyre::Report>>,
 }
 
 impl FailureSignal {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
             notify: Notify::new(),
@@ -274,8 +299,7 @@ impl Drop for HashAllocation {
 pub(super) struct PartTask {
     pub(super) session: Arc<Session>,
     pub(super) upload: UploadId,
-    pub(super) plan: PartPlan,
-    pub(super) number: PartNumber,
+    pub(super) spec: PartSpec,
     pub(super) reply: mpsc::UnboundedSender<PartResult>,
 }
 
@@ -469,15 +493,40 @@ struct ReadyJob {
     hash_alloc: Option<HashAllocation>,
 }
 
+/// A multipart session ready to open in the large lane
+enum LargeJob {
+    /// A closed file's range
+    File(Box<ReadyJob>),
+    /// A growing file, `index` among the plan's objects
+    Growing {
+        index: usize,
+        prepared: Box<PreparedGrowing>,
+    },
+}
+
+impl LargeJob {
+    fn index(&self) -> usize {
+        match self {
+            Self::File(ready) => ready.index,
+            Self::Growing { index, .. } => *index,
+        }
+    }
+
+    /// The size that orders it, largest first: a growing file's expected length
+    fn lpt_len(&self) -> u64 {
+        match self {
+            Self::File(ready) => ready.prepared.job().source.len(),
+            Self::Growing { prepared, .. } => prepared.job().expected_len,
+        }
+    }
+}
+
 /// Max-heap wrapper ordering ready multipart jobs by `(size desc, index asc)` (LPT)
-struct PendingLarge(ReadyJob);
+struct PendingLarge(LargeJob);
 
 impl PendingLarge {
     fn key(&self) -> (u64, std::cmp::Reverse<usize>) {
-        (
-            self.0.prepared.job().source.len(),
-            std::cmp::Reverse(self.0.index),
-        )
+        (self.0.lpt_len(), std::cmp::Reverse(self.0.index()))
     }
 }
 
@@ -576,39 +625,74 @@ pub(super) async fn run_single(
     };
 
     match prepared.method() {
-        UploadMethod::Single => match run_single_put(init, signal.clone()).await? {
-            SessionRun::Finished(output) => Ok(output.report),
-            SessionRun::Interrupted => Err(signal
-                .take_error()
-                .unwrap_or_else(|| eyre!("upload interrupted"))),
-        },
-        UploadMethod::Multipart { plan } => {
-            let queue = Arc::new(LargePartQueue::new());
-            let open_seq = queue.register_session();
-            let mut workers = JoinSet::new();
-            for _ in 0..prepared.workers().max(1) {
-                let queue = queue.clone();
-                let signal = signal.clone();
-                workers.spawn(async move {
-                    run_large_worker(queue, None, signal).await;
-                });
-            }
-            let result = run_multipart(init, plan, open_seq, queue.clone(), signal.clone()).await;
-            queue.unregister_session(open_seq);
-            queue.close();
-            while let Some(joined) = workers.join_next().await {
-                if let Err(err) = joined {
-                    signal.trigger(eyre!("upload part worker panicked: {err}"));
-                }
-            }
-            match result {
-                Ok(SessionRun::Finished(output)) => Ok(output.report),
-                Ok(SessionRun::Interrupted) => Err(signal
-                    .take_error()
-                    .unwrap_or_else(|| eyre!("upload interrupted"))),
-                Err(err) => Err(err),
-            }
+        UploadMethod::Single => {
+            let run = run_single_put(init, signal.clone()).await;
+            single_report(run, &signal)
         }
+        UploadMethod::Multipart { plan } => {
+            on_private_queue(prepared.workers(), &signal, |open_seq, queue| {
+                run_multipart(init, plan, open_seq, queue, signal.clone())
+            })
+            .await
+        }
+    }
+}
+
+/// Runs one growing-file upload on its own part queue and workers
+pub(super) async fn run_growing_single(
+    uploader: &Uploader,
+    prepared: &PreparedGrowing,
+) -> Result<UploadReport> {
+    let signal = Arc::new(FailureSignal::new());
+    let init = GrowingInit {
+        uploader: uploader.clone(),
+        prepared: prepared.clone(),
+        activity: None,
+    };
+    on_private_queue(prepared.workers(), &signal, |open_seq, queue| {
+        run_growing(init, open_seq, queue, signal.clone())
+    })
+    .await
+}
+
+/// Runs one session with a part queue and `workers` part workers of its own, then drains them
+async fn on_private_queue<F, Fut>(
+    workers: usize,
+    signal: &Arc<FailureSignal>,
+    session: F,
+) -> Result<UploadReport>
+where
+    F: FnOnce(u64, Arc<LargePartQueue>) -> Fut,
+    Fut: Future<Output = Result<SessionRun>>,
+{
+    let queue = Arc::new(LargePartQueue::new());
+    let open_seq = queue.register_session();
+    let mut tasks = JoinSet::new();
+    for _ in 0..workers.max(1) {
+        let queue = queue.clone();
+        let signal = signal.clone();
+        tasks.spawn(async move {
+            run_large_worker(queue, None, signal).await;
+        });
+    }
+    let result = session(open_seq, queue.clone()).await;
+    queue.unregister_session(open_seq);
+    queue.close();
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(err) = joined {
+            signal.trigger(eyre!("upload part worker panicked: {err}"));
+        }
+    }
+    single_report(result, signal)
+}
+
+/// The report of a lone session, or why it has none
+fn single_report(run: Result<SessionRun>, signal: &FailureSignal) -> Result<UploadReport> {
+    match run? {
+        SessionRun::Finished(output) => Ok(output.report),
+        SessionRun::Interrupted => Err(signal
+            .take_error()
+            .unwrap_or_else(|| eyre!("upload interrupted"))),
     }
 }
 
@@ -619,7 +703,7 @@ pub(super) async fn run_plan(
     options: BulkUploadOptions,
 ) -> Result<BulkUploadReport> {
     let started = Instant::now();
-    let job_count = prepared.jobs.len();
+    let job_count = prepared.jobs.len() + prepared.growing.len();
     if job_count == 0 {
         return Ok(BulkUploadReport {
             objects: Vec::new(),
@@ -676,7 +760,7 @@ pub(super) async fn run_plan(
     }
     let _progress_guard = AbortOnDrop(progress_task);
 
-    let (large_tx, large_rx) = mpsc::unbounded_channel::<ReadyJob>();
+    let (large_tx, large_rx) = mpsc::unbounded_channel::<LargeJob>();
     let (small_tx, small_rx) = mpsc::unbounded_channel::<ReadyJob>();
 
     for job in ready_large {
@@ -837,6 +921,14 @@ fn compute_lane_sizing(
         }
     }
 
+    for growing in &prepared.growing {
+        // a growing file's part count is open until it is final
+        let part_size = growing.layout().part_size();
+        max_large_units = max_large_units.max(BufferPool::units_for(part_size));
+        min_large_part = min_large_part.min(part_size);
+        total_parts = total_parts.saturating_add(usize::from(MAX_PARTS));
+    }
+
     if total_parts == 0 {
         return (None, 0, 0);
     }
@@ -880,7 +972,7 @@ fn compute_lane_sizing(
 
 /// Splits a prepared plan into immediately ready large jobs (LPT order), immediately ready
 /// small jobs (plan order), and hash-ahead units (large units LPT first, then small units)
-fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<ReadyJob>, Vec<ReadyJob>, Vec<HashUnit>) {
+fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob>, Vec<HashUnit>) {
     let mut ready_large = Vec::new();
     let mut ready_small = Vec::new();
     let mut hash_units = Vec::new();
@@ -931,18 +1023,21 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<ReadyJob>, Vec<ReadyJob
         };
         match ready.prepared.method() {
             UploadMethod::Single => ready_small.push(ready),
-            UploadMethod::Multipart { .. } => ready_large.push(ready),
+            UploadMethod::Multipart { .. } => ready_large.push(LargeJob::File(Box::new(ready))),
         }
+    }
+    for (offset, growing) in prepared.growing.iter().enumerate() {
+        ready_large.push(LargeJob::Growing {
+            index: prepared.jobs.len() + offset,
+            prepared: Box::new(growing.clone()),
+        });
     }
 
     // largest first (LPT), deterministic tie-break by original plan index
     ready_large.sort_by(|a, b| {
-        b.prepared
-            .job()
-            .source
-            .len()
-            .cmp(&a.prepared.job().source.len())
-            .then_with(|| a.index.cmp(&b.index))
+        b.lpt_len()
+            .cmp(&a.lpt_len())
+            .then_with(|| a.index().cmp(&b.index()))
     });
 
     // hash large units LPT first so big files start uploading ASAP, then small units
@@ -970,7 +1065,7 @@ async fn run_hash_ahead(
     units: Vec<HashUnit>,
     budget: Arc<HashAheadBudget>,
     signal: Arc<FailureSignal>,
-    large_tx: mpsc::UnboundedSender<ReadyJob>,
+    large_tx: mpsc::UnboundedSender<LargeJob>,
     small_tx: mpsc::UnboundedSender<ReadyJob>,
     group_precomputed: Arc<Mutex<Vec<Option<Blake3Hex>>>>,
     pending_large_hash: Arc<PendingHashLarge>,
@@ -1050,9 +1145,10 @@ async fn run_hash_ahead(
                     whole_tree,
                     hash_alloc: Some(alloc),
                 };
-                let tx = if is_single { &small_tx } else { &large_tx };
-                let _ = tx.send(ready);
-                if !is_single {
+                if is_single {
+                    let _ = small_tx.send(ready);
+                } else {
+                    let _ = large_tx.send(LargeJob::File(Box::new(ready)));
                     pending_large_hash.remove(index);
                 }
             }
@@ -1148,9 +1244,10 @@ async fn run_hash_ahead(
                 });
                 for (is_single, ready) in prepared_ready {
                     let index = ready.index;
-                    let tx = if is_single { &small_tx } else { &large_tx };
-                    let _ = tx.send(ready);
-                    if !is_single {
+                    if is_single {
+                        let _ = small_tx.send(ready);
+                    } else {
+                        let _ = large_tx.send(LargeJob::File(Box::new(ready)));
                         pending_large_hash.remove(index);
                     }
                 }
@@ -1186,13 +1283,7 @@ async fn run_large_worker(
     while let Some(task) = queue.pop(&signal).await {
         let result = task
             .session
-            .execute_part(
-                &task.upload,
-                &task.plan,
-                task.number,
-                large_cap.as_ref(),
-                &signal,
-            )
+            .execute_part(&task.upload, task.spec, large_cap.as_ref(), &signal)
             .await;
         if matches!(result, PartResult::Failed(_)) {
             signal.stop_only();
@@ -1213,7 +1304,7 @@ struct LargeDriver {
 }
 
 impl LargeDriver {
-    async fn run(self, mut rx: mpsc::UnboundedReceiver<ReadyJob>) {
+    async fn run(self, mut rx: mpsc::UnboundedReceiver<LargeJob>) {
         let mut open: JoinSet<()> = JoinSet::new();
         let mut heap: BinaryHeap<PendingLarge> = BinaryHeap::new();
         let mut channel_open = true;
@@ -1239,7 +1330,7 @@ impl LargeDriver {
                 };
                 let reserved = if channel_open {
                     self.pending_hash
-                        .count_higher(top.0.prepared.job().source.len(), top.0.index)
+                        .count_higher(top.0.lpt_len(), top.0.index())
                 } else {
                     0
                 };
@@ -1314,26 +1405,46 @@ impl LargeDriver {
         self.queue.close();
     }
 
-    fn spawn_session(&self, open: &mut JoinSet<()>, ready: ReadyJob) {
-        let UploadMethod::Multipart { plan } = ready.prepared.method() else {
-            unreachable!("large lane only runs multipart jobs");
-        };
+    fn spawn_session(&self, open: &mut JoinSet<()>, job: LargeJob) {
         let open_seq = self.queue.register_session();
-        let index = ready.index;
+        let index = job.index();
         let queue = self.queue.clone();
         let signal = self.signal.clone();
         let results = self.results.clone();
-        let init = SessionInit {
-            uploader: self.uploader.clone(),
-            prepared: ready.prepared,
-            metadata: ready.metadata,
-            precomputed_blake3: ready.precomputed_blake3,
-            whole_tree: ready.whole_tree,
-            activity: Some(self.activity.clone()),
-            hash_alloc: ready.hash_alloc,
+        let session: Pin<Box<dyn Future<Output = Result<SessionRun>> + Send>> = match job {
+            LargeJob::File(ready) => {
+                let ready = *ready;
+                let UploadMethod::Multipart { plan } = ready.prepared.method() else {
+                    unreachable!("large lane only runs multipart jobs");
+                };
+                let init = SessionInit {
+                    uploader: self.uploader.clone(),
+                    prepared: ready.prepared,
+                    metadata: ready.metadata,
+                    precomputed_blake3: ready.precomputed_blake3,
+                    whole_tree: ready.whole_tree,
+                    activity: Some(self.activity.clone()),
+                    hash_alloc: ready.hash_alloc,
+                };
+                Box::pin(run_multipart(
+                    init,
+                    plan,
+                    open_seq,
+                    queue.clone(),
+                    signal.clone(),
+                ))
+            }
+            LargeJob::Growing { prepared, .. } => {
+                let init = GrowingInit {
+                    uploader: self.uploader.clone(),
+                    prepared: *prepared,
+                    activity: Some(self.activity.clone()),
+                };
+                Box::pin(run_growing(init, open_seq, queue.clone(), signal.clone()))
+            }
         };
         open.spawn(async move {
-            let outcome = run_multipart(init, plan, open_seq, queue.clone(), signal.clone()).await;
+            let outcome = session.await;
             queue.unregister_session(open_seq);
             match outcome {
                 Ok(SessionRun::Finished(output)) => {

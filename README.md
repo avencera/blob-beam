@@ -166,11 +166,46 @@ println!(
 );
 ```
 
+A stream of unknown length goes through an `UploadWriter`, an `AsyncWrite` sink, and a file
+another task is still appending to goes through a `GrowingFile`, alone or inside a plan:
+
+```rust
+use blob_beam::upload::{
+    GrowingFile, GrowingJob, GrowingLen, StreamDigest, StreamPartSize, UploadPlan, WriterJob,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+
+// a stream: the part size is fixed now, from the size hint; finish() commits the object
+let mut writer = uploader.writer(WriterJob {
+    target: target("logs/run.zst")?,
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+    digest: StreamDigest::Report,
+    part_size: StreamPartSize::SizeHint(20 << 30),
+})?;
+writer.write_all(b"...").await?;
+let report = writer.finish().await?;
+
+// a growing file: the producer sends Committed(len) after each flush and Final(len) once
+let (progress, follow) = watch::channel(GrowingLen::Committed(0));
+let mut plan = UploadPlan::default();
+plan.growing.push(GrowingJob {
+    source: GrowingFile::open("/data/index.zblk", follow)?,
+    target: target("run/index.zblk")?,
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+    digest: StreamDigest::None,
+    expected_len: 40 << 30,
+});
+// ...the producer appends, then: progress.send_replace(GrowingLen::Final(len));
+```
+
 | Module | Use |
 |---|---|
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
 | `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |
@@ -481,6 +516,56 @@ in BLAKE3's own tree shape, which gives exactly what `b3sum` prints for the obje
 byte range). One part, or an empty file, is hashed as an ordinary root. A resumed upload uses
 the saved values of the parts it does not send again.
 
+### Streams and growing files
+
+A stream (`blob-beam put -`, `Uploader::writer`) or a growing file (`GrowingFile`) has no length
+until it ends, so the part size is fixed up front: the configured `--part-size`, grown until
+10,000 parts cover a size hint or expected length, or exactly `--part-size` (a power of two with
+`--blake3`). A stream that outgrows those 10,000 parts fails before part 10,001 is sent, and its
+upload is aborted.
+
+- **Lazy create.** Nothing is sent until the stream is known to be longer than one part; one
+  that ends within one part (an empty one included) goes as a single `PutObject`. A full part
+  goes out only once the next byte arrives, so the last part is always known to be last.
+- **Memory.** Part buffers come from the same pool as file uploads. A writer holds at most
+  `min(memory / part size, 2 × connections)` parts (the one it fills plus those on the wire)
+  and its writes wait for a buffer, so a fast producer never grows memory past the budget.
+  Writers take a writer slot, then a buffer, then a connection, the same order as file
+  sessions, so writers and plans never wait on each other in a cycle. One task interleaving
+  several writers needs memory for one part per writer plus one.
+- **Integrity.** Each part carries its CRC-64/NVME, Complete carries the combined
+  `FULL_OBJECT` CRC, and with `--blake3` every part buffer is hashed as a BLAKE3 subtree, merged
+  at the end into what `b3sum` prints. `--blake3-meta` is refused: the hash would have to be
+  sent before the bytes exist. Conditions, the write marker and the HEAD proof of an ambiguous
+  reply are those of file uploads.
+- **Failure.** A part that fails for good, a stream dropped or abandoned before `finish`, a
+  stream past the cap, or a producer mistake fails the upload and aborts its multipart upload,
+  so a truncated object is never completed. Every later write returns the failure. Streams keep
+  no journal and never resume: a killed process completes nothing and leaves its multipart
+  upload to `blob-beam uploads abort` or the bucket's lifecycle rule. A writer dropped outside
+  a Tokio runtime cannot abort; `UploadWriter::abort` waits for the abort.
+
+A `GrowingFile` is opened once and read with `pread` as its producer commits bytes. The producer
+must:
+
+- only append, and report a length (`GrowingLen::Committed`) only once those bytes are written
+  and flushed; lengths never go back;
+- send exactly one `GrowingLen::Final` with the file's whole length, and leave the file
+  untouched after it until the upload ends;
+- keep the path naming the same file (device and inode) until the upload ends.
+
+Dropping the sender without `Final`, a `Final` shorter than what was committed, a file shorter
+than what was committed, or a file replaced under its path fails and aborts the upload.
+spark-store's `write_zblk` and tar/zstd bundle writers fit this contract. Tantivy's own segment
+files (`.store`, `.fast`, `.term`, `.fieldnorm`) are not written strictly append-only while
+open, so upload them once closed, as ordinary files.
+
+In an `UploadPlan`, each growing job is a large-lane session ordered (largest first) by its
+`expected_len`. While it waits for bytes it holds one of the `max_open_uploads` slots but no
+buffer or connection, and it queues a part only once its bytes are committed, so the other
+sessions keep their workers. Its digest is a `StreamDigest`, so it can carry no metadata BLAKE3,
+and it belongs to no `WholeFileDigest` group.
+
 ## Single files
 
 ```sh
@@ -552,6 +637,7 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--blake3` | off | also compute the object's BLAKE3 (power-of-two parts) and print it |
 | `--blake3-meta[=KEY]` | off | pre-hash the object with BLAKE3 and send it as `x-amz-meta-KEY` (default `blake3`) |
 | `--state-dir` | `$XDG_STATE_HOME/blob-beam/uploads` | where multipart upload journals live |
+| `--size-hint` | none | with `put -`: the length the stream is expected to reach, which sizes its parts |
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
 `--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report
@@ -559,6 +645,24 @@ gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3
 `--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
 acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
 `conflict` and `unknown` print the report, then exit with status 1.
+
+### Streams: `put -`
+
+```sh
+# upload a stream from stdin; the size hint picks a part size that 10,000 parts cover
+tar -c ./pack | zstd | blob-beam put - s3://my-bucket/runs/r1/pack.tar.zst --size-hint 200GiB --blake3
+
+# exact part size, only create
+pg_dump db | blob-beam put - s3://my-bucket/dumps/db.sql --part-size 128MiB --if-absent --json
+```
+
+`put -` reads stdin until it closes and uploads it as one object (see
+[Streams and growing files](#streams-and-growing-files)). Without `--size-hint` the stream may
+reach 10,000 parts of `--part-size` (625 GiB at 64 MiB). A stream that ends within one part is
+one `PutObject`. `--if-absent`, `--if-match`, `--meta`, `--blake3`, `--json`, `-q` and the
+transport and S3 flags work as for files; `--blake3-meta` is refused. Nothing is journaled:
+if reading stdin fails, the upload is aborted, and a killed `put -` completes nothing (its
+multipart upload is left for `blob-beam uploads abort` or a lifecycle rule).
 
 ### Directory uploads: `put-tree`
 

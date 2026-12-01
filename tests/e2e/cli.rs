@@ -825,3 +825,118 @@ async fn put_tree_uploads_skips_by_size_honors_if_absent_and_refuses_symlinks() 
         Err(err) => panic!("unexpected error creating non-UTF-8 test file: {err}"),
     }
 }
+
+/// Runs the binary with `stdin` piped in and closed after it
+async fn run_with_stdin(
+    args: Vec<String>,
+    env: Vec<(&'static str, String)>,
+    stdin: Vec<u8>,
+) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let mut child = command(&args, &env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let feeder = std::thread::spawn(move || {
+            use std::io::Write;
+            // the binary may refuse its arguments before reading, closing the pipe early
+            let _ = pipe.write_all(&stdin);
+        });
+        let output = child.wait_with_output().unwrap();
+        feeder.join().unwrap();
+        output
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_stdin_streams_with_json() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    // more than two 5 MiB parts, so a multipart upload with an uneven last part
+    let body = data((11 << 20) + 5, 61);
+    let mut args = put_args(&mock, &state, Path::new("-"), "piped");
+    args.extend(
+        [
+            "-q",
+            "--json",
+            "--size-hint",
+            "12MiB",
+            "--blake3",
+            "--meta",
+            "run=r2",
+            "--if-absent",
+        ]
+        .map(String::from),
+    );
+    // BLAKE3 parts are a power of two: 8 MiB within the 16 MiB budget
+    let memory = args.iter().position(|arg| arg == "--memory").unwrap();
+    args[memory + 1] = "16MiB".into();
+    let output = run_with_stdin(args.clone(), upload_env(), body.clone()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(output.stderr.is_empty(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let stored = mock.object("/bucket/piped").unwrap();
+    assert_eq!(stored.data, body);
+    assert_eq!(stored.metadata["x-amz-meta-run"], "r2");
+    assert_eq!(report["status"], "uploaded");
+    assert_eq!(report["source"], serde_json::Value::Null);
+    assert_eq!(report["size"], body.len());
+    assert_eq!(report["etag"], stored.etag.as_str());
+    assert_eq!(report["crc64nvme"], to_header(crc64nvme(&body)));
+    assert_eq!(report["method"]["kind"], "multipart");
+    assert_eq!(report["method"]["count"], 2);
+    assert_eq!(report["method"]["part_size"], 8 << 20);
+    let blake3: Blake3Hex = report["blake3"].as_str().unwrap().parse().unwrap();
+    assert_eq!(blake3.as_bytes(), blake3::hash(&body).as_bytes());
+    assert_eq!(
+        mock.requests_of(Op::CompleteMultipartUpload)[0].headers["if-none-match"],
+        "*"
+    );
+
+    // a short stream is one PUT; nothing is journaled for either
+    let mut args = put_args(&mock, &state, Path::new("-"), "short");
+    args.extend(["-q", "--json"].map(String::from));
+    let output = run_with_stdin(args, upload_env(), b"hello from stdin".to_vec()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["method"]["kind"], "single");
+    assert_eq!(
+        mock.object("/bucket/short").unwrap().data,
+        &b"hello from stdin"[..]
+    );
+    assert_eq!(journaled_parts(&state), 0);
+    assert_eq!(mock.open_uploads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_stdin_refuses_what_a_stream_cannot_do() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let file = dir.path().join("x.bin");
+    std::fs::write(&file, b"x").unwrap();
+
+    let mut args = put_args(&mock, &state, Path::new("-"), "meta");
+    args.push("--blake3-meta".into());
+    let output = run_with_stdin(args, upload_env(), b"bytes".to_vec()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--blake3-meta needs the BLAKE3"),
+        "{stderr}"
+    );
+
+    let mut args = put_args(&mock, &state, &file, "hinted");
+    args.extend(["--size-hint", "1GiB"].map(String::from));
+    let output = run(args, upload_env()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--size-hint is for `put -`"), "{stderr}");
+    assert!(mock.requests().is_empty(), "nothing was sent");
+}
