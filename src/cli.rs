@@ -1,11 +1,11 @@
 //! The command line: `get`, `pull-stage`, `stage-sign`, `manifest` and `sync`
 //!
-//! [`run`] is the whole `blob-fetch` binary. A wrapper binary that wants its own name in help,
+//! [`run`] is the whole `blob-beam` binary. A wrapper binary that wants its own name in help,
 //! version and progress lines calls [`run_as`] instead:
 //!
 //! ```no_run
-//! fn main() -> blob_fetch::cli::Result<()> {
-//!     blob_fetch::cli::run_as("my-fetch")
+//! fn main() -> blob_beam::cli::Result<()> {
+//!     blob_beam::cli::run_as("my-fetch")
 //! }
 //! ```
 
@@ -33,7 +33,7 @@ use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 pub use eyre::Result;
 
 /// The name [`run`] uses in help, version and progress lines
-pub const DEFAULT_NAME: &str = "blob-fetch";
+pub const DEFAULT_NAME: &str = "blob-beam";
 
 /// Parsed command-line arguments
 #[derive(Parser)]
@@ -460,7 +460,7 @@ fn get_dest(source: &ObjectSource, out: &Path) -> Result<PathBuf> {
     Ok(out.join(name))
 }
 
-/// Runs the `blob-fetch` command line on this process's arguments
+/// Runs the `blob-beam` command line on this process's arguments
 pub fn run() -> Result<()> {
     run_as(DEFAULT_NAME)
 }

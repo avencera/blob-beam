@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use blob_fetch::bulk::{BulkOptions, run_bulk};
-use blob_fetch::engine::{DownloadJob, Verification};
-use blob_fetch::sigv4::{
+use blob_beam::bulk::{BulkOptions, run_bulk};
+use blob_beam::engine::{DownloadJob, Verification};
+use blob_beam::sigv4::{
     AmzDate, AwsCredentials, CanonicalRequest, S3Signer, Secret, authorization, canonical_query,
 };
-use blob_fetch::source::{Addressing, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
-use blob_fetch::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use blob_beam::source::{Addressing, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
+use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 
 use crate::server::{Logged, Reply, TestServer};
 use crate::support::{CHUNK, config, data, fetcher};
@@ -345,7 +345,7 @@ fn assert_signed_ok(request: &Logged) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bulk_downloads_share_one_connection_budget() {
     let server = TestServer::start().await;
-    let mut plan = blob_fetch::bulk::BulkPlan::default();
+    let mut plan = blob_beam::bulk::BulkPlan::default();
     let resolver = resolver(&server, false);
     for index in 0..6 {
         let key = format!("f{index}.bin");
@@ -354,7 +354,7 @@ async fn bulk_downloads_share_one_connection_budget() {
             data(4 * CHUNK as usize, index),
             Some("\"e\""),
         );
-        plan.files.push(blob_fetch::bulk::BulkFile {
+        plan.files.push(blob_beam::bulk::BulkFile {
             object: resolver
                 .resolve(&format!("s3://bucket/{key}").parse().unwrap())
                 .unwrap(),

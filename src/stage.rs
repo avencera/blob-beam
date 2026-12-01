@@ -354,7 +354,7 @@ pub async fn pull_stage(
     run_bulk(fetcher, BulkPlan { files, joins }, out_dir, stage.options).await
 }
 
-/// Writes `data` to a locked `<path>.blob-fetch.partial`, syncs it and renames it into place
+/// Writes `data` to a locked `<path>.blob-beam.partial`, syncs it and renames it into place
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = with_suffix(path, PARTIAL_SUFFIX);
     let mut file = open_locked(&tmp)?;

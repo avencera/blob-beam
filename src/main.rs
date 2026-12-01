@@ -1,5 +1,5 @@
-//! The `blob-fetch` binary
+//! The `blob-beam` binary
 
-fn main() -> blob_fetch::cli::Result<()> {
-    blob_fetch::cli::run()
+fn main() -> blob_beam::cli::Result<()> {
+    blob_beam::cli::run()
 }

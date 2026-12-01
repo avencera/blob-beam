@@ -2,10 +2,10 @@
 
 use std::num::NonZeroUsize;
 
-use blob_fetch::bulk::{BulkOptions, run_bulk};
-use blob_fetch::manifest::Manifest;
-use blob_fetch::source::{Addressing, S3Auth, S3Endpoint, SourceResolver};
-use blob_fetch::types::{Blake3Hex, Sha256Hex};
+use blob_beam::bulk::{BulkOptions, run_bulk};
+use blob_beam::manifest::Manifest;
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint, SourceResolver};
+use blob_beam::types::{Blake3Hex, Sha256Hex};
 
 use crate::server::TestServer;
 use crate::support::{CHUNK, config, data, fetcher};
@@ -102,7 +102,7 @@ async fn manifest_digest_mismatch_fails_unless_no_verify() {
         "{err:#}"
     );
     assert!(
-        !dir.path().join("x.bin").exists() && !dir.path().join("x.bin.blob-fetch.part").exists()
+        !dir.path().join("x.bin").exists() && !dir.path().join("x.bin.blob-beam.part").exists()
     );
 
     run_bulk(
@@ -123,7 +123,7 @@ async fn manifest_rejects_colliding_paths_before_downloading() {
         "version": 1,
         "files": [
             { "source": server.url("/a"), "rel_path": "a" },
-            { "source": server.url("/b"), "rel_path": "a.blob-fetch.part" }
+            { "source": server.url("/b"), "rel_path": "a.blob-beam.part" }
         ]
     })
     .to_string();

@@ -1,4 +1,4 @@
-//! Working files (`.blob-fetch.part`, `.blob-fetch.partial`): opened without following a
+//! Working files (`.blob-beam.part`, `.blob-beam.partial`): opened without following a
 //! symlink and held under an exclusive, non-blocking `flock`
 //!
 //! The lock lives on the open file description, so it lasts until every handle to it closes,
@@ -43,7 +43,7 @@ pub(crate) fn open_locked(path: &Path) -> Result<File> {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 bail!(
-                    "{} is locked by another blob-fetch download of the same file",
+                    "{} is locked by another blob-beam download of the same file",
                     path.display()
                 );
             }
@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn a_second_lock_fails_and_symlinks_are_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.blob-fetch.part");
+        let path = dir.path().join("a.blob-beam.part");
         std::fs::write(&path, b"keep").unwrap();
         let first = open_locked(&path).unwrap();
         // never truncated by opening
@@ -84,7 +84,7 @@ mod tests {
 
         let target = dir.path().join("elsewhere");
         std::fs::write(&target, b"precious").unwrap();
-        let link = dir.path().join("b.blob-fetch.part");
+        let link = dir.path().join("b.blob-beam.part");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(open_locked(&link).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");

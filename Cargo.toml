@@ -1,11 +1,11 @@
 [package]
-name = "blob-fetch"
+name = "blob-beam"
 version = "0.1.0"
 edition = "2024"
 authors = ["Praveen Perera"]
 description = "High-throughput resumable blob downloader for S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS"
 license = "Apache-2.0"
-repository = "https://github.com/avencera/blob-fetch"
+repository = "https://github.com/avencera/blob-beam"
 readme = "README.md"
 keywords = ["s3", "download", "cloudfront", "resumable", "blake3"]
 categories = ["command-line-utilities", "web-programming::http-client"]
@@ -13,7 +13,7 @@ publish = false
 
 [features]
 default = ["cli"]
-# the `blob_fetch::cli` module and the `blob-fetch` binary; library users can turn it off with
+# the `blob_beam::cli` module and the `blob-beam` binary; library users can turn it off with
 # `default-features = false` to leave out clap and color-eyre
 cli = ["dep:clap", "dep:color-eyre"]
 # HTTP/2 is opt-in at build time: turning on reqwest's `http2` here would otherwise unify into every
@@ -21,7 +21,7 @@ cli = ["dep:clap", "dep:color-eyre"]
 http2 = ["reqwest/http2"]
 
 [[bin]]
-name = "blob-fetch"
+name = "blob-beam"
 path = "src/main.rs"
 required-features = ["cli"]
 

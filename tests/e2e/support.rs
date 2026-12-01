@@ -5,10 +5,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use blob_fetch::engine::{DownloadJob, FetchConfig, Fetcher, Verification};
-use blob_fetch::retry::RetryPolicy;
-use blob_fetch::source::RemoteObject;
-use blob_fetch::types::RedactedUrl;
+use blob_beam::engine::{DownloadJob, FetchConfig, Fetcher, Verification};
+use blob_beam::retry::RetryPolicy;
+use blob_beam::source::RemoteObject;
+use blob_beam::types::RedactedUrl;
 
 pub const CHUNK: u64 = 64 * 1024;
 
@@ -69,6 +69,6 @@ pub fn job(url: &str, dest: &Path, verification: Verification) -> DownloadJob {
 }
 
 pub fn part_paths(dest: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let paths = blob_fetch::engine::PartPaths::for_dest(dest);
+    let paths = blob_beam::engine::PartPaths::for_dest(dest);
     (paths.part, paths.state)
 }

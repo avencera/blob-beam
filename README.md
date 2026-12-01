@@ -1,6 +1,6 @@
-# blob-fetch
+# blob-beam
 
-A resumable, parallel blob downloader, as a Rust library and the `blob-fetch` CLI. Sources:
+A resumable, parallel blob downloader, as a Rust library and the `blob-beam` CLI. Sources:
 
 - AWS S3 (`s3://`)
 - S3-compatible stores: Cloudflare R2, Backblaze B2, MinIO, Wasabi, Tigris and GCS S3 interop
@@ -14,13 +14,13 @@ Unix (Linux and macOS).
 ## Install
 
 ```sh
-cargo install --git https://github.com/avencera/blob-fetch           # the blob-fetch binary
-cargo install --git https://github.com/avencera/blob-fetch --features http2   # only if you need --http2
+cargo install --git https://github.com/avencera/blob-beam           # the blob-beam binary
+cargo install --git https://github.com/avencera/blob-beam --features http2   # only if you need --http2
 ```
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `cli` | on | `blob_fetch::cli` and the `blob-fetch` binary (clap, color-eyre) |
+| `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
 | `http2` | off | `--http2` / `FetchConfig::http2`, through reqwest's `http2` |
 
 `http2` is opt-in because turning on reqwest's `http2` unifies into every crate of a downstream
@@ -30,7 +30,7 @@ workspace, whose HTTPS clients would then negotiate h2 through ALPN.
 
 ```toml
 [dependencies]
-blob-fetch = { git = "https://github.com/avencera/blob-fetch", rev = "<sha>", default-features = false }
+blob-beam = { git = "https://github.com/avencera/blob-beam", rev = "<sha>", default-features = false }
 ```
 
 `default-features = false` leaves out clap and color-eyre.
@@ -38,12 +38,12 @@ blob-fetch = { git = "https://github.com/avencera/blob-fetch", rev = "<sha>", de
 ```rust
 use std::path::PathBuf;
 
-use blob_fetch::{
+use blob_beam::{
     DownloadJob, ExpectedDigest, FetchConfig, Fetcher, ObjectSource, SourceResolver,
     Verification,
 };
 
-let fetcher = Fetcher::new(FetchConfig::default(), blob_fetch::engine::silent())?;
+let fetcher = Fetcher::new(FetchConfig::default(), blob_beam::engine::silent())?;
 let source: ObjectSource = "s3://my-bucket/data/x.bin".parse()?;
 let job = DownloadJob {
     object: SourceResolver::default().resolve(&source)?,
@@ -70,8 +70,8 @@ let report = fetcher.download(&job).await?;
 A wrapper binary that ships the same CLI under its own name is three lines:
 
 ```rust
-fn main() -> blob_fetch::cli::Result<()> {
-    blob_fetch::cli::run_as("my-fetch")
+fn main() -> blob_beam::cli::Result<()> {
+    blob_beam::cli::run_as("my-fetch")
 }
 ```
 
@@ -83,7 +83,7 @@ fn main() -> blob_fetch::cli::Result<()> {
    - `416 bytes */0` is an empty file.
    - `200` means the server ignores ranges, and that same body is streamed straight to the part
      file.
-2. **Lock.** `<dest>.blob-fetch.part` is opened without following a symlink and locked with a
+2. **Lock.** `<dest>.blob-beam.part` is opened without following a symlink and locked with a
    non-blocking exclusive `flock` before the resume state is read or the file resized. A second
    download of the same destination, in this process or another, fails at once with "locked".
    The lock lasts until the file is renamed into place or the download gives up, and any write
@@ -112,7 +112,7 @@ fn main() -> blob_fetch::cli::Result<()> {
    blocking pool. A shared semaphore bounds the buffers in flight, so memory stays at about
    `connections × 2 × 2 MiB` plus one buffer per worker.
 6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
-   rewrites `<dest>.blob-fetch.state.json`. The state records:
+   rewrites `<dest>.blob-beam.state.json`. The state records:
    - the redacted source, for people reading the file
    - a fingerprint of the source: the BLAKE3 of scheme, host, port, path and the sorted query
      parameters, leaving out per-signing ones (`Policy`, `Signature`, `Key-Pair-Id`,
@@ -144,8 +144,8 @@ it is skipped when it exists with the expected or remote size, since there is no
 completion record beside it that would keep the output directory from being clean. `--force`
 downloads it again.
 
-The working files beside a destination are `<dest>.blob-fetch.part`,
-`<dest>.blob-fetch.state.json` (with its `.tmp`), and `<dest>.blob-fetch.partial` for joins
+The working files beside a destination are `<dest>.blob-beam.part`,
+`<dest>.blob-beam.state.json` (with its `.tmp`), and `<dest>.blob-beam.partial` for joins
 and `BLAKE3SUMS`. The long suffixes mean an object really named `data.part` downloads next to
 `data` without a clash.
 
@@ -173,21 +173,21 @@ queries as plain strings and parses them itself, so a malformed one is never ech
 
 ```sh
 # public S3 object, unsigned (the default when no AWS credentials exist)
-blob-fetch get s3://pmc-oa-opendata/README.txt ./README.txt --no-sign-request
+blob-beam get s3://pmc-oa-opendata/README.txt ./README.txt --no-sign-request
 
 # signed S3: env keys, or ~/.aws/credentials (AWS_PROFILE / --profile, AWS_SHARED_CREDENTIALS_FILE)
-AWS_REGION=us-west-2 blob-fetch get s3://my-bucket/data/x.parquet /data/ --sha256 <hex>
+AWS_REGION=us-west-2 blob-beam get s3://my-bucket/data/x.parquet /data/ --sha256 <hex>
 
 # Cloudflare R2 (virtual-hosted), MinIO (path-style automatically for IP/localhost endpoints)
-blob-fetch get s3://bucket/key out --endpoint-url https://<account>.r2.cloudflarestorage.com --region auto
-blob-fetch get s3://bucket/key out --endpoint-url http://127.0.0.1:9000
+blob-beam get s3://bucket/key out --endpoint-url https://<account>.r2.cloudflarestorage.com --region auto
+blob-beam get s3://bucket/key out --endpoint-url http://127.0.0.1:9000
 # Backblaze B2 / Wasabi / Tigris / GCS interop: same, with that provider's endpoint and region
 
 # presigned or CloudFront signed URL, BLAKE3-checked on every core
-blob-fetch get 'https://d111.cloudfront.net/a.bin?Policy=...&Signature=...&Key-Pair-Id=...' a.bin --blake3 <hex>
+blob-beam get 'https://d111.cloudfront.net/a.bin?Policy=...&Signature=...&Key-Pair-Id=...' a.bin --blake3 <hex>
 
 # GCS over HTTPS, optionally with an OAuth token (GOOGLE_OAUTH_ACCESS_TOKEN)
-blob-fetch get gs://gcp-public-data-landsat/index.csv.gz ./
+blob-beam get gs://gcp-public-data-landsat/index.csv.gz ./
 ```
 
 `gs://` requests send `Accept-Encoding: gzip`, and nothing is ever decompressed. GCS then sends
@@ -217,7 +217,7 @@ This pulls a run sealed by cloudlease's `infra/aws-staging/stage.sh` through Clo
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=~/.config/cloudlease/staging-signer.key
 export STAGE_SUMS_BLAKE3=<what stage.sh seal printed>
-blob-fetch pull-stage "$RUN" /data/pmc-pack
+blob-beam pull-stage "$RUN" /data/pmc-pack
 ```
 
 - **Signing.** It signs the custom policy `pull.sh` signs: `Resource
@@ -228,7 +228,7 @@ blob-fetch pull-stage "$RUN" /data/pmc-pack
   (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches `pull.sh sign`
   byte for byte; a golden test pins this.
 - **Ready-made query.** Instead of signing, `--signed-query` (`STAGE_SIGNED_QUERY`) or
-  `--signed-query-file` takes `pull.sh sign <run>` or `blob-fetch stage-sign <run>` output.
+  `--signed-query-file` takes `pull.sh sign <run>` or `blob-beam stage-sign <run>` output.
   The private key then stays on another host.
 - **Other origin.** `STAGE_ORIGIN` (`--origin`) sends requests somewhere else, such as a local
   mirror, while the signature still names `STAGE_DOMAIN`.
@@ -240,13 +240,13 @@ blob-fetch pull-stage "$RUN" /data/pmc-pack
   set. Every line must be `<64 lowercase hex>  <name>`, and every name must be `/`-separated
   `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing outside those names is ever fetched or
   written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
-  another's working file (`.blob-fetch.part`, `.blob-fetch.partial`, ...) or uses one as a
+  another's working file (`.blob-beam.part`, `.blob-beam.partial`, ...) or uses one as a
   directory, or if any existing component under the output directory is a symlink. The output
   directory itself may be a symlink.
 - **Downloads.** Every file is downloaded with the engine above and checked with BLAKE3.
   `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
   first.
-- **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-fetch.partial`
+- **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-beam.partial`
   while BLAKE3 hashes in the same pass. The result is checked and renamed to `<base>`. Parts are
   removed unless `--keep-parts`, and only after every join has succeeded. A part is skipped only
   when every joined file that reads it is already in place and checked.
@@ -256,7 +256,7 @@ blob-fetch pull-stage "$RUN" /data/pmc-pack
   `BLAKE3SUMS`/`ASSEMBLE` parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
   atomic renames still apply.
 
-`blob-fetch stage-sign <run>` prints the signed query, as `pull.sh sign <run>` does.
+`blob-beam stage-sign <run>` prints the signed query, as `pull.sh sign <run>` does.
 
 ## Manifests
 
@@ -276,7 +276,7 @@ blob-fetch pull-stage "$RUN" /data/pmc-pack
 ```
 
 ```sh
-blob-fetch manifest files.json /data/out --file-concurrency 8 [--no-verify] [--keep-parts]
+blob-beam manifest files.json /data/out --file-concurrency 8 [--no-verify] [--keep-parts]
 ```
 
 Unknown fields are rejected. Each entry takes at most one of `sha256` and `blake3`. The rules
@@ -288,9 +288,9 @@ A given `size` must match the remote size.
 ## S3 prefixes: `sync`
 
 ```sh
-blob-fetch sync s3://pmc-oa-opendata/ /data/pmc --no-sign-request --suffix .xml --max-files 1000 --file-concurrency 16
-blob-fetch sync s3://bucket/run7/ /data/run7 --endpoint-url https://<acct>.r2.cloudflarestorage.com --region auto
-blob-fetch sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one per line, '#' comments
+blob-beam sync s3://pmc-oa-opendata/ /data/pmc --no-sign-request --suffix .xml --max-files 1000 --file-concurrency 16
+blob-beam sync s3://bucket/run7/ /data/run7 --endpoint-url https://<acct>.r2.cloudflarestorage.com --region auto
+blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one per line, '#' comments
 ```
 
 - **Listing.** It lists with `ListObjectsV2`, following continuation tokens, or reads
