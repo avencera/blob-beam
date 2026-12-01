@@ -203,8 +203,9 @@ impl Overwrite {
 pub struct PartSize(NonZeroU64);
 
 impl PartSize {
-    /// The default: 64 MiB, so 4 GiB of buffers keep 64 parts in flight
-    pub const DEFAULT: Self = Self(NonZeroU64::new(64 * MIB).expect("non-zero"));
+    /// The default: 16 MiB, so 1 GiB of buffers keeps 64 parts in flight. On EC2 against
+    /// same-region S3, 64 parts of 16 MiB beat 64 of 64 MiB, in a quarter of the memory
+    pub const DEFAULT: Self = Self(NonZeroU64::new(16 * MIB).expect("non-zero"));
 
     /// The smallest part [`PartSize::scaled`] picks on its own
     pub const MIN_SCALED: Self = Self(NonZeroU64::new(8 * MIB).expect("non-zero"));
@@ -288,9 +289,9 @@ pub struct UploadBudget {
 }
 
 impl UploadBudget {
-    /// The default: 4 GiB of 64 MiB parts
+    /// The default: 1 GiB of 16 MiB parts
     pub const DEFAULT: Self = Self {
-        memory: 4 * GIB,
+        memory: GIB,
         part_size: PartSize::DEFAULT,
     };
 
@@ -435,7 +436,12 @@ mod tests {
 
     #[test]
     fn plans_stay_within_ten_thousand_parts() {
-        let plan = PartPlan::new(64 * MIB * 3 + 7, PartSize::DEFAULT, Provider::Aws).unwrap();
+        let plan = PartPlan::new(
+            64 * MIB * 3 + 7,
+            PartSize::new(64 * MIB).unwrap(),
+            Provider::Aws,
+        )
+        .unwrap();
         assert_eq!((plan.count(), plan.part_size()), (4, 64 * MIB));
         assert_eq!(plan.range(PartNumber::new(4).unwrap()), (3 * 64 * MIB, 7));
         // one byte over 10,000 minimum parts grows the part size to the next whole MiB
@@ -482,8 +488,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!((plan.part_size(), plan.count()), (16 * MIB, 5_001));
-        let plan = PartPlan::power_of_two(10_000 * 64 * MIB + 1, PartSize::DEFAULT, Provider::Aws)
-            .unwrap();
+        let plan = PartPlan::power_of_two(
+            10_000 * 64 * MIB + 1,
+            PartSize::new(64 * MIB).unwrap(),
+            Provider::Aws,
+        )
+        .unwrap();
         assert_eq!(plan.part_size(), 128 * MIB);
         // 5 GiB parts are not a power of two, so the largest is 4 GiB: 10,000 of them
         assert!(
@@ -511,7 +521,10 @@ mod tests {
 
     #[test]
     fn part_size_scales_down_for_medium_objects() {
-        let max = PartSize::DEFAULT;
+        let max = PartSize::new(64 * MIB).unwrap();
+        // the default caps medium objects at 16 MiB: 1 GiB over 64 connections
+        assert_eq!(PartSize::DEFAULT.scaled(GIB, 64).get(), 16 * MIB);
+        assert_eq!(PartSize::DEFAULT.scaled(10 * GIB, 64).get(), 16 * MIB);
         // 100 MiB over 32 connections: 4 MiB each, floored at 8 MiB
         assert_eq!(max.scaled(100 * MIB, 32).get(), 8 * MIB);
         // 1 GiB over 32 connections: 32 MiB parts, so all 32 connections carry one

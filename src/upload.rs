@@ -195,7 +195,7 @@ pub struct UploadConfig {
 }
 
 impl UploadConfig {
-    /// The defaults (parts of up to 64 MiB in 4 GiB of buffers, 16 MiB single-PUT limit, the provider's
+    /// The defaults (parts of up to 16 MiB in 1 GiB of buffers, 16 MiB single-PUT limit, the provider's
     /// checksum, unsigned payloads, default retries, page-cache dropping, one-second
     /// checkpoints) with journals in `state_dir`
     pub fn new(state_dir: StateDir) -> Self {

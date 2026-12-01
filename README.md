@@ -289,9 +289,10 @@ request budget. It is the building block for S3 uploads, and it differs from the
 
    A file up to `--single-put-max` (16 MiB) that fits the memory budget goes as one
    `PutObject`. Anything else is a multipart upload, all parts the same size but the last. The
-   part size is `--part-size` (64 MiB) at most, shrunk for a medium file to
+   part size is `--part-size` (16 MiB) at most, shrunk for a medium file to
    `max(8 MiB, size / connections)` (in whole MiB) so every connection carries a part, and grown
-   to the next whole MiB when 10,000 parts would not cover the file.
+   to the next whole MiB when 10,000 parts would not cover the file. Past about 156 GiB that
+   growth means fewer parts fit the memory budget at once, so raise `--memory` for such files.
    With `--blake3` the part size is rounded up to a power of two (doubled again while 10,000
    parts would not cover the file), so each part is one subtree of the object's BLAKE3 tree.
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
@@ -299,7 +300,7 @@ request budget. It is the building block for S3 uploads, and it differs from the
    `mtime` and `ctime` are recorded at open and checked again when the upload starts and before
    the `PutObject` or `CompleteMultipartUpload`; any change fails the upload and nothing is
    committed.
-3. **Buffers.** Part buffers come from one pool of `--memory` bytes (4 GiB), reused across parts
+3. **Buffers.** Part buffers come from one pool of `--memory` bytes (1 GiB), reused across parts
    and uploads. A buffer goes back to the pool only when the last reference to its bytes drops,
    so a body still owned by a connection is never overwritten. Each part is read and
    checksummed on the blocking pool before it waits for a request slot, so disk reads never hold
@@ -458,8 +459,8 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 | `--if-absent` | off | `If-None-Match: *` on the `PutObject` or `CompleteMultipartUpload` |
 | `--if-match <etag>` | off | `If-Match`; quotes are added when missing |
 | `--meta name=value` | none | user metadata (repeatable), lowercase names of `[a-z0-9._-]`, printable ASCII values, 2 KB in all |
-| `--part-size` | `64MiB` | largest multipart part, 5 MiB to 5 GiB (smaller files use `max(8 MiB, size / connections)`) |
-| `--memory` | `4GiB` | part buffer memory; at least one part |
+| `--part-size` | `16MiB` | largest multipart part, 5 MiB to 5 GiB (smaller files use `max(8 MiB, size / connections)`) |
+| `--memory` | `1GiB` | part buffer memory; at least one part |
 | `--single-put-max` | `16MiB` | largest file sent as one `PutObject` |
 | `--checksum` | `crc64nvme` on AWS, `none` elsewhere | `crc64nvme` or `none` |
 | `--provider` | from the endpoint host | `aws`, `r2`, `minio` or `other` |

@@ -316,10 +316,10 @@ struct PutArgs {
     meta: Vec<String>,
     /// Largest part for multipart uploads, 5MiB to 5GiB; smaller files use parts of
     /// max(8MiB, size / connections), and parts grow if 10,000 would not cover the file
-    #[arg(long, default_value = "64MiB")]
+    #[arg(long, default_value = "16MiB")]
     part_size: ByteSize,
     /// Memory for part buffers; parts in flight are min(connections, memory / part size)
-    #[arg(long, default_value = "4GiB")]
+    #[arg(long, default_value = "1GiB")]
     memory: ByteSize,
     /// Files up to this size go as one PUT
     #[arg(long, default_value = "16MiB")]
