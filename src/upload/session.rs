@@ -608,7 +608,7 @@ impl<'a> Session<'a> {
         let signed = self.uploader.inner.config.payload == PayloadSigning::Sha256
             && matches!(self.urls.auth, Auth::SigV4(_));
         let (buffer, crc, sha256, blake3) = tokio::task::spawn_blocking(move || -> Result<_> {
-            source.read_exact_at(buffer.as_mut_slice(), offset)?;
+            source.read_into(&mut buffer, offset)?;
             let bytes = buffer.as_ref();
             let crc = checksummed.then(|| Crc64Nvme::of(bytes));
             let sha256 = signed.then(|| Sha256Hex::digest(bytes));

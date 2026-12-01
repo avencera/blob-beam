@@ -4,7 +4,7 @@
 
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::drop_page_cache;
+use crate::upload::pool::PoolBuffer;
 
 /// The largest single `pread`; big parts are read in slices so one read never pins the kernel
 /// for a whole 5 GiB part
@@ -182,12 +183,12 @@ impl UploadSource {
         Ok(())
     }
 
-    /// Fills `buf` from `offset` within the range, blocking; a short file is an error, since it
-    /// means the file shrank
-    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let mut at = self.offset + offset;
-        for slice in buf.chunks_mut(READ_SLICE) {
-            self.file.read_exact_at(slice, at).map_err(|err| {
+    /// Fills `buffer` from `offset` within the range, blocking; a short file is an error, since
+    /// it means the file shrank
+    pub(crate) fn read_into(&self, buffer: &mut PoolBuffer, offset: u64) -> Result<()> {
+        buffer
+            .fill(&self.file, self.offset + offset, READ_SLICE)
+            .map_err(|err| {
                 if err.kind() == io::ErrorKind::UnexpectedEof {
                     eyre!(
                         "{} shrank during the upload; nothing was committed",
@@ -196,10 +197,7 @@ impl UploadSource {
                 } else {
                     eyre!("reading {}: {err}", self.path.display())
                 }
-            })?;
-            at += slice.len() as u64;
-        }
-        Ok(())
+            })
     }
 
     /// Drops `[offset, offset + len)` of the range from the page cache, once it is acknowledged
