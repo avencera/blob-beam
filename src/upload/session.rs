@@ -1875,8 +1875,21 @@ impl Session {
                 }
             })
             .await;
-        let Some(upload) = created.map_err(GaveUp::into_report)? else {
-            return Ok(None);
+        let upload = match created.map_err(GaveUp::into_report) {
+            Ok(Some(upload)) => upload,
+            unfinished => {
+                // a journaled run leaves attempts whose replies were lost to its next run; with
+                // no journal (a stream), nothing else will ever abort what they created
+                let stopped = matches!(unfinished, Ok(None));
+                let attempts = *window.lock().expect("window lock");
+                if self.ledger.is_none()
+                    && (stopped || retried.load(Ordering::Relaxed))
+                    && let Some(attempts) = attempts
+                {
+                    self.sweep(None, attempts).await;
+                }
+                return unfinished;
+            }
         };
         // with one attempt, the reply came from the only upload it made
         let orphans = window

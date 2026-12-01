@@ -495,3 +495,41 @@ async fn infeasible_writers_are_refused_before_anything_is_sent() {
     drop(writer);
     assert!(mock.requests().is_empty(), "nothing was sent");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_made_by_a_lost_create_is_aborted_when_create_then_fails() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    // the first Create takes effect but its reply is lost; the retry is denied
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        Fault::LoseResponse { clobber: false },
+        1,
+    );
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>".into(),
+        },
+        10,
+    );
+    let (uploader, _) = uploader(4, 8);
+    let mut writer = uploader
+        .writer(writer_job(&mock, "orphan", Overwrite::Always))
+        .unwrap();
+    // a write may or may not see the failure first; finish always does
+    let _ = writer
+        .write_all(&data(usize::try_from(2 * PART + 1).unwrap(), 11))
+        .await;
+    let error = format!("{:#}", writer.finish().await.unwrap_err());
+    assert!(error.contains("AccessDenied"), "{error}");
+    assert_eq!(mock.requests_of(Op::CreateMultipartUpload).len(), 2);
+    // no journal will clean up after the lost reply, so the run itself did
+    assert_eq!(mock.requests_of(Op::ListMultipartUploads).len(), 1);
+    assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
+    assert_eq!(mock.open_uploads(), 0);
+    assert!(mock.object("/bucket/orphan").is_none());
+}
