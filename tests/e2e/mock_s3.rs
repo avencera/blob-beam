@@ -36,6 +36,7 @@ pub enum Op {
     CompleteMultipartUpload,
     AbortMultipartUpload,
     ListMultipartUploads,
+    ListObjectsV2,
     HeadObject,
 }
 
@@ -69,6 +70,13 @@ pub enum Fault {
     LoseResponse { clobber: bool },
     /// Serve the request but reply with a wrong ETag
     WrongETag,
+    /// After reading the request body, optionally signal `arrived`, wait for one permit from
+    /// `gate`, then continue normally (`then: None`) or apply `then`
+    WaitThen {
+        arrived: Option<Arc<tokio::sync::Semaphore>>,
+        gate: Arc<tokio::sync::Semaphore>,
+        then: Option<Box<Fault>>,
+    },
 }
 
 /// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`)
@@ -137,6 +145,8 @@ pub struct S3State {
     pub list_parts_page: usize,
     /// The most uploads one `ListMultipartUploads` page lists, whatever `max-uploads` asks
     pub list_uploads_page: usize,
+    /// The most objects one `ListObjectsV2` page lists
+    pub list_objects_page: usize,
     pub next_upload: u64,
     pub inflight: usize,
     pub max_inflight: usize,
@@ -174,6 +184,7 @@ impl MockS3 {
             min_part_size: 5 << 20,
             list_parts_page: 1000,
             list_uploads_page: 1000,
+            list_objects_page: 1000,
             next_upload: 1,
             inflight: 0,
             max_inflight: 0,
@@ -370,6 +381,7 @@ fn op_of(method: &str, query: &HashMap<String, String>) -> Option<Op> {
         "DELETE" if has("uploadId") => Op::AbortMultipartUpload,
         "GET" if has("uploadId") => Op::ListParts,
         "GET" if has("uploads") => Op::ListMultipartUploads,
+        "GET" if query.get("list-type").map(String::as_str) == Some("2") => Op::ListObjectsV2,
         "HEAD" => Op::HeadObject,
         _ => return None,
     })
@@ -546,6 +558,20 @@ async fn serve_request(
         return Ok(());
     }
     log(read);
+    let fault = match fault {
+        Some(Fault::WaitThen {
+            arrived,
+            gate,
+            then,
+        }) => {
+            if let Some(arrived) = arrived {
+                arrived.add_permits(1);
+            }
+            let _ = gate.acquire().await;
+            then.map(|inner| *inner)
+        }
+        other => other,
+    };
     let body = Bytes::from(body);
     let reply = {
         let mut state = state.lock().unwrap();
@@ -797,7 +823,11 @@ fn contract(
                 }
             }
         }
-        Op::ListParts | Op::AbortMultipartUpload | Op::ListMultipartUploads | Op::HeadObject => {
+        Op::ListParts
+        | Op::AbortMultipartUpload
+        | Op::ListMultipartUploads
+        | Op::ListObjectsV2
+        | Op::HeadObject => {
             if conditional || metadata {
                 return bad("no conditions or metadata here");
             }
@@ -1024,6 +1054,7 @@ fn route(
         }
         Op::CompleteMultipartUpload => complete(state, path, &upload_id, headers, &body),
         Op::ListMultipartUploads => list_uploads(state, path, query),
+        Op::ListObjectsV2 => list_objects_v2(state, path, query),
         Op::AbortMultipartUpload => match state.uploads.remove(&upload_id) {
             Some(_) => Reply::new(204, Bytes::new()),
             None => Reply::error(404, "NoSuchUpload", "no such upload"),
@@ -1291,6 +1322,75 @@ fn list_uploads(state: &S3State, path: &str, query: &HashMap<String, String>) ->
         200,
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>{bucket}</Bucket><KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker>{next}<Prefix>{prefix}</Prefix><MaxUploads>{max}</MaxUploads><IsTruncated>{truncated}</IsTruncated>{uploads}</ListMultipartUploadsResult>"
+        ),
+    )
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// `ListObjectsV2` of the bucket at `path`: objects whose key starts with `prefix`, sorted by
+/// key, paginated by `list_objects_page` with `continuation-token`
+fn list_objects_v2(state: &S3State, path: &str, query: &HashMap<String, String>) -> Reply {
+    let bucket = path.trim_matches('/');
+    let prefix = query.get("prefix").map_or("", String::as_str);
+    let decode = |key: &str| {
+        percent_encoding::percent_decode_str(key)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let mut listed: Vec<(String, usize, String)> = state
+        .objects
+        .iter()
+        .filter_map(|(obj_path, object)| {
+            let (obj_bucket, key) = bucket_and_key(obj_path);
+            let key = decode(key);
+            (obj_bucket == bucket && key.starts_with(prefix)).then_some((
+                key,
+                object.data.len(),
+                object.etag.clone(),
+            ))
+        })
+        .collect();
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let start: usize = query
+        .get("continuation-token")
+        .and_then(|token| token.strip_prefix("tok-"))
+        .and_then(|index| index.parse().ok())
+        .unwrap_or(0)
+        .min(listed.len());
+    let max = state.list_objects_page.max(1);
+    let rest = &listed[start..];
+    let page = &rest[..rest.len().min(max)];
+    let truncated = rest.len() > page.len();
+    let next = if truncated {
+        format!(
+            "<NextContinuationToken>tok-{}</NextContinuationToken>",
+            start + page.len()
+        )
+    } else {
+        String::new()
+    };
+    let contents: String = page
+        .iter()
+        .map(|(key, size, etag)| {
+            format!(
+                "<Contents><Key>{}</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{size}</Size></Contents>",
+                xml_escape(key),
+                xml_escape(etag)
+            )
+        })
+        .collect();
+    Reply::xml(
+        200,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{bucket}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{max}</MaxKeys><IsTruncated>{truncated}</IsTruncated>{contents}{next}</ListBucketResult>",
+            xml_escape(prefix),
+            page.len()
         ),
     )
 }

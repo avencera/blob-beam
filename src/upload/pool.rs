@@ -56,6 +56,16 @@ impl BufferPool {
         }
     }
 
+    /// The budget in KiB [`UNIT`]s
+    pub(crate) fn total_units(&self) -> u64 {
+        self.inner.total_units
+    }
+
+    /// How many KiB [`UNIT`]s a `len`-byte buffer consumes
+    pub(crate) fn units_for(len: u64) -> u64 {
+        units(len)
+    }
+
     /// Whether one buffer of `len` bytes fits the budget at all
     pub(crate) fn fits(&self, len: u64) -> bool {
         units(len) <= self.inner.total_units
@@ -66,13 +76,28 @@ impl BufferPool {
         self.inner.total_units / units(len).max(1)
     }
 
-    /// Waits for `len` bytes of the budget and lends a buffer of exactly `len` bytes; refuses a
-    /// length the budget can never hold rather than waiting forever
-    pub(crate) async fn acquire(&self, len: u64) -> Result<PoolBuffer> {
+    /// Waits for `len` bytes of the budget and lends a buffer of exactly `len` bytes, first
+    /// taking the same KiB units from `cap` when given (so the large lane stays under
+    /// `total_units - small_reserve_units` while the small lane runs); refuses a length the
+    /// budget can never hold rather than waiting forever
+    pub(crate) async fn acquire_capped(
+        &self,
+        len: u64,
+        cap: Option<&Arc<Semaphore>>,
+    ) -> Result<PoolBuffer> {
         if !self.fits(len) {
             bail!("a {len}-byte buffer is larger than the whole upload memory budget");
         }
         let permits = u32::try_from(units(len)).map_err(|_| eyre!("buffer too large"))?;
+        let cap_permit = match cap {
+            Some(cap) => Some(
+                cap.clone()
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| eyre!("lane buffer cap closed"))?,
+            ),
+            None => None,
+        };
         let permit = self
             .inner
             .memory
@@ -87,6 +112,7 @@ impl BufferPool {
             buffer,
             pool: self.inner.clone(),
             _permit: permit,
+            _cap: cap_permit,
         })
     }
 
@@ -134,6 +160,8 @@ pub(crate) struct PoolBuffer {
     pool: Arc<Inner>,
     // released after `Drop::drop` has put the buffer back
     _permit: OwnedSemaphorePermit,
+    // optional lane-cap permit released after `_permit`
+    _cap: Option<OwnedSemaphorePermit>,
 }
 
 impl PoolBuffer {
@@ -178,23 +206,25 @@ mod tests {
     async fn buffers_come_back_only_when_the_last_bytes_drop_and_are_reused() {
         let pool = BufferPool::new(8 * 1024);
         assert!(!pool.fits(8 * 1024 + 1));
-        assert!(pool.acquire(8 * 1024 + 1).await.is_err());
+        assert!(pool.acquire_capped(8 * 1024 + 1, None).await.is_err());
         assert_eq!(pool.buffers_of(4 * 1024), 2);
 
-        let mut first = pool.acquire(4096).await.unwrap();
+        let mut first = pool.acquire_capped(4096, None).await.unwrap();
         first.as_mut_slice().fill(7);
         let first_ptr = first.as_ref().as_ptr();
         let bytes = first.freeze();
         let clone = bytes.clone();
-        let _second = pool.acquire(4096).await.unwrap();
+        let _second = pool.acquire_capped(4096, None).await.unwrap();
         // the budget is spent until both clones of the first buffer drop
-        let waiting = tokio::time::timeout(Duration::from_millis(50), pool.acquire(4096)).await;
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(50), pool.acquire_capped(4096, None)).await;
         assert!(waiting.is_err());
         drop(bytes);
-        let waiting = tokio::time::timeout(Duration::from_millis(50), pool.acquire(4096)).await;
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(50), pool.acquire_capped(4096, None)).await;
         assert!(waiting.is_err());
         drop(clone);
-        let third = pool.acquire(4000).await.unwrap();
+        let third = pool.acquire_capped(4000, None).await.unwrap();
         assert_eq!(third.as_ref().len(), 4000);
         assert_eq!(
             third.as_ref().as_ptr(),
@@ -205,7 +235,7 @@ mod tests {
         drop(third);
         drop(_second);
         // a larger buffer evicts free ones to stay within the budget
-        let big = pool.acquire(8192).await.unwrap();
+        let big = pool.acquire_capped(8192, None).await.unwrap();
         assert_eq!(big.as_ref().len(), 8192);
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 8192);
     }
@@ -214,12 +244,12 @@ mod tests {
     async fn a_small_buffer_never_borrows_a_large_one() {
         // 9 KiB: one 8 KiB part and one 1 KiB part at a time
         let pool = BufferPool::new(9 * 1024);
-        drop(pool.acquire(8192).await.unwrap());
+        drop(pool.acquire_capped(8192, None).await.unwrap());
         // the free 8 KiB buffer is too big for a 1 KiB share, so a 1 KiB one is made instead
-        let small = pool.acquire(1024).await.unwrap();
+        let small = pool.acquire_capped(1024, None).await.unwrap();
         assert_eq!(small.buffer.capacity(), 1024);
         // the 8 KiB buffer is still there for the large part, and the pool holds 9 KiB in all
-        let large = pool.acquire(8192).await.unwrap();
+        let large = pool.acquire_capped(8192, None).await.unwrap();
         assert_eq!(large.buffer.capacity(), 8192);
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 9 * 1024);
     }

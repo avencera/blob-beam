@@ -26,6 +26,10 @@ lib-deps:
 
 check: fmt clippy test lib-deps
 
+# local throughput harness comparing the reference schedule against P3a's global scheduler
+bench-upload:
+    cargo test --release --test bench_upload -- --ignored --nocapture
+
 # build the crate as crates.io receives it, then build it as a dependency with each
 # feature set, the way a downstream crate would
 package *args:

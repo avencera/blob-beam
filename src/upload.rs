@@ -1,10 +1,15 @@
-//! S3 uploads: one local file, or a byte range of one, to one object
+//! S3 uploads: one local file, a byte range of one, or a multi-object [`UploadPlan`] through
+//! one global two-lane scheduler
 //!
 //! [`Uploader::prepare`] turns an [`UploadJob`] into a [`PreparedUpload`] only if it can run:
-//! provider limits, the provider's conditional-write support, and the part size against the
-//! memory budget are all checked there, and a single `PutObject` or a multipart plan is chosen.
-//! [`Uploader::upload`] then sends it and says what happened as an [`UploadOutcome`]: an
-//! upload whose reply was lost is proved with `HeadObject` before it counts as done.
+//! provider limits, the provider's conditional-write support, metadata room for any
+//! [`ContentDigest::Metadata`] hash, and the part size against the memory budget are all
+//! checked there, and a single `PutObject` or a multipart plan is chosen.
+//! [`Uploader::prepare_plan`] checks an entire [`UploadPlan`] (target collisions and
+//! [`WholeFileDigest`] groups included) before any byte is sent. [`Uploader::upload`] and
+//! [`Uploader::upload_plan`] both run on the same global scheduler and report each object's
+//! [`UploadOutcome`]: an upload whose reply was lost is proved with `HeadObject` before it
+//! counts as done.
 //!
 //! A part is read with `pread` from the source's one descriptor into a buffer from a pool sized
 //! by the [`UploadBudget`], checksummed (and, with [`ContentDigest::Report`], hashed as a BLAKE3
@@ -126,7 +131,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use eyre::{Result, bail};
@@ -144,7 +149,9 @@ mod journal;
 mod limits;
 mod listing;
 mod metadata;
+mod plan;
 mod pool;
+mod scheduler;
 mod session;
 mod target;
 
@@ -157,11 +164,17 @@ pub use limits::{
 };
 pub use listing::{AbortOutcome, MultipartUploadInfo, S3BucketTarget};
 pub use metadata::{
-    META_PREFIX, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
+    META_PREFIX, MetadataName, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
+};
+pub use plan::{
+    BulkUploadOptions, BulkUploadReport, DEFAULT_HASH_AHEAD_BYTES, DEFAULT_MAX_OPEN_UPLOADS,
+    DEFAULT_SMALL_STREAMS, PreparedUploadPlan, TreeFile, UploadPlan, WholeFileDigest,
+    WholeFileDigestMode, WholeFileDigestReport, walk_tree,
 };
 pub use target::{RemoteObjectInfo, S3ObjectTarget};
 
 use limits::format_bytes;
+use plan::BLAKE3_HEX_LEN;
 use pool::BufferPool;
 use target::ObjectUrls;
 
@@ -410,6 +423,16 @@ pub enum UploadEvent {
         /// What happened
         message: String,
     },
+    /// Periodic progress snapshot during a bulk plan run (when
+    /// [`BulkUploadOptions::progress_interval`] is set)
+    Progress {
+        /// `UploadPart` requests currently holding a transport slot on the wire
+        active_parts: usize,
+        /// `PutObject` requests currently holding a transport slot on the wire
+        active_puts: usize,
+        /// Body bytes acknowledged by the store so far across this uploader
+        bytes_confirmed: u64,
+    },
 }
 
 impl fmt::Display for UploadEvent {
@@ -442,8 +465,30 @@ impl fmt::Display for UploadEvent {
                 "resuming {target}: {parts_done} of {parts_total} parts already stored"
             ),
             Self::Notice { target, message } => write!(f, "{target}: {message}"),
+            Self::Progress {
+                active_parts,
+                active_puts,
+                bytes_confirmed,
+            } => write!(
+                f,
+                "progress: {active_parts} active parts, {active_puts} active puts, {:.1} MB confirmed",
+                *bytes_confirmed as f64 / 1e6
+            ),
         }
     }
+}
+
+/// Instantaneous activity counters across every upload sharing an [`Uploader`]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct UploadCounters {
+    /// `UploadPart` requests currently holding a transport slot on the wire
+    pub active_parts: usize,
+    /// `PutObject` requests currently holding a transport slot on the wire
+    pub active_puts: usize,
+    /// Body bytes handed to connections so far, retries included
+    pub bytes_sent: u64,
+    /// Body bytes acknowledged by the store so far
+    pub bytes_confirmed: u64,
 }
 
 /// A callback for [`UploadEvent`]s
@@ -503,6 +548,9 @@ struct Inner {
     pool: BufferPool,
     events: UploadEventSink,
     bytes_sent: AtomicU64,
+    bytes_confirmed: AtomicU64,
+    active_parts: AtomicUsize,
+    active_puts: AtomicUsize,
 }
 
 /// The shared uploader: one [`Transport`] (HTTP client and request budget) and one buffer
@@ -545,6 +593,9 @@ impl Uploader {
                 config,
                 events,
                 bytes_sent: AtomicU64::new(0),
+                bytes_confirmed: AtomicU64::new(0),
+                active_parts: AtomicUsize::new(0),
+                active_puts: AtomicUsize::new(0),
             }),
         }
     }
@@ -564,6 +615,20 @@ impl Uploader {
         self.inner.bytes_sent.load(Ordering::Relaxed)
     }
 
+    /// Instantaneous active request counts and byte totals across this uploader
+    pub fn counters(&self) -> UploadCounters {
+        UploadCounters {
+            active_parts: self.inner.active_parts.load(Ordering::Relaxed),
+            active_puts: self.inner.active_puts.load(Ordering::Relaxed),
+            bytes_sent: self.inner.bytes_sent.load(Ordering::Relaxed),
+            bytes_confirmed: self.inner.bytes_confirmed.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn pool_fits(&self, len: u64) -> bool {
+        self.inner.pool.fits(len)
+    }
+
     fn emit(&self, event: UploadEvent) {
         (self.inner.events)(&event);
     }
@@ -573,6 +638,14 @@ impl Uploader {
     /// budget, and otherwise a multipart plan whose part size fits both S3's limits and the
     /// budget
     pub fn prepare(&self, job: UploadJob) -> Result<PreparedUpload> {
+        self.prepare_inner(job, None)
+    }
+
+    pub(crate) fn prepare_inner(
+        &self,
+        job: UploadJob,
+        forced_part_size: Option<u64>,
+    ) -> Result<PreparedUpload> {
         let provider = job.target.provider;
         if job.overwrite.is_conditional() && !provider.conditional_writes() {
             bail!(
@@ -584,6 +657,9 @@ impl Uploader {
         if config.checkpoint_interval.is_zero() {
             bail!("the journal checkpoint interval must be positive");
         }
+        if let Some(key) = job.digest.metadata_key() {
+            job.metadata.check_additional(&[(key, BLAKE3_HEX_LEN)])?;
+        }
         let checksum = config
             .checksum
             .unwrap_or_else(|| provider.default_checksum());
@@ -594,11 +670,16 @@ impl Uploader {
         let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
-            let plan = match job.digest {
-                ContentDigest::None => PartPlan::new(len, config.budget.part_size(), provider)?,
-                ContentDigest::Report => {
-                    PartPlan::power_of_two(len, config.budget.part_size(), provider)?
-                }
+            let plan = match forced_part_size {
+                Some(size) => PartPlan::with_exact_part_size(len, size, provider)?,
+                None => match &job.digest {
+                    ContentDigest::None | ContentDigest::Metadata { .. } => {
+                        PartPlan::new(len, config.budget.part_size(), provider)?
+                    }
+                    ContentDigest::Report => {
+                        PartPlan::power_of_two(len, config.budget.part_size(), provider)?
+                    }
+                },
             };
             if !pool.fits(plan.part_size()) {
                 bail!(
@@ -624,13 +705,37 @@ impl Uploader {
         })
     }
 
-    /// Uploads a prepared object; see [`UploadOutcome`] for what `Ok` can mean, and the module
-    /// docs for how a journaled multipart upload resumes. Errors are failures this run is sure
-    /// of: nothing was committed by it. A multipart upload is then either aborted (and its
-    /// journal removed) or left to resume, as is an upload whose future is dropped; an
-    /// [`UploadLeftOpen`] error says the abort itself failed
+    /// Validates an entire [`UploadPlan`] before any byte is sent: every job goes through
+    /// [`Uploader::prepare`], colliding targets are refused, and every [`WholeFileDigest`]
+    /// group is checked for contiguity, alignment and metadata capacity
+    pub fn prepare_plan(&self, plan: &UploadPlan) -> Result<PreparedUploadPlan> {
+        plan::prepare_plan(self, plan)
+    }
+
+    /// Uploads a prepared object on the shared upload scheduler; see [`UploadOutcome`] for
+    /// what `Ok` can mean, and the module docs for how a journaled multipart upload resumes.
+    /// Errors are failures this run is sure of: nothing was committed by it. A multipart upload
+    /// is then either aborted (and its journal removed) or left to resume, as is an upload whose
+    /// future is dropped; an [`UploadLeftOpen`] error says the abort itself failed
     pub async fn upload(&self, prepared: &PreparedUpload) -> Result<UploadReport> {
-        session::run(self, prepared).await
+        scheduler::run_single(self, prepared).await
+    }
+
+    /// Uploads every object in `plan` under one global scheduler (LPT large lane with shared
+    /// oldest-open-first part queue, independent small lane with reserved buffer space, and
+    /// bounded hash-ahead for metadata digests)
+    ///
+    /// Every job is prepared up front via [`Uploader::prepare_plan`], so infeasible plans fail
+    /// before any byte is sent. On the first fatal error, no new work is scheduled, in-flight
+    /// requests drain, every interrupted multipart session flushes and keeps its journal for
+    /// resume, and that error is returned
+    pub async fn upload_plan(
+        &self,
+        plan: &UploadPlan,
+        options: BulkUploadOptions,
+    ) -> Result<BulkUploadReport> {
+        let prepared = self.prepare_plan(plan)?;
+        scheduler::run_plan(self, prepared, options).await
     }
 
     /// What the store holds at `target` (`HeadObject` in checksum mode), or `None` when there is

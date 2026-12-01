@@ -32,7 +32,7 @@ use crate::types::Blake3Hex;
 use crate::upload::digest::{ContentDigest, PartHash};
 use crate::upload::file::FileIdentity;
 use crate::upload::limits::{ChecksumMode, Overwrite, PartPlan, PayloadSigning, Provider};
-use crate::upload::metadata::WriteMarker;
+use crate::upload::metadata::{ObjectMetadata, WriteMarker};
 use crate::upload::target::S3ObjectTarget;
 use crate::upload::{PreparedUpload, UploadJob};
 use crate::workfile::open_locked;
@@ -248,7 +248,12 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn of(prepared: &PreparedUpload, plan: &PartPlan, payload: PayloadSigning) -> Self {
+    pub(crate) fn of(
+        prepared: &PreparedUpload,
+        plan: &PartPlan,
+        payload: PayloadSigning,
+        metadata: &ObjectMetadata,
+    ) -> Self {
         let job = &prepared.job;
         Self {
             endpoint: endpoint_label(&job.target.endpoint),
@@ -263,8 +268,8 @@ impl Binding {
             parts: plan.count(),
             checksum: prepared.checksum,
             payload,
-            digest: job.digest,
-            metadata: job.metadata.fingerprint(),
+            digest: job.digest.clone(),
+            metadata: metadata.fingerprint(),
             overwrite: OverwriteBinding::from(&job.overwrite),
         }
     }
@@ -311,6 +316,9 @@ pub(crate) struct PartRecord {
     pub(crate) size: u64,
     pub(crate) crc64nvme: Option<Crc64Nvme>,
     pub(crate) blake3: Option<PartHash>,
+    /// File-relative subtree hash for [`crate::upload::WholeFileDigestMode::Report`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_blake3: Option<PartHash>,
 }
 
 /// When `CreateMultipartUpload` attempts were sent, from the first to the last: an upload a lost
@@ -360,14 +368,14 @@ impl FullParts {
         parts: Vec<PartRecord>,
         plan: &PartPlan,
         checksum: ChecksumMode,
-        digest: ContentDigest,
+        digest: &ContentDigest,
     ) -> Option<Self> {
         let complete = parts.len() == usize::from(plan.count())
             && plan.numbers().zip(&parts).all(|(number, part)| {
                 part.number == number
                     && part.size == plan.range(number).1
                     && part.crc64nvme.is_some() == (checksum == ChecksumMode::Crc64Nvme)
-                    && part.blake3.is_some() == (digest == ContentDigest::Report)
+                    && part.blake3.is_some() == digest.is_report()
             });
         complete.then_some(Self(parts))
     }
@@ -603,10 +611,11 @@ mod tests {
             size,
             crc64nvme: Some(Crc64Nvme::from_u64(u64::from(number))),
             blake3: None,
+            file_blake3: None,
         };
         let full = vec![part(1, 5 * mib), part(2, 5 * mib), part(3, 3)];
-        let of = |parts: Vec<PartRecord>, checksum, digest| {
-            FullParts::of(parts, &plan, checksum, digest).map(FullParts::into_vec)
+        let of = |parts: Vec<PartRecord>, checksum, digest: ContentDigest| {
+            FullParts::of(parts, &plan, checksum, &digest).map(FullParts::into_vec)
         };
         assert_eq!(
             of(full.clone(), ChecksumMode::Crc64Nvme, ContentDigest::None),
@@ -698,6 +707,7 @@ mod tests {
                 size: 5,
                 crc64nvme: Some(Crc64Nvme::from_u64(7)),
                 blake3: None,
+                file_blake3: None,
             }],
         };
         let json = serde_json::to_value(&stage).unwrap();

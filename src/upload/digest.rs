@@ -21,9 +21,10 @@ use eyre::{Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::types::Blake3Hex;
+use crate::upload::metadata::MetadataName;
 
 /// Whether an upload also computes the object's BLAKE3
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentDigest {
     /// No BLAKE3; integrity rests on the checksum the store verifies
@@ -33,6 +34,35 @@ pub enum ContentDigest {
     /// BLAKE3 in [`crate::upload::UploadReport::blake3`]; multipart uploads then use
     /// power-of-two part sizes
     Report,
+    /// Hash the object's bytes before sending it (mmap + rayon, overlapped in a plan's
+    /// hash-ahead stage), attach the 64-hex BLAKE3 as `x-amz-meta-<key>`, and return it in
+    /// [`crate::upload::UploadReport::blake3`]
+    Metadata {
+        /// The user-metadata name (without `x-amz-meta-`), for example `blake3`
+        key: MetadataName,
+    },
+}
+
+impl ContentDigest {
+    /// Convenience constructor for [`ContentDigest::Metadata`] from a metadata name
+    pub fn metadata(key: &str) -> Result<Self> {
+        Ok(Self::Metadata {
+            key: MetadataName::new(key)?,
+        })
+    }
+
+    /// Whether part buffers must be hashed as BLAKE3 subtrees during upload
+    pub(crate) fn is_report(&self) -> bool {
+        matches!(self, Self::Report)
+    }
+
+    /// The metadata key when pre-upload hashing is requested
+    pub(crate) fn metadata_key(&self) -> Option<&MetadataName> {
+        match self {
+            Self::Metadata { key } => Some(key),
+            Self::None | Self::Report => None,
+        }
+    }
 }
 
 /// One part's piece of the object's BLAKE3: the chaining value of its subtree, or the root
@@ -93,8 +123,12 @@ impl PartTree {
         Ok(Self { len, part_size })
     }
 
-    fn parts(&self) -> u64 {
+    pub(crate) fn parts(&self) -> u64 {
         self.len.div_ceil(self.part_size).max(1)
+    }
+
+    pub(crate) fn part_size(&self) -> u64 {
+        self.part_size
     }
 
     /// Hashes part `index` (0-based), whose bytes start at `index * part_size` of the object
@@ -131,7 +165,7 @@ impl PartTree {
     /// where BLAKE3 splits it
     fn split(&self, cvs: &[ChainingValue], len: u64) -> (ChainingValue, ChainingValue) {
         let left_len = left_subtree_len(len);
-        let left_parts = usize::try_from(left_len / self.part_size).expect("at most 10,000 parts");
+        let left_parts = usize::try_from(left_len / self.part_size).expect("part count fits usize");
         let (left, right) = cvs.split_at(left_parts);
         (
             self.subtree(left, left_len),

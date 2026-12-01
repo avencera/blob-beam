@@ -1,4 +1,4 @@
-//! The command line: `get`, `put`, `uploads`, `pull-stage`, `stage-sign`, `manifest` and `sync`
+//! The command line: `get`, `put`, `put-tree`, `uploads`, `pull-stage`, `stage-sign`, `manifest` and `sync`
 //!
 //! [`run`] is the whole `blob-beam` binary. A wrapper binary that wants its own name in help,
 //! version and progress lines calls [`run_as`] instead:
@@ -9,12 +9,13 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use eyre::{WrapErr, bail, eyre};
 
 use crate::bulk::{BulkOptions, BulkReport, run_bulk};
@@ -26,16 +27,19 @@ use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
 use crate::s3proto::{ETag, S3Timestamp};
 use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
-use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
+use crate::source::{
+    Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, S3Key, SourceResolver,
+};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
 use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
-    AbortOutcome, ChecksumMode, ContentDigest, JournaledUpload, MultipartUploadInfo,
-    ObjectMetadata, Overwrite, PartSize, PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget,
-    SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEventSink, UploadJob, UploadLeftOpen,
-    UploadMethod, UploadOutcome, UploadReport, UploadSource, Uploader, endpoint_label,
+    AbortOutcome, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
+    JournaledUpload, MetadataName, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize,
+    PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget,
+    UploadConfig, UploadEvent, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod,
+    UploadOutcome, UploadPlan, UploadReport, UploadSource, Uploader, endpoint_label, walk_tree,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -162,6 +166,16 @@ enum Command {
         target: String,
         #[command(flatten)]
         put: PutArgs,
+        #[command(flatten)]
+        s3: S3Args,
+    },
+    /// Upload every regular file under DIR to an s3://bucket/prefix/
+    PutTree {
+        dir: PathBuf,
+        /// An s3://bucket/prefix/ URL
+        prefix: S3PrefixUrl,
+        #[command(flatten)]
+        tree: PutTreeArgs,
         #[command(flatten)]
         s3: S3Args,
     },
@@ -299,14 +313,15 @@ impl StateDirArg {
     }
 }
 
+/// How `put-tree` decides whether an object already in the bucket is skipped
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SkipExisting {
+    /// One `ListObjectsV2` of the prefix; skip files whose remote object has the same size
+    Size,
+}
+
 #[derive(Args)]
-struct PutArgs {
-    /// Only create the object; if the key exists nothing is written (If-None-Match: *)
-    #[arg(long, conflicts_with = "if_match")]
-    if_absent: bool,
-    /// Only replace the object with this ETag (If-Match); quotes are added when missing
-    #[arg(long, value_name = "ETAG", value_parser = parse_etag_arg)]
-    if_match: Option<ETag>,
+struct UploadSharedArgs {
     /// User metadata, sent as x-amz-meta-NAME (repeatable)
     #[arg(long = "meta", value_name = "NAME=VALUE")]
     meta: Vec<String>,
@@ -329,24 +344,25 @@ struct PutArgs {
     /// requires it
     #[arg(long)]
     signed_payload: bool,
-    /// Also compute and print the object's BLAKE3 from the upload's own reads (multipart
+    /// Also compute and report each object's BLAKE3 from the upload's own reads (multipart
     /// uploads then use power-of-two part sizes)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "blake3_meta")]
     blake3: bool,
+    /// Pre-hash each object with BLAKE3 and attach it as x-amz-meta-KEY (defaults to `blake3`);
+    /// bounded by `--hash-ahead` on `put-tree`
+    #[arg(
+        long,
+        value_name = "KEY",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "blake3"
+    )]
+    blake3_meta: Option<String>,
     #[command(flatten)]
     state: StateDirArg,
 }
 
-/// An ETag as typed on a command line, where the surrounding quotes are easy to lose
-fn parse_etag_arg(text: &str) -> Result<ETag> {
-    if text.starts_with('"') {
-        text.parse()
-    } else {
-        format!("\"{text}\"").parse()
-    }
-}
-
-impl PutArgs {
+impl UploadSharedArgs {
     fn config(&self, max_retries: u32, drop_page_cache: bool) -> Result<UploadConfig> {
         Ok(UploadConfig {
             budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
@@ -366,19 +382,15 @@ impl PutArgs {
         })
     }
 
-    fn digest(&self) -> ContentDigest {
+    fn digest(&self) -> Result<ContentDigest> {
         if self.blake3 {
-            ContentDigest::Report
+            Ok(ContentDigest::Report)
+        } else if let Some(key) = &self.blake3_meta {
+            Ok(ContentDigest::Metadata {
+                key: MetadataName::new(key)?,
+            })
         } else {
-            ContentDigest::None
-        }
-    }
-
-    fn overwrite(&self) -> Overwrite {
-        match (&self.if_match, self.if_absent) {
-            (Some(etag), _) => Overwrite::IfMatch(etag.clone()),
-            (None, true) => Overwrite::IfAbsent,
-            (None, false) => Overwrite::Always,
+            Ok(ContentDigest::None)
         }
     }
 
@@ -388,6 +400,58 @@ impl PutArgs {
             metadata.insert_pair(pair)?;
         }
         Ok(metadata)
+    }
+}
+
+#[derive(Args)]
+struct PutArgs {
+    /// Only create the object; if the key exists nothing is written (If-None-Match: *)
+    #[arg(long, conflicts_with = "if_match")]
+    if_absent: bool,
+    /// Only replace the object with this ETag (If-Match); quotes are added when missing
+    #[arg(long, value_name = "ETAG", value_parser = parse_etag_arg)]
+    if_match: Option<ETag>,
+    #[command(flatten)]
+    shared: UploadSharedArgs,
+}
+
+#[derive(Args)]
+struct PutTreeArgs {
+    /// Skip objects already in the prefix (`size` lists the prefix once and skips size matches)
+    #[arg(long, value_enum)]
+    skip_existing: Option<SkipExisting>,
+    /// Only create each object; existing keys are not overwritten (If-None-Match: *)
+    #[arg(long)]
+    if_absent: bool,
+    /// Most multipart uploads open at once
+    #[arg(long, default_value = "16")]
+    max_open_uploads: NonZeroUsize,
+    /// Concurrent single-PUT uploads in the small lane
+    #[arg(long, default_value = "64")]
+    small_streams: NonZeroUsize,
+    /// Byte budget for hashing upcoming metadata-digest files ahead of upload
+    #[arg(long, default_value = "4GiB")]
+    hash_ahead: ByteSize,
+    #[command(flatten)]
+    shared: UploadSharedArgs,
+}
+
+/// An ETag as typed on a command line, where the surrounding quotes are easy to lose
+fn parse_etag_arg(text: &str) -> Result<ETag> {
+    if text.starts_with('"') {
+        text.parse()
+    } else {
+        format!("\"{text}\"").parse()
+    }
+}
+
+impl PutArgs {
+    fn overwrite(&self) -> Overwrite {
+        match (&self.if_match, self.if_absent) {
+            (Some(etag), _) => Overwrite::IfMatch(etag.clone()),
+            (None, true) => Overwrite::IfAbsent,
+            (None, false) => Overwrite::Always,
+        }
     }
 }
 
@@ -519,7 +583,11 @@ impl EngineArgs {
         let events: UploadEventSink = if self.quiet {
             crate::upload::silent()
         } else {
-            Arc::new(move |event| eprintln!("{program}: {event}"))
+            Arc::new(move |event| {
+                if !matches!(event, UploadEvent::Progress { .. }) {
+                    eprintln!("{program}: {event}");
+                }
+            })
         };
         Ok(Uploader::with_transport(self.transport()?, config, events))
     }
@@ -809,6 +877,28 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
     Ok(())
 }
 
+fn print_bulk_upload(report: &BulkUploadReport, json: bool, place: &str) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    for object in &report.objects {
+        print_upload(object);
+    }
+    let sent = report.sent_bytes() as f64 / 1e6;
+    let secs = report.elapsed_secs;
+    let skipped = match report.skipped {
+        0 => String::new(),
+        n => format!(" ({n} skipped)"),
+    };
+    println!(
+        "uploaded to {place}: {} files{skipped}, {sent:.1} MB sent in {secs:.2}s ({:.1} MB/s)",
+        report.objects.len(),
+        report.mb_per_sec()
+    );
+    Ok(())
+}
+
 fn print_bulk(report: &BulkReport, elapsed: Duration, json: bool, what: &str) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
@@ -945,20 +1035,21 @@ impl Cli {
                     object.key,
                     resolver.s3_auth,
                 );
-                if let Some(provider) = put.provider {
+                if let Some(provider) = put.shared.provider {
                     target.provider = provider;
                 }
                 let display = target.to_string();
                 let uploader = engine.uploader(
                     program,
-                    put.config(engine.max_retries, engine.drop_page_cache)?,
+                    put.shared
+                        .config(engine.max_retries, engine.drop_page_cache)?,
                 )?;
                 let prepared = uploader.prepare(UploadJob {
                     source: UploadSource::open(file)?,
                     target,
-                    metadata: put.metadata()?,
+                    metadata: put.shared.metadata()?,
                     overwrite: put.overwrite(),
-                    digest: put.digest(),
+                    digest: put.shared.digest()?,
                 })?;
                 let counter = uploader.clone();
                 let _ticker =
@@ -990,6 +1081,117 @@ impl Cli {
                     UploadOutcome::Unknown { reason } => {
                         bail!("{display}: could not tell whether the upload landed: {reason}")
                     }
+                }
+            }
+            Command::PutTree {
+                dir,
+                prefix,
+                tree,
+                s3,
+            } => {
+                let files = walk_tree(dir)?;
+                let resolver = s3.resolver(program, engine.quiet)?;
+                let uploader = engine.uploader(
+                    program,
+                    tree.shared
+                        .config(engine.max_retries, engine.drop_page_cache)?,
+                )?;
+                let existing: HashMap<String, u64> = match tree.skip_existing {
+                    Some(SkipExisting::Size) => {
+                        let fetch_config = FetchConfig {
+                            retry: uploader.config().retry,
+                            ..FetchConfig::default()
+                        };
+                        let fetcher = Fetcher::with_transport(
+                            uploader.transport().clone(),
+                            fetch_config,
+                            crate::engine::silent(),
+                        );
+                        let listed =
+                            list_objects(&fetcher, &resolver, prefix, &SyncFilter::default())
+                                .await?;
+                        listed
+                            .into_iter()
+                            .filter(|object| !object.key.ends_with('/'))
+                            .filter_map(|object| Some((object.key, object.size?)))
+                            .collect()
+                    }
+                    None => HashMap::new(),
+                };
+                let metadata = tree.shared.metadata()?;
+                let overwrite = if tree.if_absent {
+                    Overwrite::IfAbsent
+                } else {
+                    Overwrite::Always
+                };
+                let digest = tree.shared.digest()?;
+                let mut plan = UploadPlan::default();
+                let mut skipped = 0usize;
+                for file in files {
+                    let key_text = format!("{}{}", prefix.prefix.as_str(), file.rel_path);
+                    let key: S3Key = key_text.parse()?;
+                    let source = UploadSource::deferred(&file.path)?;
+                    if existing.get(key.as_str()) == Some(&source.len()) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let mut target = S3ObjectTarget::new(
+                        resolver.s3_endpoint.clone(),
+                        prefix.bucket.clone(),
+                        key,
+                        resolver.s3_auth.clone(),
+                    );
+                    if let Some(provider) = tree.shared.provider {
+                        target.provider = provider;
+                    }
+                    plan.jobs.push(UploadJob {
+                        source,
+                        target,
+                        metadata: metadata.clone(),
+                        overwrite: overwrite.clone(),
+                        digest: digest.clone(),
+                    });
+                }
+                let options = BulkUploadOptions {
+                    max_open_uploads: tree.max_open_uploads,
+                    small_streams: tree.small_streams,
+                    hash_ahead_bytes: tree.hash_ahead.0,
+                    progress_interval: None,
+                };
+                let counter = uploader.clone();
+                let _ticker =
+                    Ticker::counting(move || counter.bytes_sent(), "sent", program, engine.quiet);
+                let mut report = match uploader.upload_plan(&plan, options).await {
+                    Ok(report) => report,
+                    Err(err) => {
+                        if let Some(open) = err.downcast_ref::<UploadLeftOpen>() {
+                            eprintln!(
+                                "{program}: open multipart upload for {}: --upload-id {}",
+                                open.target(),
+                                open.upload_id().as_str()
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+                report.skipped = skipped;
+                let place = format!("s3://{}/{}", prefix.bucket, prefix.prefix.as_str());
+                print_bulk_upload(&report, engine.json, &place)?;
+                if report.has_unsettled() {
+                    let conflicts = report
+                        .objects
+                        .iter()
+                        .filter(|o| matches!(o.outcome, UploadOutcome::Conflict))
+                        .count();
+                    let unknown = report
+                        .objects
+                        .iter()
+                        .filter(|o| matches!(o.outcome, UploadOutcome::Unknown { .. }))
+                        .count();
+                    bail!(
+                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects",
+                        report.objects.len()
+                    );
                 }
             }
             Command::Uploads { action } => uploads(program, engine, action).await?,

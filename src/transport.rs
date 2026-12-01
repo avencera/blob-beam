@@ -10,12 +10,13 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, eyre};
 use http::{HeaderMap, Method, StatusCode};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{HttpClient, failure, status_error};
 use crate::retry::{AttemptError, is_retryable_status};
@@ -187,6 +188,98 @@ impl Transport {
     ) -> Result<WriteResponse, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         self.inner.client.send_write(request).await
+    }
+
+    /// Like [`Transport::send_write`], counting this request in `active` (and updating `peak`)
+    /// while it holds its request permit on the wire, and cancelling cleanly before admission
+    /// (returning `Ok(None)`) if `stop` fires while waiting for a permit
+    ///
+    /// Returns the [`OwnedSemaphorePermit`] alongside the response so the caller can classify
+    /// fatal S3 statuses and signal `stop` before releasing the slot to queued waiters
+    pub(crate) async fn send_write_tracked(
+        &self,
+        request: WriteRequest<'_>,
+        active: Option<&AtomicUsize>,
+        plan_active: Option<(&AtomicUsize, &AtomicUsize)>,
+        stop: Option<(&AtomicBool, &Notify)>,
+    ) -> Result<Option<(WriteResponse, OwnedSemaphorePermit)>, AttemptError> {
+        let permit = match stop {
+            Some((stopped, notify)) => {
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let acquire = self.request_permit();
+                tokio::pin!(acquire);
+                let stop_fut = async {
+                    loop {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        notified.await;
+                    }
+                };
+                tokio::pin!(stop_fut);
+                let permit = tokio::select! {
+                    biased;
+                    () = &mut stop_fut => return Ok(None),
+                    res = &mut acquire => res.map_err(AttemptError::Fatal)?,
+                };
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                permit
+            }
+            None => self.request_permit().await.map_err(AttemptError::Fatal)?,
+        };
+        let guard = active.map(|a| ActiveGuard::enter(a, plan_active));
+        let result = self.inner.client.send_write(request).await;
+        drop(guard);
+        match result {
+            Ok(response) => Ok(Some((response, permit))),
+            Err(err) => {
+                if matches!(err, AttemptError::Fatal(_))
+                    && let Some((stopped, notify)) = stop
+                {
+                    stopped.store(true, Ordering::Release);
+                    notify.notify_waiters();
+                }
+                drop(permit);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Decrements active-request counters when a tracked write finishes or is cancelled
+struct ActiveGuard<'a> {
+    active: &'a AtomicUsize,
+    plan_active: Option<&'a AtomicUsize>,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn enter(active: &'a AtomicUsize, plan: Option<(&'a AtomicUsize, &'a AtomicUsize)>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        let plan_active = plan.map(|(current, peak)| {
+            let now = current.fetch_add(1, Ordering::Relaxed) + 1;
+            peak.fetch_max(now, Ordering::Relaxed);
+            current
+        });
+        Self {
+            active,
+            plan_active,
+        }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        if let Some(plan_active) = self.plan_active {
+            plan_active.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
