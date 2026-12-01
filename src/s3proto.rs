@@ -467,6 +467,14 @@ impl S3Timestamp {
                 .saturating_sub(u64::try_from(by.as_millis()).unwrap_or(u64::MAX)),
         )
     }
+
+    /// The instant `by` later, clamped at the largest representable one
+    pub fn saturating_add(self, by: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(u64::try_from(by.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
 }
 
 impl From<SystemTime> for S3Timestamp {
@@ -594,7 +602,7 @@ pub fn parse_list_multipart_uploads(body: &[u8]) -> Result<S3Reply<ListUploadsPa
             .children_named("Upload")
             .map(|upload| {
                 Ok(ListedUpload {
-                    key: upload.required("Key")?.to_string(),
+                    key: upload.required_exact("Key")?.to_string(),
                     upload_id: upload.required("UploadId")?.parse()?,
                     initiated: upload.required("Initiated")?.parse()?,
                 })
@@ -610,7 +618,7 @@ pub fn parse_list_multipart_uploads(body: &[u8]) -> Result<S3Reply<ListUploadsPa
                 bail!("ListMultipartUploads is truncated but lists no uploads");
             }
             let key = root
-                .optional("NextKeyMarker")?
+                .optional_exact("NextKeyMarker")?
                 .filter(|key| !key.is_empty())
                 .ok_or_else(|| {
                     eyre!("ListMultipartUploads is truncated but has no NextKeyMarker")
@@ -818,6 +826,24 @@ impl Element {
 
     fn required<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         self.optional(name)?
+            .ok_or_else(|| eyre!("<{}> has no <{name}>", self.name))
+    }
+
+    /// The text of child `name` exactly as sent, for object keys, which may begin or end with
+    /// whitespace
+    fn optional_exact<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>> {
+        let mut matches = self.children_named(name);
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            bail!("<{}> has more than one <{name}>", self.name);
+        }
+        Ok(Some(&first.text))
+    }
+
+    fn required_exact<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        self.optional_exact(name)?
             .ok_or_else(|| eyre!("<{}> has no <{name}>", self.name))
     }
 }
@@ -1037,9 +1063,9 @@ mod tests {
             &format!(
                 "{}{}",
                 upload("a &amp; b", "U1", "2010-11-10T20:48:33.000Z"),
-                upload("my-movie.m2ts", "U2", "2010-11-10T20:49:33.250Z")
+                upload(" padded key ", "U2", "2010-11-10T20:49:33.250Z")
             ),
-            "<NextKeyMarker>my-movie.m2ts</NextKeyMarker><NextUploadIdMarker>U2</NextUploadIdMarker><IsTruncated>true</IsTruncated>",
+            "<NextKeyMarker> padded key </NextKeyMarker><NextUploadIdMarker>U2</NextUploadIdMarker><IsTruncated>true</IsTruncated>",
         );
         let S3Reply::Success(listed) = parse_list_multipart_uploads(first.as_bytes()).unwrap()
         else {
@@ -1055,9 +1081,11 @@ mod tests {
             "2010-11-10T20:49:33.250Z"
         );
         let next = listed.next.unwrap();
+        // keys keep their whitespace, so an exact-key match and the next page still work
+        assert_eq!(listed.uploads[1].key, " padded key ");
         assert_eq!(
             (next.key.as_str(), next.upload_id.as_str()),
-            ("my-movie.m2ts", "U2")
+            (" padded key ", "U2")
         );
 
         // the last page, empty markers and all

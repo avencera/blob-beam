@@ -24,10 +24,11 @@
 //! its old upload and starts over. A run interrupted while completing proves the result with
 //! `HeadObject` before anything is sent again. While a run holds the journal, a second run of
 //! the same upload fails at once with "locked". When a `CreateMultipartUpload` needed a retry
-//! (or a journal shows one whose reply was never saved), the other uploads of the same key
-//! initiated since then are listed with `ListMultipartUploads` and aborted, since a lost reply
-//! may have left one. The journal is removed once the outcome is settled, or once the run has
-//! aborted its own upload.
+//! (or a journal shows attempts whose reply was never saved), the other uploads of the same key
+//! initiated while those attempts were sent are listed with `ListMultipartUploads` and aborted,
+//! since a lost reply may have left one. The journal is removed once the outcome is settled
+//! (unless it is `Unknown` because `HeadObject` failed, which the next run checks again), or
+//! once the run has aborted its own upload.
 //!
 //! ```no_run
 //! use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
@@ -189,7 +190,7 @@ pub struct UploadConfig {
     pub drop_page_cache: bool,
     /// Where multipart upload journals live
     pub state_dir: StateDir,
-    /// How often newly acknowledged parts are written to the journal
+    /// How often newly acknowledged parts are written to the journal; must be positive
     pub checkpoint_interval: Duration,
 }
 
@@ -580,6 +581,9 @@ impl Uploader {
             );
         }
         let config = &self.inner.config;
+        if config.checkpoint_interval.is_zero() {
+            bail!("the journal checkpoint interval must be positive");
+        }
         let checksum = config
             .checksum
             .unwrap_or_else(|| provider.default_checksum());

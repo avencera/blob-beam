@@ -69,6 +69,7 @@ pub struct UploadSource {
     file: Arc<File>,
     path: PathBuf,
     canonical: PathBuf,
+    whole: bool,
     offset: u64,
     len: u64,
     identity: FileIdentity,
@@ -114,6 +115,7 @@ impl UploadSource {
             file: Arc::new(file),
             path: path.to_path_buf(),
             canonical,
+            whole: range.is_none(),
             offset,
             len,
             identity,
@@ -129,6 +131,12 @@ impl UploadSource {
     /// keyed by it, so two spellings of one path resume the same upload
     pub fn canonical_path(&self) -> &Path {
         &self.canonical
+    }
+
+    /// Whether this is the whole file (opened with [`UploadSource::open`]) rather than a range
+    /// of it; a whole file's journal is found again after the file changes length
+    pub fn is_whole_file(&self) -> bool {
+        self.whole
     }
 
     /// Where the range starts in the file

@@ -668,10 +668,12 @@ fn journaled(
 ) -> bool {
     let endpoint = endpoint_label(&bucket.endpoint);
     journals.iter().any(|journal| {
-        journal.endpoint == endpoint
-            && journal.bucket == bucket.bucket.as_str()
-            && journal.key == info.key
-            && journal.upload_id() == info.upload_id()
+        journal.owns(
+            &endpoint,
+            bucket.bucket.as_str(),
+            &info.key,
+            info.upload_id(),
+        )
     })
 }
 
@@ -690,13 +692,12 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
         auth: resolver.s3_auth,
     };
     let state_dir = scope.state.resolve()?;
-    let journals = state_dir.journaled_uploads()?;
     let config = UploadConfig {
         retry: RetryPolicy {
             max_retries: engine.max_retries,
             ..RetryPolicy::default()
         },
-        ..UploadConfig::new(state_dir)
+        ..UploadConfig::new(state_dir.clone())
     };
     let uploader = engine.uploader(program, config)?;
     let prefix = scope.prefix.prefix.as_str();
@@ -706,6 +707,7 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
             let listed = uploader
                 .list_uploads(&bucket, prefix, UPLOADS_MAX_PAGES)
                 .await?;
+            let journals = state_dir.journaled_uploads()?;
             let rows: Vec<serde_json::Value> = listed
                 .iter()
                 .map(|info| {
@@ -762,6 +764,9 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
             let listed = uploader
                 .list_uploads(&bucket, key.as_deref().unwrap_or(prefix), UPLOADS_MAX_PAGES)
                 .await?;
+            // read after the listing: every listed upload's run journaled its Create attempt
+            // before sending it, so a run that started during the listing is seen here
+            let journals = state_dir.journaled_uploads()?;
             let (mut aborted, mut gone, mut skipped, mut failed) = (0u32, 0u32, 0u32, 0u32);
             for info in &listed {
                 if key.as_ref().is_some_and(|key| *key != info.key)

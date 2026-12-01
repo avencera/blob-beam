@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use eyre::{Result, bail};
+use eyre::{Result, bail, eyre};
 use http::{HeaderMap, StatusCode};
 
 use crate::retry::{AttemptError, GaveUp, retry};
@@ -109,10 +109,17 @@ impl Uploader {
                         reason: format!("ListMultipartUploads: {}", notice.reason),
                     });
                 },
-                |_| {
-                    self.inner
+                |_| async {
+                    let reply = self
+                        .inner
                         .transport
                         .get_s3(&object, &headers, LIST_UPLOADS_LIMIT)
+                        .await;
+                    // a store may quote the page marker's upload ID in its error text
+                    match &marker {
+                        Some((_, id)) => reply.map_err(|error| without_upload_id(error, id)),
+                        None => reply,
+                    }
                 },
             )
             .await
@@ -190,5 +197,21 @@ impl Uploader {
         })
         .await
         .map_err(GaveUp::into_report)
+    }
+}
+
+/// `error` with any copy of the upload ID cut out of the server's text, which the read path
+/// keeps for downloads but which may quote the ID here
+pub(crate) fn without_upload_id(error: AttemptError, upload: &UploadId) -> AttemptError {
+    let scrub = |text: &str| text.replace(upload.as_str(), "<upload-id>");
+    match error {
+        AttemptError::Transient {
+            reason,
+            retry_after,
+        } => AttemptError::Transient {
+            reason: scrub(&reason),
+            retry_after,
+        },
+        AttemptError::Fatal(report) => AttemptError::Fatal(eyre!(scrub(&format!("{report:#}")))),
     }
 }

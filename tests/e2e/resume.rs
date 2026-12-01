@@ -643,3 +643,130 @@ async fn blake3_reports_match_blake3_hash_for_every_shape() {
     assert_eq!(report.blake3, None);
     setup.assert_no_journal();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_killed_during_create_aborts_only_uploads_its_attempts_could_have_made() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let setup = Setup::new();
+    let (path, bytes) = source(&setup.files, "w.bin", PART + 5, 82);
+    // the Create takes effect, but the run dies before its reply arrives
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        Fault::DelayResponse(NEVER),
+        1,
+    );
+    let (uploader, _) = setup.uploader(PART);
+    interrupt(
+        &uploader,
+        &setup,
+        job(&path, target(&mock, "w"), Overwrite::Always),
+        |journal| {
+            stage_of(journal) == "creating"
+                && mock.requests_of(Op::CreateMultipartUpload).len() == 1
+        },
+    )
+    .await;
+    drop(uploader);
+    let lost = mock.uploads_of("/bucket/w");
+    assert_eq!(lost.len(), 1);
+    // another writer's upload of the key, started well after the journaled attempt
+    let later = mock.open_upload("/bucket/w", SystemTime::now() + Duration::from_secs(600));
+
+    let (uploader, events) = setup.uploader(PART);
+    let report = run(&uploader, job(&path, target(&mock, "w"), Overwrite::Always)).await;
+    uploaded(&report);
+    assert_eq!(mock.object("/bucket/w").unwrap().data, bytes);
+    assert_eq!(mock.uploads_of("/bucket/w"), [later]);
+    let aborts = mock.requests_of(Op::AbortMultipartUpload);
+    assert_eq!(aborts.len(), 1);
+    assert!(aborts[0].target.contains(&lost[0]), "{}", aborts[0].target);
+    assert!(joined(&events).contains("aborted 1 multipart uploads"));
+    setup.assert_no_journal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_outcome_from_a_failed_head_keeps_the_journal_for_the_next_run() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let setup = Setup::new();
+    let (path, bytes) = source(&setup.files, "h.bin", PART + 5, 83);
+    mock.fault(
+        Op::CompleteMultipartUpload,
+        None,
+        Fault::DelayResponse(NEVER),
+        1,
+    );
+    let (uploader, _) = setup.uploader(PART);
+    interrupt(
+        &uploader,
+        &setup,
+        job(&path, target(&mock, "h"), Overwrite::Always),
+        |journal| stage_of(journal) == "completing" && mock.object("/bucket/h").is_some(),
+    )
+    .await;
+    drop(uploader);
+
+    // HEAD is denied, so the landed Complete cannot be proved
+    mock.fault(
+        Op::HeadObject,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        2,
+    );
+    let (uploader, _) = setup.uploader(PART);
+    let report = run(&uploader, job(&path, target(&mock, "h"), Overwrite::Always)).await;
+    let blob_beam::upload::UploadOutcome::Unknown { reason } = &report.outcome else {
+        panic!("expected Unknown, got {:?}", report.outcome);
+    };
+    assert!(reason.contains("HEAD failed"), "{reason}");
+    assert_eq!(stage_of(&setup.journal().unwrap()), "completing");
+
+    // once HEAD works, the next run proves the write and sends nothing
+    let mark = mock.mark();
+    let (uploader, _) = setup.uploader(PART);
+    let report = run(&uploader, job(&path, target(&mock, "h"), Overwrite::Always)).await;
+    let (_, _, confirmed_by) = uploaded(&report);
+    assert_eq!(confirmed_by, Confirmation::Head);
+    assert_eq!(mock.object("/bucket/h").unwrap().data, bytes);
+    let since: Vec<Op> = mock.requests()[mark..]
+        .iter()
+        .filter_map(|request| request.op)
+        .collect();
+    assert_eq!(since, [Op::HeadObject]);
+    setup.assert_no_journal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_file_that_grew_finds_and_aborts_its_old_upload() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let setup = Setup::new();
+    let (path, _) = source(&setup.files, "g.bin", 2 * PART + 9, 84);
+    hold_parts(&mock, 3, 3);
+    let (uploader, _) = setup.uploader(PART);
+    interrupt(
+        &uploader,
+        &setup,
+        job(&path, target(&mock, "g"), Overwrite::Always),
+        |journal| journaled_parts(journal) == 2 && held_arrived(&mock, 3, 3),
+    )
+    .await;
+    drop(uploader);
+    let old = mock.uploads_of("/bucket/g");
+    let (path, bytes) = source(&setup.files, "g.bin", 2 * PART + 10, 85);
+
+    let (uploader, events) = setup.uploader(PART);
+    let report = run(&uploader, job(&path, target(&mock, "g"), Overwrite::Always)).await;
+    uploaded(&report);
+    assert_eq!(mock.object("/bucket/g").unwrap().data, bytes);
+    let aborts = mock.requests_of(Op::AbortMultipartUpload);
+    assert_eq!(aborts.len(), 1);
+    assert!(aborts[0].target.contains(&old[0]), "{}", aborts[0].target);
+    assert_eq!(mock.open_uploads(), 0);
+    let events = joined(&events);
+    assert!(events.contains("since the journaled run"), "{events}");
+    setup.assert_no_journal();
+}

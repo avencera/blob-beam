@@ -407,45 +407,44 @@ fn put_args(mock: &MockS3, state: &Path, file: &Path, key: &str) -> Vec<String> 
     args
 }
 
-/// Acknowledged parts in the only journal in `state`
+/// The most acknowledged parts any journal in `state` holds
 fn journaled_parts(state: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(state) else {
-        return 0;
-    };
-    entries
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).ok()?).ok()
-        })
+    journals(state)
+        .iter()
         .map(|journal| journal["stage"]["parts"].as_array().map_or(0, Vec::len))
         .max()
         .unwrap_or(0)
 }
 
-/// Starts `put`, waits until its journal holds `parts` acknowledged parts and every part in
-/// `held` (whose replies are held back) has reached the mock, then kills it
-async fn put_killed(
-    mock: &MockS3,
-    state: &Path,
-    file: &Path,
-    key: &str,
-    parts: usize,
-    held: &[u16],
-) {
+/// Journals in `state`, parsed
+fn journals(state: &Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect()
+}
+
+/// Whether every part in `held` (whose replies are held back) has reached the mock
+fn held_arrived(mock: &MockS3, held: &[u16]) -> bool {
+    let seen = mock.part_requests_since(0);
+    held.iter().all(|part| seen.contains_key(part))
+}
+
+/// Starts `put`, waits until `until` holds, then kills it
+async fn put_killed(mock: &MockS3, state: &Path, file: &Path, key: &str, until: impl Fn() -> bool) {
     let mut child = command(&put_args(mock, state, file, key), &upload_env())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while journaled_parts(state) < parts
-        || !held
-            .iter()
-            .all(|part| mock.part_requests_since(0).contains_key(part))
-    {
+    while !until() {
         assert!(child.try_wait().unwrap().is_none(), "put exited early");
-        assert!(std::time::Instant::now() < deadline, "no journal appeared");
+        assert!(std::time::Instant::now() < deadline, "put never got there");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     child.kill().unwrap();
@@ -473,7 +472,10 @@ async fn a_killed_put_resumes_with_only_the_missing_parts() {
             1,
         );
     }
-    put_killed(&mock, &state, &file, "run/k.bin", 2, &[3, 4]).await;
+    put_killed(&mock, &state, &file, "run/k.bin", || {
+        journaled_parts(&state) >= 2 && held_arrived(&mock, &[3, 4])
+    })
+    .await;
 
     let mark = mock.mark();
     let mut args = put_args(&mock, &state, &file, "run/k.bin");
@@ -544,7 +546,10 @@ async fn uploads_list_and_abort_stay_inside_their_scope() {
         S3Fault::DelayResponse(Duration::from_secs(120)),
         1,
     );
-    put_killed(&mock, &state, &file, "dir/journaled", 1, &[2]).await;
+    put_killed(&mock, &state, &file, "dir/journaled", || {
+        journaled_parts(&state) >= 1 && held_arrived(&mock, &[2])
+    })
+    .await;
     let journaled = mock.uploads_of("/bucket/dir/journaled");
     assert_eq!(journaled.len(), 1);
 
@@ -634,4 +639,30 @@ async fn uploads_list_and_abort_stay_inside_their_scope() {
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(mock.object("/bucket/dir/journaled").unwrap().data, body);
     assert_eq!(mock.uploads_of("/bucket/other/old").len(), 1);
+
+    // a put killed while its Create was in flight has no upload ID journaled yet, so every
+    // upload of its key may be its own and is kept
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        S3Fault::DelayResponse(Duration::from_secs(120)),
+        1,
+    );
+    let creates = mock.requests_of(Op::CreateMultipartUpload).len();
+    put_killed(&mock, &state, &file, "dir/creating", || {
+        mock.requests_of(Op::CreateMultipartUpload).len() > creates
+            && journals(&state)
+                .iter()
+                .any(|journal| journal["stage"]["state"] == "creating")
+    })
+    .await;
+    assert_eq!(mock.uploads_of("/bucket/dir/creating").len(), 1);
+    let output = uploads("abort", "s3://bucket/dir/", &[]).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).contains("0 aborted, 0 already gone, 1 journaled and kept"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(mock.uploads_of("/bucket/dir/creating").len(), 1);
 }

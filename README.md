@@ -332,7 +332,8 @@ request budget. It is the building block for S3 uploads, and it differs from the
 Every multipart upload keeps a journal under `--state-dir` (default
 `$XDG_STATE_HOME/blob-beam/uploads/`, else `~/.local/state/blob-beam/uploads/`; never inside
 the source tree). There is one file per upload, named by the BLAKE3 of the endpoint, bucket,
-key, the source's canonical path and its byte range, and readable only by its owner.
+key, the source's canonical path and its byte range (or "whole file", so a file that changed
+length still finds its old upload), and readable only by its owner.
 
 - **Lock.** A `.lock` file beside the journal is locked for the whole run, so a second
   `put` of the same file to the same key fails at once with "locked by another blob-beam
@@ -343,12 +344,13 @@ key, the source's canonical path and its byte range, and readable only by its ow
   the upload ID and each acknowledged part (number, size, ETag, CRC and, with `--blake3`, its
   subtree hash).
 - **When it is written.** Durably (temp file, `fsync`, rename, directory `fsync`) before
-  `CreateMultipartUpload` is sent, with the upload ID before any part is sent, and before
-  `CompleteMultipartUpload` is sent. Acknowledged parts are batched about once a second, plus
+  each `CreateMultipartUpload` attempt is sent, with the upload ID before any part is sent,
+  and before `CompleteMultipartUpload` is sent. Acknowledged parts are batched about once a second, plus
   once more on the way out.
 - **When it goes away.** Once the outcome is settled (`uploaded`, `conflict` or `unknown`), or
   once the run aborted its own upload. A run that stops any other way (killed, network down,
-  disk error) keeps it.
+  disk error) keeps it, and so does an `unknown` that came from a failed `HeadObject`, so
+  the next `put` checks again instead of uploading a second copy.
 
 The next `put` of the same file to the same key picks it up:
 
@@ -364,11 +366,11 @@ The next `put` of the same file to the same key picks it up:
   `CompleteMultipartUpload` is retried on the same upload ID; if the upload is gone and the
   object is not this write, the outcome is `unknown`. Nothing is uploaded again blindly.
 - **A Create reply was lost**: a Create whose reply never came may still have created an
-  upload that nobody knows the ID of. When a Create needed a retry, or a journal shows a
-  Create was sent without its reply being saved, the run lists this exact key's uploads
-  (`ListMultipartUploads`) and aborts every other upload initiated since that Create (less
-  60 s for clock skew). Only a concurrent writer of the same key inside that window could
-  lose an upload to this.
+  upload that nobody knows the ID of. When a Create needed a retry, or a journal shows Create
+  attempts whose reply was never saved, the run lists this exact key's uploads
+  (`ListMultipartUploads`) and aborts every other upload initiated between the first and the
+  last of those attempts (give or take 60 s for clock skew). Only a concurrent writer of the
+  same key inside that window could lose an upload to this.
 
 Single `PutObject` uploads keep no journal; a killed one is simply sent again.
 
@@ -479,7 +481,9 @@ blob-beam uploads abort s3://my-bucket/data/ --key data/x.parquet --include-jour
 `--show-ids`), its key, and whether a journal in `--state-dir` owns it; `--json` prints the same
 as JSON. `abort` always needs a prefix: across a whole bucket (`s3://bucket/`) it needs
 `--key`, so it never aborts by age alone. It skips uploads a local journal owns unless
-`--include-journaled` is given. `--older-than` takes `s`, `m`, `h` or `d`.
+`--include-journaled` is given; a journal whose run is still creating its upload protects
+every upload of its key. Journals are read after the listing, so a `put` that starts while
+`abort` lists is still seen. `--older-than` takes `s`, `m`, `h` or `d`.
 
 ## cloudlease staging runs: `pull-stage`
 

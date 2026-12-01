@@ -2,7 +2,7 @@
 //!
 //! One JSON file per upload lives in the [`StateDir`] (never next to the source, which may be
 //! read-only), named by a BLAKE3 of the endpoint, bucket, key, the source's canonical path and
-//! its range. A lock file beside it (the journal itself is replaced by rename, so it cannot
+//! its range (or "whole file", so a file that changed length still finds its old upload). A lock file beside it (the journal itself is replaced by rename, so it cannot
 //! carry the lock) is held with a non-blocking `flock` for the whole upload, so a second
 //! invocation of the same upload fails at once.
 //!
@@ -19,6 +19,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,10 @@ const LOCK_SUFFIX: &str = ".lock";
 
 /// The BLAKE3 key-derivation context journal names are made with
 const NAME_CONTEXT: &str = "blob-beam 2026-12-01 upload journal name v1";
+
+/// The BLAKE3 key-derivation context a source path is recorded with; a digest, since a Unix
+/// path need not be UTF-8
+const SOURCE_CONTEXT: &str = "blob-beam 2026-12-01 upload journal source path v1";
 
 /// The directory upload journals live in, made absolute when parsed
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +96,8 @@ impl StateDir {
     }
 
     /// The multipart uploads journals in this directory hold, for telling them apart from
-    /// uploads nobody here will resume; unreadable journals are skipped
+    /// uploads nobody here will resume, including journals still creating theirs (no upload ID
+    /// yet); unreadable journals are skipped
     pub fn journaled_uploads(&self) -> Result<Vec<JournaledUpload>> {
         let entries = match fs::read_dir(&self.0) {
             Ok(entries) => entries,
@@ -113,14 +119,11 @@ impl StateDir {
             let Loaded::Record(record) = read_record(&path) else {
                 continue;
             };
-            let Some(upload_id) = record.stage.upload_id().cloned() else {
-                continue;
-            };
             uploads.push(JournaledUpload {
+                upload_id: record.stage.upload_id().cloned(),
                 endpoint: record.binding.endpoint,
                 bucket: record.binding.bucket,
                 key: record.binding.key,
-                upload_id,
                 journal: path,
             });
         }
@@ -137,15 +140,25 @@ pub struct JournaledUpload {
     pub bucket: String,
     /// The key
     pub key: String,
-    upload_id: UploadId,
+    upload_id: Option<UploadId>,
     /// The journal file
     pub journal: PathBuf,
 }
 
 impl JournaledUpload {
-    /// The upload ID, a capability
-    pub fn upload_id(&self) -> &UploadId {
-        &self.upload_id
+    /// The upload ID, a capability; `None` while the journal's run is creating its upload, when
+    /// any upload of the key may turn out to be its
+    pub fn upload_id(&self) -> Option<&UploadId> {
+        self.upload_id.as_ref()
+    }
+
+    /// Whether this journal may own `upload_id` of `key` at the endpoint labelled `endpoint`
+    /// (see [`endpoint_label`]) in `bucket`
+    pub fn owns(&self, endpoint: &str, bucket: &str, key: &str, upload_id: &UploadId) -> bool {
+        self.endpoint == endpoint
+            && self.bucket == bucket
+            && self.key == key
+            && self.upload_id.as_ref().is_none_or(|own| own == upload_id)
     }
 }
 
@@ -220,7 +233,8 @@ pub(crate) struct Binding {
     bucket: String,
     key: String,
     provider: Provider,
-    source: PathBuf,
+    /// A digest of the canonical source path
+    source: Blake3Hex,
     offset: u64,
     len: u64,
     identity: FileIdentity,
@@ -241,7 +255,7 @@ impl Binding {
             bucket: job.target.bucket.to_string(),
             key: job.target.key.to_string(),
             provider: job.target.provider,
-            source: job.source.canonical_path().to_path_buf(),
+            source: source_digest(job.source.canonical_path()),
             offset: job.source.offset(),
             len: job.source.len(),
             identity: job.source.identity(),
@@ -299,19 +313,83 @@ pub(crate) struct PartRecord {
     pub(crate) blake3: Option<PartHash>,
 }
 
+/// When `CreateMultipartUpload` attempts were sent, from the first to the last: an upload a lost
+/// reply left was initiated inside it (up to clock skew)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateWindow {
+    first: S3Timestamp,
+    last: S3Timestamp,
+}
+
+impl CreateWindow {
+    /// A window of one attempt sent at `at`
+    pub(crate) fn at(at: S3Timestamp) -> Self {
+        Self {
+            first: at,
+            last: at,
+        }
+    }
+
+    /// This window with one more attempt sent at `at`
+    pub(crate) fn and(self, at: S3Timestamp) -> Self {
+        Self {
+            first: self.first.min(at),
+            last: self.last.max(at),
+        }
+    }
+
+    /// Whether an upload initiated at `initiated` (on the store's clock, which may be off by
+    /// up to `slack`) may have come from one of these attempts
+    pub(crate) fn may_have_created(&self, initiated: S3Timestamp, slack: Duration) -> bool {
+        initiated >= self.first.saturating_sub(slack)
+            && initiated <= self.last.saturating_add(slack)
+    }
+}
+
+/// Every part of a plan, each as acknowledged: what a `CompleteMultipartUpload` may be sent
+/// with. Only [`FullParts::of`] makes one, so an incomplete record can never be completed
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FullParts(Vec<PartRecord>);
+
+impl FullParts {
+    /// `parts` if they are exactly parts 1 to N of `plan`, in order, each of its planned size,
+    /// with a CRC exactly when `checksum` asks for one and a BLAKE3 hash exactly when `digest`
+    /// does
+    pub(crate) fn of(
+        parts: Vec<PartRecord>,
+        plan: &PartPlan,
+        checksum: ChecksumMode,
+        digest: ContentDigest,
+    ) -> Option<Self> {
+        let complete = parts.len() == usize::from(plan.count())
+            && plan.numbers().zip(&parts).all(|(number, part)| {
+                part.number == number
+                    && part.size == plan.range(number).1
+                    && part.crc64nvme.is_some() == (checksum == ChecksumMode::Crc64Nvme)
+                    && part.blake3.is_some() == (digest == ContentDigest::Report)
+            });
+        complete.then_some(Self(parts))
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<PartRecord> {
+        self.0
+    }
+}
+
 /// Where the upload stood when the journal was last written
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Stage {
-    /// `CreateMultipartUpload` may have been sent from `since` on, with no upload ID saved: a
-    /// lost reply could have left an upload behind
-    Creating { since: S3Timestamp },
-    /// The upload exists; `parts` were acknowledged. `orphans_since` is set while uploads a
-    /// lost Create reply may have left (initiated from then on) are still to be cleaned up
+    /// `CreateMultipartUpload` may have been sent during `attempts`, with no upload ID saved:
+    /// a lost reply could have left an upload behind
+    Creating { attempts: CreateWindow },
+    /// The upload exists; `parts` were acknowledged. `orphans` is set while uploads a lost
+    /// Create reply may have left are still to be cleaned up
     Initiated {
         #[serde(with = "upload_id_text")]
         upload_id: UploadId,
-        orphans_since: Option<S3Timestamp>,
+        orphans: Option<CreateWindow>,
         parts: Vec<PartRecord>,
     },
     /// `CompleteMultipartUpload` may have been sent with these parts
@@ -332,11 +410,11 @@ impl Stage {
         }
     }
 
-    /// When uploads a lost Create reply may have left were initiated from
-    pub(crate) fn orphans_since(&self) -> Option<S3Timestamp> {
+    /// When Create attempts whose replies may have been lost were sent
+    pub(crate) fn orphans(&self) -> Option<CreateWindow> {
         match self {
-            Self::Creating { since } => Some(*since),
-            Self::Initiated { orphans_since, .. } => *orphans_since,
+            Self::Creating { attempts } => Some(*attempts),
+            Self::Initiated { orphans, .. } => *orphans,
             Self::Completing { .. } => None,
         }
     }
@@ -401,10 +479,7 @@ impl Journal {
     /// Takes the lock of the journal for `job`, creating the state directory as needed; fails
     /// at once when another invocation holds it
     pub(crate) fn open(dir: &StateDir, job: &UploadJob) -> Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir.path())
+        create_durably(dir.path())
             .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
         let name = journal_name(&job.target, job);
         let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
@@ -458,7 +533,34 @@ impl Journal {
     }
 }
 
-/// A BLAKE3 of the endpoint, bucket, key, canonical source path and range, as 64 hex digits
+/// Creates `dir` and its missing ancestors owner-only, then syncs the parent of each one it
+/// created, so a journal written into it survives a power loss with its directory
+fn create_durably(dir: &Path) -> io::Result<()> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|ancestor| !ancestor.exists())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    for created in missing.iter().rev() {
+        if let Some(parent) = created.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// The digest a journal records a source path as
+fn source_digest(path: &Path) -> Blake3Hex {
+    let mut hasher = blake3::Hasher::new_derive_key(SOURCE_CONTEXT);
+    hasher.update(path.as_os_str().as_encoded_bytes());
+    Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
+}
+
+/// A BLAKE3 of the endpoint, bucket, key, canonical source path and range (or "whole file"),
+/// as 64 hex digits
 fn journal_name(target: &S3ObjectTarget, job: &UploadJob) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(NAME_CONTEXT);
     let path = job.source.canonical_path().as_os_str().as_encoded_bytes();
@@ -472,14 +574,90 @@ fn journal_name(target: &S3ObjectTarget, job: &UploadJob) -> String {
         hasher.update(&(field.len() as u64).to_le_bytes());
         hasher.update(field);
     }
-    hasher.update(&job.source.offset().to_le_bytes());
-    hasher.update(&job.source.len().to_le_bytes());
+    if job.source.is_whole_file() {
+        hasher.update(b"whole");
+    } else {
+        hasher.update(b"range");
+        hasher.update(&job.source.offset().to_le_bytes());
+        hasher.update(&job.source.len().to_le_bytes());
+    }
     hasher.finalize().to_hex().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_every_planned_part_makes_full_parts() {
+        let mib = 1 << 20;
+        let plan = PartPlan::new(
+            10 * mib + 3,
+            crate::upload::PartSize::new(5 * mib).unwrap(),
+            Provider::Aws,
+        )
+        .unwrap();
+        let part = |number: u16, size: u64| PartRecord {
+            number: PartNumber::new(number).unwrap(),
+            etag: "\"e\"".parse().unwrap(),
+            size,
+            crc64nvme: Some(Crc64Nvme::from_u64(u64::from(number))),
+            blake3: None,
+        };
+        let full = vec![part(1, 5 * mib), part(2, 5 * mib), part(3, 3)];
+        let of = |parts: Vec<PartRecord>, checksum, digest| {
+            FullParts::of(parts, &plan, checksum, digest).map(FullParts::into_vec)
+        };
+        assert_eq!(
+            of(full.clone(), ChecksumMode::Crc64Nvme, ContentDigest::None),
+            Some(full.clone())
+        );
+        // a missing tail, a gap, a wrong size, a missing CRC, a missing BLAKE3 hash
+        assert_eq!(
+            of(
+                full[..2].to_vec(),
+                ChecksumMode::Crc64Nvme,
+                ContentDigest::None
+            ),
+            None
+        );
+        assert_eq!(
+            of(
+                vec![part(1, 5 * mib), part(3, 3), part(2, 5 * mib)],
+                ChecksumMode::Crc64Nvme,
+                ContentDigest::None
+            ),
+            None
+        );
+        assert_eq!(
+            of(
+                vec![part(1, 5 * mib), part(2, 5 * mib), part(3, 4)],
+                ChecksumMode::Crc64Nvme,
+                ContentDigest::None
+            ),
+            None
+        );
+        assert_eq!(
+            of(full.clone(), ChecksumMode::None, ContentDigest::None),
+            None
+        );
+        assert_eq!(
+            of(full, ChecksumMode::Crc64Nvme, ContentDigest::Report),
+            None
+        );
+    }
+
+    #[test]
+    fn create_windows_cover_their_attempts_and_the_clock_slack() {
+        let at = |ms: u64| S3Timestamp::from_unix_millis(ms);
+        let window = CreateWindow::at(at(100_000)).and(at(130_000));
+        let slack = Duration::from_secs(60);
+        assert!(window.may_have_created(at(40_000), slack));
+        assert!(window.may_have_created(at(115_000), slack));
+        assert!(window.may_have_created(at(190_000), slack));
+        assert!(!window.may_have_created(at(39_999), slack));
+        assert!(!window.may_have_created(at(190_001), slack));
+    }
 
     #[test]
     fn state_dir_follows_xdg_then_home() {
@@ -513,7 +691,7 @@ mod tests {
     fn records_refuse_unknown_fields_and_keep_ids_out_of_debug() {
         let stage = Stage::Initiated {
             upload_id: "U-1".parse().unwrap(),
-            orphans_since: None,
+            orphans: None,
             parts: vec![PartRecord {
                 number: PartNumber::FIRST,
                 etag: "\"e\"".parse().unwrap(),

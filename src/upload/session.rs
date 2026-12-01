@@ -24,9 +24,11 @@ use crate::source::Auth;
 use crate::transport::{SendProgress, WriteBody, WriteMethod, WriteResponse};
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
 use crate::upload::digest::{ContentDigest, PartHash, PartTree};
-use crate::upload::journal::{Binding, Journal, Loaded, PartRecord, Record, Stage};
+use crate::upload::journal::{
+    Binding, CreateWindow, FullParts, Journal, Loaded, PartRecord, Record, Stage,
+};
 use crate::upload::limits::{ChecksumMode, MAX_PARTS, Overwrite, PartPlan, PayloadSigning};
-use crate::upload::listing::{AbortOutcome, S3BucketTarget};
+use crate::upload::listing::{AbortOutcome, S3BucketTarget, without_upload_id};
 use crate::upload::metadata::WriteMarker;
 use crate::upload::target::ObjectUrls;
 use crate::upload::{
@@ -37,9 +39,9 @@ use crate::upload::{
 /// The largest `ListParts` page body read (1,000 parts of a few hundred bytes each)
 const LIST_PARTS_LIMIT: usize = 4 << 20;
 
-/// How far before a journaled Create attempt an upload of the same key still counts as one a
-/// lost Create reply may have left: the store stamps `Initiated` with its own clock, which can
-/// run behind this one
+/// How far outside the journaled Create attempts an upload of the same key still counts as one
+/// a lost Create reply may have left: the store stamps `Initiated` with its own clock, which
+/// can be off from this one
 const ORPHAN_CLOCK_SLACK: Duration = Duration::from_secs(60);
 
 /// `ListMultipartUploads` pages read when looking for such uploads of one key
@@ -167,20 +169,17 @@ enum Proof {
 
 /// Where a multipart run starts, from the journal
 enum Start {
-    /// A new upload; uploads of this key initiated from `orphans_since` on may be left over
-    /// from an earlier lost Create reply
-    Fresh { orphans_since: Option<S3Timestamp> },
+    /// A new upload; Create attempts of an earlier run in `orphans` may have left uploads of
+    /// this key
+    Fresh { orphans: Option<CreateWindow> },
     /// The journaled upload, with the parts it acknowledged
     Resume {
         upload: UploadId,
         parts: Vec<PartRecord>,
-        orphans_since: Option<S3Timestamp>,
+        orphans: Option<CreateWindow>,
     },
     /// The journaled upload, whose Complete may have been sent with these parts
-    Completing {
-        upload: UploadId,
-        parts: Vec<PartRecord>,
-    },
+    Completing { upload: UploadId, parts: FullParts },
 }
 
 /// What `ListParts` shows of a journaled upload
@@ -239,8 +238,8 @@ impl Ledger {
 
     fn orphans_cleaned(&self) {
         let mut record = self.record.lock().expect("journal lock");
-        if let Stage::Initiated { orphans_since, .. } = &mut record.stage {
-            *orphans_since = None;
+        if let Stage::Initiated { orphans, .. } = &mut record.stage {
+            *orphans = None;
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
@@ -266,6 +265,9 @@ pub(super) struct Session<'a> {
     /// Set once this run aborted its current upload (or found it gone), so the journal holds
     /// nothing left to resume
     abandoned: AtomicBool,
+    /// Set while the outcome rests on a `HeadObject` that failed, so whether a Complete landed
+    /// is still open: the journal stays for the next run to check again
+    undecided: AtomicBool,
     /// The parts a Complete (or a HEAD proof) used last, for the BLAKE3 report
     completed_parts: Mutex<Vec<PartAck>>,
     /// The object's BLAKE3 from a single `PutObject`
@@ -315,22 +317,6 @@ fn check_echo(
     Ok(())
 }
 
-/// `error` with any copy of the upload ID cut out of the server's text, which the read path
-/// keeps for downloads but which may quote the ID here
-fn without_upload_id(error: AttemptError, upload: &UploadId) -> AttemptError {
-    let scrub = |text: &str| text.replace(upload.as_str(), "<upload-id>");
-    match error {
-        AttemptError::Transient {
-            reason,
-            retry_after,
-        } => AttemptError::Transient {
-            reason: scrub(&reason),
-            retry_after,
-        },
-        AttemptError::Fatal(report) => AttemptError::Fatal(eyre!(scrub(&format!("{report:#}")))),
-    }
-}
-
 fn crc_header(crc: Crc64Nvme) -> HeaderValue {
     HeaderValue::from_str(&crc.to_base64()).expect("base64 is a valid header value")
 }
@@ -371,13 +357,7 @@ pub(super) async fn run(uploader: &Uploader, prepared: &PreparedUpload) -> Resul
                 Journal::open(&uploader.inner.config.state_dir, job).wrap_err_with(context)?;
             let binding = Binding::of(prepared, &plan, uploader.inner.config.payload);
             let (marker, start, stale) = match journal.load() {
-                Loaded::Missing => (
-                    WriteMarker::new(),
-                    Start::Fresh {
-                        orphans_since: None,
-                    },
-                    None,
-                ),
+                Loaded::Missing => (WriteMarker::new(), Start::Fresh { orphans: None }, None),
                 Loaded::Unreadable(why) => {
                     let stale = format!(
                         "ignoring the journal {}: {why}; starting a new upload",
@@ -385,51 +365,71 @@ pub(super) async fn run(uploader: &Uploader, prepared: &PreparedUpload) -> Resul
                     );
                     (
                         WriteMarker::new(),
-                        Start::Fresh {
-                            orphans_since: None,
-                        },
+                        Start::Fresh { orphans: None },
                         Some((stale, None)),
                     )
                 }
-                Loaded::Record(record) => match binding.difference(&record.binding) {
-                    Some(why) => (
-                        WriteMarker::new(),
-                        Start::Fresh {
-                            orphans_since: record.stage.orphans_since(),
-                        },
-                        Some((
-                            format!("{why} since the journaled run; starting a new upload"),
-                            record.stage.upload_id().cloned(),
-                        )),
-                    ),
-                    None => {
-                        let start = match record.stage.clone() {
-                            Stage::Creating { since } => Start::Fresh {
-                                orphans_since: Some(since),
+                Loaded::Record(record) => {
+                    let stale = |why: &str| {
+                        (
+                            WriteMarker::new(),
+                            Start::Fresh {
+                                orphans: record.stage.orphans(),
                             },
+                            Some((
+                                format!("{why}; starting a new upload"),
+                                record.stage.upload_id().cloned(),
+                            )),
+                        )
+                    };
+                    match binding.difference(&record.binding) {
+                        Some(why) => stale(&format!("{why} since the journaled run")),
+                        None => match record.stage.clone() {
+                            Stage::Creating { attempts } => (
+                                record.marker.clone(),
+                                Start::Fresh {
+                                    orphans: Some(attempts),
+                                },
+                                None,
+                            ),
                             Stage::Initiated {
                                 upload_id,
-                                orphans_since,
+                                orphans,
                                 parts,
-                            } => Start::Resume {
-                                upload: upload_id,
-                                parts,
-                                orphans_since,
-                            },
-                            Stage::Completing { upload_id, parts } => Start::Completing {
-                                upload: upload_id,
-                                parts,
-                            },
-                        };
-                        (record.marker, start, None)
+                            } => (
+                                record.marker.clone(),
+                                Start::Resume {
+                                    upload: upload_id,
+                                    parts,
+                                    orphans,
+                                },
+                                None,
+                            ),
+                            Stage::Completing { upload_id, parts } => {
+                                match FullParts::of(parts, &plan, prepared.checksum, job.digest) {
+                                    Some(parts) => (
+                                        record.marker.clone(),
+                                        Start::Completing {
+                                            upload: upload_id,
+                                            parts,
+                                        },
+                                        None,
+                                    ),
+                                    None => stale(
+                                        "the journaled CompleteMultipartUpload does not list every part as planned",
+                                    ),
+                                }
+                            }
+                        },
                     }
-                },
+                }
             };
             let record = Record::new(
                 binding,
                 marker.clone(),
+                // replaced before the first write
                 Stage::Creating {
-                    since: S3Timestamp::now(),
+                    attempts: CreateWindow::at(S3Timestamp::now()),
                 },
             );
             let ledger = Ledger {
@@ -477,6 +477,7 @@ impl<'a> Session<'a> {
             }),
             ledger,
             abandoned: AtomicBool::new(false),
+            undecided: AtomicBool::new(false),
             completed_parts: Mutex::new(Vec::new()),
             whole_blake3: Mutex::new(None),
         })
@@ -742,12 +743,14 @@ impl<'a> Session<'a> {
     }
 
     /// Removes the journal once nothing is left to resume (a settled outcome, or an upload
-    /// this run aborted); otherwise writes the last acknowledgments for the next run
+    /// this run aborted) and nothing is left to check (a failed HEAD); otherwise writes the
+    /// last acknowledgments for the next run
     async fn settle_journal(&self, settled: bool) {
         let Some(ledger) = &self.ledger else {
             return;
         };
-        let finished = settled || self.abandoned.load(Ordering::Relaxed);
+        let finished = !self.undecided.load(Ordering::Relaxed)
+            && (settled || self.abandoned.load(Ordering::Relaxed));
         let kept = if finished {
             Ok(false)
         } else {
@@ -774,8 +777,8 @@ impl<'a> Session<'a> {
         let mut restarts = 0u32;
         loop {
             let (upload, step) = match start {
-                Start::Fresh { orphans_since } => {
-                    let upload = self.create(orphans_since).await?;
+                Start::Fresh { orphans } => {
+                    let upload = self.create(orphans).await?;
                     let step = self
                         .drive(&upload, plan, Vec::new(), plan.numbers().collect(), false)
                         .await;
@@ -784,7 +787,7 @@ impl<'a> Session<'a> {
                 Start::Resume {
                     upload,
                     parts,
-                    orphans_since,
+                    orphans,
                 } => {
                     let parts: Vec<PartAck> = parts.into_iter().map(PartAck::from_record).collect();
                     match self.list_parts(&upload).await? {
@@ -804,7 +807,7 @@ impl<'a> Session<'a> {
                                         target: self.urls.object.clone(),
                                         reason: format!("{why}; starting a new upload"),
                                     });
-                                    start = Start::Fresh { orphans_since };
+                                    start = Start::Fresh { orphans };
                                     continue;
                                 }
                             }
@@ -820,7 +823,7 @@ impl<'a> Session<'a> {
                             self.stats.resumed.store(resumed, Ordering::Relaxed);
                             self.ledger().replace(Stage::Initiated {
                                 upload_id: upload.clone(),
-                                orphans_since,
+                                orphans,
                                 parts: done.iter().map(PartAck::record).collect(),
                             });
                             self.emit(UploadEvent::Resuming {
@@ -828,8 +831,8 @@ impl<'a> Session<'a> {
                                 parts_done: resumed,
                                 parts_total: u32::from(plan.count()),
                             });
-                            if let Some(since) = orphans_since {
-                                self.sweep(&upload, since).await;
+                            if let Some(window) = orphans {
+                                self.sweep(Some(&upload), window).await;
                             }
                             let step = self.drive(&upload, plan, done, missing, false).await;
                             (upload, step)
@@ -837,7 +840,11 @@ impl<'a> Session<'a> {
                     }
                 }
                 Start::Completing { upload, parts } => {
-                    let parts: Vec<PartAck> = parts.into_iter().map(PartAck::from_record).collect();
+                    let parts: Vec<PartAck> = parts
+                        .into_vec()
+                        .into_iter()
+                        .map(PartAck::from_record)
+                        .collect();
                     *self.completed_parts.lock().expect("parts lock") = parts.clone();
                     let resumed = u32::try_from(parts.len()).unwrap_or(u32::MAX);
                     self.stats.resumed.store(resumed, Ordering::Relaxed);
@@ -902,9 +909,7 @@ impl<'a> Session<'a> {
                 ),
             });
             self.stats.resumed.store(0, Ordering::Relaxed);
-            start = Start::Fresh {
-                orphans_since: None,
-            };
+            start = Start::Fresh { orphans: None };
         }
     }
 
@@ -1028,23 +1033,20 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Creates a new multipart upload, journaling the attempt first and the upload ID before
-    /// returning; then aborts any upload a lost Create reply may have left
+    /// Creates a new multipart upload, journaling each attempt before it is sent and the
+    /// upload ID before returning; then aborts any upload a lost Create reply may have left
     ///
     /// Any Create attempt that got no definite reply may still have created an upload, and the
     /// store gives no way to tell it from anyone else's but its key and initiation time. So
-    /// when a Create needed a retry, or an earlier run journaled a Create it never saw the reply
-    /// of, every other upload of exactly this key initiated since that attempt (less
-    /// [`ORPHAN_CLOCK_SLACK`]) is aborted. That window is seconds wide, and only a concurrent
-    /// writer of the same key inside it could lose an upload to this, which then fails rather
-    /// than writing anything wrong
-    async fn create(&self, inherited: Option<S3Timestamp>) -> Result<UploadId> {
-        let now = S3Timestamp::now();
-        let since = inherited.map_or(now, |earlier| earlier.min(now));
-        self.ledger()
-            .transition(Stage::Creating { since })
-            .await
-            .wrap_err("journaling the CreateMultipartUpload attempt")?;
+    /// when a Create needed a retry, or an earlier run journaled Create attempts it never saw a
+    /// reply to (`inherited`), every other upload of exactly this key initiated while those
+    /// attempts were sent (give or take [`ORPHAN_CLOCK_SLACK`]) is aborted. That window is
+    /// seconds wide, and only a concurrent writer of the same key inside it could lose an
+    /// upload to this, which then fails rather than writing anything wrong
+    async fn create(&self, inherited: Option<CreateWindow>) -> Result<UploadId> {
+        if let Some(window) = inherited {
+            self.sweep(None, window).await;
+        }
         self.abandoned.store(false, Ordering::Relaxed);
         let mut headers = self.creation_headers()?;
         if self.checksummed() {
@@ -1058,6 +1060,7 @@ impl<'a> Session<'a> {
             );
         }
         let url = self.urls.create()?;
+        let window: Mutex<Option<CreateWindow>> = Mutex::new(None);
         let retried = AtomicBool::new(false);
         let upload = self
             .retrying("CreateMultipartUpload", |attempt| {
@@ -1065,8 +1068,23 @@ impl<'a> Session<'a> {
                     retried.store(true, Ordering::Relaxed);
                 }
                 let headers = headers.clone();
-                let url = &url;
+                let (url, window) = (&url, &window);
                 async move {
+                    let now = S3Timestamp::now();
+                    let attempts = {
+                        let mut window = window.lock().expect("window lock");
+                        let attempts = window.map_or(CreateWindow::at(now), |w| w.and(now));
+                        *window = Some(attempts);
+                        attempts
+                    };
+                    self.ledger()
+                        .transition(Stage::Creating { attempts })
+                        .await
+                        .map_err(|err| {
+                            AttemptError::Fatal(
+                                err.wrap_err("journaling the CreateMultipartUpload attempt"),
+                            )
+                        })?;
                     let response = self
                         .send(WriteMethod::Post, url, headers, WriteBody::empty(), false)
                         .await?;
@@ -1091,11 +1109,14 @@ impl<'a> Session<'a> {
             })
             .await
             .map_err(GaveUp::into_report)?;
-        let orphans_since =
-            (inherited.is_some() || retried.load(Ordering::Relaxed)).then_some(since);
+        // with one attempt, the reply came from the only upload it made
+        let orphans = window
+            .into_inner()
+            .expect("window lock")
+            .filter(|_| retried.load(Ordering::Relaxed));
         let initiated = Stage::Initiated {
             upload_id: upload.clone(),
-            orphans_since,
+            orphans,
             parts: Vec::new(),
         };
         if let Err(error) = self.ledger().transition(initiated).await {
@@ -1108,16 +1129,15 @@ impl<'a> Session<'a> {
                 ),
             });
         }
-        if let Some(since) = orphans_since {
-            self.sweep(&upload, since).await;
+        if let Some(window) = orphans {
+            self.sweep(Some(&upload), window).await;
         }
         Ok(upload)
     }
 
-    /// Best effort: aborts every other upload of this key initiated since `since` (less the
-    /// clock slack), which a lost Create reply may have left; `own` is kept
-    async fn sweep(&self, own: &UploadId, since: S3Timestamp) {
-        let from = since.saturating_sub(ORPHAN_CLOCK_SLACK);
+    /// Best effort: aborts every upload of this key but `own` that Create attempts in `window`
+    /// may have made (see [`Session::create`])
+    async fn sweep(&self, own: Option<&UploadId>, window: CreateWindow) {
         let target = &self.job().target;
         let bucket = S3BucketTarget {
             endpoint: target.endpoint.clone(),
@@ -1140,7 +1160,9 @@ impl<'a> Session<'a> {
         };
         let (mut aborted, mut failed) = (0u32, 0u32);
         for upload in listed.iter().filter(|upload| {
-            upload.key == key && upload.initiated >= from && upload.upload_id() != own
+            upload.key == key
+                && window.may_have_created(upload.initiated, ORPHAN_CLOCK_SLACK)
+                && Some(upload.upload_id()) != own
         }) {
             match self
                 .uploader
@@ -1455,6 +1477,10 @@ impl<'a> Session<'a> {
             )
             .await?;
         self.abandoned.store(true, Ordering::Relaxed);
+        if aborted == AbortOutcome::Aborted {
+            // an upload still open was never completed, so no HEAD is left to settle
+            self.undecided.store(false, Ordering::Relaxed);
+        }
         Ok(aborted)
     }
 
@@ -1541,7 +1567,11 @@ impl<'a> Session<'a> {
     async fn prove(&self, reason: String, crc: Option<Crc64Nvme>) -> UploadOutcome {
         match self.look(reason, crc).await {
             Proof::Ours(outcome) => outcome,
-            Proof::NotOurs(reason) | Proof::Unreadable(reason) => UploadOutcome::Unknown { reason },
+            Proof::NotOurs(reason) => UploadOutcome::Unknown { reason },
+            Proof::Unreadable(reason) => {
+                self.undecided.store(true, Ordering::Relaxed);
+                UploadOutcome::Unknown { reason }
+            }
         }
     }
 
