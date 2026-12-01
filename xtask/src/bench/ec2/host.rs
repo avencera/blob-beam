@@ -63,7 +63,7 @@ pub fn setup_scratch(
             "formatting instance-store NVMe needs root or passwordless sudo (or --setup-nvme false)"
         );
     };
-    let devices = instance_store_devices(env)?;
+    let devices = instance_store_devices(root, env)?;
     if devices.is_empty() {
         bail!(
             "no unused instance-store NVMe devices; mount one at {} first",
@@ -94,7 +94,8 @@ pub fn setup_scratch(
         devices.join(" "),
         scratch.display()
     ));
-    root.run(env, "mkfs.xfs", &["-f", "-q", &target])?;
+    // no -f: mkfs refuses a device that turns out to hold a filesystem after all
+    root.run(env, "mkfs.xfs", &["-q", &target])?;
     root.run(env, "mkdir", &["-p", &scratch_str])?;
     root.run(env, "mount", &["-o", "noatime", &target, &scratch_str])?;
     // SAFETY: getuid and getgid have no preconditions
@@ -105,9 +106,9 @@ pub fn setup_scratch(
     Ok(())
 }
 
-/// Instance-store NVMe namespaces with no partitions and nothing mounted: never the EBS root
-/// volume, never a device in use
-fn instance_store_devices(env: &ChildEnv) -> Result<Vec<String>> {
+/// Instance-store NVMe namespaces with no partitions, nothing mounted and no filesystem, RAID or
+/// partition-table signature: never the EBS root volume, never a device holding data
+fn instance_store_devices(root: Root, env: &ChildEnv) -> Result<Vec<String>> {
     let mut devices = Vec::new();
     for entry in std::fs::read_dir("/sys/block")? {
         let name = entry?.file_name().to_string_lossy().into_owned();
@@ -128,7 +129,12 @@ fn instance_store_devices(env: &ChildEnv) -> Result<Vec<String>> {
             .filter(|row| !row.trim().is_empty())
             .collect();
         let unused = rows.len() == 1 && rows[0].split_whitespace().count() == 1;
-        if unused {
+        // wipefs lists every signature it finds; a device it cannot read counts as in use
+        let blank = unused
+            && root
+                .run(env, "wipefs", &["--no-act", "--noheadings", &device])
+                .is_ok_and(|signatures| signatures.trim().is_empty());
+        if blank {
             devices.push(device);
         }
     }
