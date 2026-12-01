@@ -374,6 +374,25 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
     let S3Reply::Success(other) = parse_initiate_multipart_upload(&created.body).unwrap() else {
         panic!("expected an upload ID");
     };
+    // an upload ID only works on the key it was created for
+    let elsewhere = with_query(
+        &object_url(&mock, "another/key.bin"),
+        &format!("uploadId={other}"),
+    );
+    let misplaced = send(
+        &transport,
+        WriteMethod::Post,
+        &elsewhere,
+        &auth,
+        WriteBody::sha256(Bytes::from(complete_multipart_upload_body(&parts).unwrap())),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(misplaced.status, StatusCode::NOT_FOUND);
+    assert_eq!(misplaced.s3_error().unwrap().code.as_str(), "NoSuchUpload");
+    assert!(mock.object("/bucket/another/key.bin").is_none());
+
     let abort_url = with_query(&base, &format!("uploadId={other}"));
     let aborted = send(
         &transport,
@@ -658,6 +677,107 @@ async fn write_faults_are_transient_and_redirects_are_fatal() {
         other => panic!("expected a fatal redirect error, got {other:?}"),
     }
     assert!(elsewhere.requests().is_empty());
+
+    // a success that arrives before the body was sent is never passed on as one
+    mock.fault(
+        Op::UploadPart,
+        None,
+        Fault::EarlyReply {
+            after: 64 * 1024,
+            status: 200,
+            pause: Duration::from_secs(2),
+        },
+        1,
+    );
+    match send(
+        &transport,
+        WriteMethod::Put,
+        &url,
+        &auth,
+        WriteBody::unsigned(Bytes::from(vec![1u8; 16 << 20])),
+        &[],
+    )
+    .await
+    {
+        Err(AttemptError::Fatal(report)) => {
+            let message = format!("{report:#}");
+            assert!(message.contains("body bytes were sent"), "{message}");
+        }
+        other => panic!("expected a fatal early success, got {other:?}"),
+    }
+
+    // an error status survives a body that stalls
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::StallReplyBody {
+            status: 412,
+            pause: Duration::from_secs(3),
+        },
+        1,
+    );
+    let conflict = send(
+        &transport,
+        WriteMethod::Put,
+        &put_url,
+        &auth,
+        WriteBody::unsigned(Bytes::from_static(b"small")),
+        &[("if-none-match", "*".into())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict.status, StatusCode::PRECONDITION_FAILED);
+    assert!(conflict.body.is_empty());
+
+    // error text never quotes the query the URL display hides
+    mock.fault(
+        Op::UploadPart,
+        None,
+        Fault::Reply {
+            status: 403,
+            headers: Vec::new(),
+            body: "<Error><Code>AccessDenied</Code><Message>no access to upload secret-upload-id</Message><RequestId>R9</RequestId></Error>".into(),
+        },
+        1,
+    );
+    let denied = send(
+        &transport,
+        WriteMethod::Put,
+        &url,
+        &auth,
+        WriteBody::unsigned(Bytes::from_static(b"part")),
+        &[],
+    )
+    .await
+    .unwrap();
+    match denied.into_error("UploadPart") {
+        AttemptError::Fatal(report) => {
+            let message = format!("{report:#}");
+            assert!(
+                message.contains("AccessDenied (request ID R9)"),
+                "{message}"
+            );
+            assert!(!message.contains("secret-upload-id"), "{message}");
+        }
+        AttemptError::Transient { reason, .. } => panic!("expected fatal, got {reason}"),
+    }
+
+    // Host comes from the URL; a conflicting header would break the signature
+    match send(
+        &transport,
+        WriteMethod::Put,
+        &put_url,
+        &auth,
+        WriteBody::unsigned(Bytes::from_static(b"x")),
+        &[("host", "other.example".into())],
+    )
+    .await
+    {
+        Err(AttemptError::Fatal(report)) => {
+            assert!(format!("{report:#}").contains("Host"), "{report:#}");
+        }
+        other => panic!("expected a fatal Host error, got {other:?}"),
+    }
 
     // after all that the same transport still writes normally
     let ok = send(

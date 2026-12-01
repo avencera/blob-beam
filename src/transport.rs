@@ -101,7 +101,10 @@ impl Transport {
     /// Any status other than a redirect comes back as a [`WriteResponse`] for the caller to
     /// classify. Transport failures, a body that makes no progress for `stall_timeout`, and no
     /// response headers within `stall_timeout` of the body's last byte are
-    /// [`AttemptError::Transient`]; a redirect is [`AttemptError::Fatal`]
+    /// [`AttemptError::Transient`]. A redirect, a success that arrives before the whole body
+    /// was sent, and a caller-supplied `Host` header are [`AttemptError::Fatal`]. Once the call
+    /// returns, any body bytes not yet sent are cut off and their connection closed, so a write
+    /// never runs on outside its permit
     pub async fn send_write(
         &self,
         request: WriteRequest<'_>,
@@ -242,7 +245,8 @@ pub struct WriteResponse {
     pub status: StatusCode,
     /// The response headers (ETag, checksums, version ID)
     pub headers: HeaderMap,
-    /// The response body, at most the request's `response_limit`
+    /// The response body, at most the request's `response_limit`; empty for an error status
+    /// whose body could not be read (the status alone is the outcome)
     pub body: Bytes,
     /// The URL the request went to, redacted
     pub url: RedactedUrl,
@@ -260,14 +264,15 @@ impl WriteResponse {
     }
 
     /// Classifies an unexpected status like the read path does: `408`, `429` and `5xx` are
-    /// transient (honoring `Retry-After`), anything else is fatal; the message carries the S3
-    /// error code and a filtered message, never other body text
+    /// transient (honoring `Retry-After`), anything else is fatal; the message carries only the
+    /// S3 error code and safe request ID, since an error `Message` can quote the request's
+    /// query (an upload ID) that the redacted URL hides
     pub fn into_error(self, context: &str) -> AttemptError {
         failure(
             self.status,
             &self.url,
             &self.headers,
-            &self.body,
+            self.s3_error().map(|error| error.to_string()),
             context,
             SystemTime::now(),
         )

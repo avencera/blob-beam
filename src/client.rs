@@ -6,17 +6,16 @@
 //! Writes take a separate path that never follows redirects and watches body progress; see
 //! [`crate::transport::Transport::send_write`]
 
-use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
 use http::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, LOCATION, RETRY_AFTER, TRANSFER_ENCODING,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, HOST, LOCATION, RETRY_AFTER, TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body::{Frame, SizeHint};
@@ -228,6 +227,12 @@ impl HttpClient {
         } = request;
         let method = method.as_method();
         let len = body.len();
+        if headers.contains_key(HOST) {
+            // SigV4 signs the URL's authority, so a different Host would be refused
+            return Err(AttemptError::fatal(eyre!(
+                "{method} {url}: a write takes its Host from the URL, not from a header"
+            )));
+        }
         headers.remove(TRANSFER_ENCODING);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
         apply_auth(auth, &method, url, &mut headers, body.payload())
@@ -245,6 +250,8 @@ impl HttpClient {
             .body(reqwest::Body::wrap(counting))
             .send();
         tokio::pin!(send);
+        // whatever happens next, no more of the body goes out once this attempt is over
+        let _stop = StopOnDrop(watch.clone());
         let response = loop {
             tokio::select! {
                 result = &mut send => break result,
@@ -285,6 +292,13 @@ impl HttpClient {
                 "{method} {url} returned {status}; writes never follow redirects"
             )));
         }
+        let sent = watch.sent();
+        if status.is_success() && sent < len {
+            // a success for bytes never sent is no record of the write, so never pass it on
+            return Err(AttemptError::fatal(eyre!(
+                "{method} {url} returned {status} after only {sent} of {len} body bytes were sent"
+            )));
+        }
         let headers = response.headers().clone();
         let body = self
             .read_body(
@@ -294,7 +308,13 @@ impl HttpClient {
                 },
                 response_limit,
             )
-            .await?;
+            .await;
+        let body = match body {
+            Ok(body) => body,
+            // an error status is the outcome on its own; its body only adds detail
+            Err(_) if !status.is_success() => Bytes::new(),
+            Err(err) => return Err(err),
+        };
         Ok(WriteResponse {
             status,
             headers,
@@ -350,6 +370,18 @@ struct BodyWatch {
     sent: AtomicU64,
     /// Nanoseconds after `started` of the latest progress
     last_progress: AtomicU64,
+    /// Set once the attempt is over, so a body hyper is still sending (after an early response,
+    /// or a timeout) fails and its connection closes instead of streaming outside the budget
+    stopped: AtomicBool,
+}
+
+/// Stops a write body when the attempt that sent it ends
+struct StopOnDrop(Arc<BodyWatch>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stopped.store(true, Ordering::Release);
+    }
 }
 
 impl BodyWatch {
@@ -359,6 +391,7 @@ impl BodyWatch {
             len,
             sent: AtomicU64::new(0),
             last_progress: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -388,15 +421,18 @@ struct CountingBody {
 
 impl http_body::Body for CountingBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         let this = self.get_mut();
         if this.bytes.is_empty() {
             return Poll::Ready(None);
+        }
+        if this.watch.stopped.load(Ordering::Acquire) {
+            return Poll::Ready(Some(Err(std::io::Error::other("write attempt ended"))));
         }
         let slice = this.bytes.split_to(this.bytes.len().min(WRITE_SLICE));
         this.watch.record(slice.len());
@@ -476,24 +512,31 @@ pub(crate) async fn status_error(
         .read_body(response, 16 * 1024)
         .await
         .unwrap_or_default();
-    failure(status, &url, &headers, &body, context, SystemTime::now())
+    failure(
+        status,
+        &url,
+        &headers,
+        error_detail(&body),
+        context,
+        SystemTime::now(),
+    )
 }
 
-/// Classifies a failed response from its status, headers and (already read) body: `408`, `429`
-/// and `5xx` are transient with any `Retry-After`, the rest fatal, and the message names the
-/// redacted URL, the filtered S3 error detail and the bucket's region when S3 sends it
+/// Classifies a failed response from its status and headers: `408`, `429` and `5xx` are
+/// transient with any `Retry-After`, the rest fatal, and the message names the redacted URL,
+/// the already filtered error `detail` and the bucket's region when S3 sends it
 pub(crate) fn failure(
     status: StatusCode,
     url: &RedactedUrl,
     headers: &HeaderMap,
-    body: &[u8],
+    detail: Option<String>,
     context: &str,
     now: SystemTime,
 ) -> AttemptError {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let retry_after = header(RETRY_AFTER.as_str()).and_then(|value| parse_retry_after(value, now));
     let mut message = format!("{context}: {url} returned {status}");
-    if let Some(detail) = error_detail(body) {
+    if let Some(detail) = detail {
         message.push_str(&format!(" ({detail})"));
     }
     if let Some(region) = header("x-amz-bucket-region") {

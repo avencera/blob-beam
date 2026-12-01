@@ -221,7 +221,7 @@ impl S3Error {
         Ok(Self {
             code: root.required("Code")?.parse()?,
             request_id: root
-                .text_of("RequestId")
+                .optional("RequestId")?
                 .filter(|id| is_safe_token(id, 128))
                 .map(str::to_string),
         })
@@ -281,10 +281,10 @@ pub fn parse_complete_multipart_upload(body: &[u8]) -> Result<S3Reply<CompletedU
         Ok(CompletedUpload {
             etag: root.required("ETag")?.parse()?,
             crc64nvme: root
-                .text_of("ChecksumCRC64NVME")
+                .optional("ChecksumCRC64NVME")?
                 .map(Crc64Nvme::from_base64)
                 .transpose()?,
-            checksum_type: root.text_of("ChecksumType").map(str::parse).transpose()?,
+            checksum_type: root.optional("ChecksumType")?.map(str::parse).transpose()?,
         })
     })
 }
@@ -326,7 +326,7 @@ pub fn parse_list_parts(body: &[u8]) -> Result<S3Reply<ListPartsPage>> {
                 size: parse_decimal(part.required("Size")?)
                     .ok_or_else(|| eyre!("bad part Size"))?,
                 crc64nvme: part
-                    .text_of("ChecksumCRC64NVME")
+                    .optional("ChecksumCRC64NVME")?
                     .map(Crc64Nvme::from_base64)
                     .transpose()?,
             };
@@ -348,15 +348,17 @@ pub fn parse_list_parts(body: &[u8]) -> Result<S3Reply<ListPartsPage>> {
         };
         let next_marker = if truncated {
             let marker: PartNumber = root
-                .text_of("NextPartNumberMarker")
+                .optional("NextPartNumberMarker")?
                 .ok_or_else(|| eyre!("ListParts is truncated but has no NextPartNumberMarker"))?
                 .parse()?;
             let Some(last) = parts.last() else {
                 bail!("ListParts is truncated but lists no parts");
             };
-            if marker < last.number {
+            // the next page starts after the marker, so a marker past the last listed part
+            // would silently skip parts
+            if marker != last.number {
                 bail!(
-                    "ListParts NextPartNumberMarker {marker} is before its last part {}",
+                    "ListParts NextPartNumberMarker {marker} is not its last part {}",
                     last.number
                 );
             }
@@ -542,16 +544,22 @@ impl Element {
         self.children.iter().filter(move |child| child.name == name)
     }
 
-    /// The trimmed text of the only child `name`, if there is exactly one
-    fn text_of<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+    /// The trimmed text of child `name`: `None` when absent, an error when repeated, so a
+    /// duplicate never passes for a missing field
+    fn optional<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>> {
         let mut matches = self.children_named(name);
-        let first = matches.next()?;
-        matches.next().is_none().then(|| first.text.trim())
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            bail!("<{}> has more than one <{name}>", self.name);
+        }
+        Ok(Some(first.text.trim()))
     }
 
     fn required<'a>(&'a self, name: &'a str) -> Result<&'a str> {
-        self.text_of(name)
-            .ok_or_else(|| eyre!("<{}> needs exactly one <{name}>", self.name))
+        self.optional(name)?
+            .ok_or_else(|| eyre!("<{}> has no <{name}>", self.name))
     }
 }
 
@@ -600,6 +608,23 @@ mod tests {
             Some(Crc64Nvme::from_u64(0xae8b_1486_0a79_9888))
         );
         assert_eq!(done.checksum_type, Some(ChecksumType::FullObject));
+    }
+
+    #[test]
+    fn repeated_fields_are_errors_not_missing() {
+        let doubled = format!(
+            "<CompleteMultipartUploadResult {NS}><ETag>\"e\"</ETag><ChecksumCRC64NVME>rosUhgp5mIg=</ChecksumCRC64NVME><ChecksumCRC64NVME>bad</ChecksumCRC64NVME></CompleteMultipartUploadResult>"
+        );
+        assert!(parse_complete_multipart_upload(doubled.as_bytes()).is_err());
+        let no_checksum = format!(
+            "<CompleteMultipartUploadResult {NS}><ETag>\"e\"</ETag></CompleteMultipartUploadResult>"
+        );
+        let S3Reply::Success(done) =
+            parse_complete_multipart_upload(no_checksum.as_bytes()).unwrap()
+        else {
+            panic!("expected success");
+        };
+        assert_eq!(done.crc64nvme, None);
     }
 
     #[test]
@@ -704,6 +729,12 @@ mod tests {
         for (parts, tail) in [
             // truncated without a marker
             (part(1, 1), "<IsTruncated>true</IsTruncated>".to_string()),
+            // truncated with a marker past its last part, which would skip part 4
+            (
+                format!("{}{}", part(1, 1), part(3, 1)),
+                "<NextPartNumberMarker>4</NextPartNumberMarker><IsTruncated>true</IsTruncated>"
+                    .into(),
+            ),
             // truncated with a marker that does not move past its parts
             (
                 format!("{}{}", part(1, 1), part(3, 1)),
@@ -769,7 +800,7 @@ mod tests {
         let root = Element::parse(body.as_bytes()).unwrap();
         let etags: Vec<&str> = root
             .children_named("Part")
-            .map(|part| part.text_of("ETag").unwrap())
+            .map(|part| part.required("ETag").unwrap())
             .collect();
         assert_eq!(etags, ["\"a&b\"", "\"c\""]);
         let reversed = [parts[1].clone(), parts[0].clone()];

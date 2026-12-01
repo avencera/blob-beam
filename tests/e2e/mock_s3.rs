@@ -44,6 +44,16 @@ pub enum Fault {
         headers: Vec<(String, String)>,
         body: String,
     },
+    /// Read `after` body bytes, answer `status` with no body, then hold the connection open
+    /// without reading for `pause`
+    EarlyReply {
+        after: usize,
+        status: u16,
+        pause: Duration,
+    },
+    /// Read the whole body, send `status` headers promising a body, send half of it and go
+    /// silent for `pause`
+    StallReplyBody { status: u16, pause: Duration },
 }
 
 /// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`)
@@ -363,6 +373,7 @@ async fn serve_request(
     let read_limit = match &fault {
         Some(Fault::DropMidBody(after)) => (*after).min(expected),
         Some(Fault::StallBody { after, .. }) => (*after).min(expected),
+        Some(Fault::EarlyReply { after, .. }) => (*after).min(expected),
         _ => expected,
     };
     let mut body = vec![0u8; read_limit];
@@ -375,6 +386,41 @@ async fn serve_request(
         }
         Some(Fault::StallBody { pause, .. }) => {
             log(read);
+            tokio::time::sleep(pause).await;
+            return Ok(());
+        }
+        Some(Fault::EarlyReply { status, pause, .. }) => {
+            log(read);
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} {}\r\nContent-Length: 0\r\n\r\n",
+                        reason(status)
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            stream.flush().await?;
+            tokio::time::sleep(pause).await;
+            return Ok(());
+        }
+        Some(Fault::StallReplyBody { status, pause }) => {
+            log(read);
+            let mut stream = reader.into_inner();
+            let body = "<Error><Code>PreconditionFailed</Code></Error>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\n\r\n{}",
+                        reason(status),
+                        body.len(),
+                        &body[..body.len() / 2]
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            stream.flush().await?;
             tokio::time::sleep(pause).await;
             return Ok(());
         }
@@ -589,6 +635,19 @@ fn route(
         return Reply::error(400, "InvalidRequest", "unsupported operation");
     };
     let upload_id = query.get("uploadId").cloned().unwrap_or_default();
+    let multipart = matches!(
+        op,
+        Op::UploadPart | Op::ListParts | Op::CompleteMultipartUpload | Op::AbortMultipartUpload
+    );
+    // an upload ID belongs to the key it was created for, as on S3
+    if multipart
+        && !state
+            .uploads
+            .get(&upload_id)
+            .is_some_and(|upload| upload.path == path)
+    {
+        return Reply::error(404, "NoSuchUpload", "no such upload for this key");
+    }
     match op {
         Op::PutObject => {
             if let Some(reply) = precondition(state, path, headers) {

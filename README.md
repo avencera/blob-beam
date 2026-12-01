@@ -205,9 +205,16 @@ request budget. It is the building block for S3 uploads, and it differs from the
   the server accepted.
 - SigV4 signs `host`, every `x-amz-*` header (metadata, checksums, checksum type) and
   `If-Match`/`If-None-Match`. Downloads sign only `host` and their `x-amz-*` headers.
-- Any other status comes back as a `WriteResponse`. `s3_error()` parses the S3 error code and
-  request ID, and `into_error()` classifies it as downloads do: `408`, `429` and `5xx` are
-  transient, honoring `Retry-After`.
+- A `2xx` that arrives before the whole body was sent is a fatal error, never a success. When
+  the call returns, any unsent body is cut off and its connection closed, so a write never
+  runs on outside its budget permit.
+- `Host` always comes from the URL; a `Host` header is refused, since it would not match the
+  signature.
+- Any other status comes back as a `WriteResponse`, even when an error status's body stalls
+  (the body is then empty). `s3_error()` parses the S3 error code and request ID, and
+  `into_error()` classifies it as downloads do: `408`, `429` and `5xx` are transient, honoring
+  `Retry-After`. Its message carries only the code and request ID, because an S3 `Message` can
+  quote the query (an upload ID) that the redacted URL hides.
 
 `s3proto` parses the replies into typed values. A `CompleteMultipartUpload` that answers
 `200 OK` and then an `<Error>` document (after whitespace) parses as an error, and
@@ -382,7 +389,8 @@ CRC-64/NVME checked from the wire). The suite covers:
   `If-None-Match` in the signature, paginated `ListParts`, a full-object CRC-64/NVME combined
   from parts, and a `200` `Complete` carrying an `<Error>`
 - write faults: a connection dropped mid-body, a stalled body, late response headers,
-  `503 SlowDown`, and refused redirects
+  `503 SlowDown`, refused redirects, a `200` before the body was sent, and an error status
+  whose body stalls
 - SigV4 for a `PUT` with metadata and a checksum against botocore
   (`tests/fixtures/sigv4-put-vector.py`), and CRC-64/NVME against the catalogue check value
   and a bitwise reference
