@@ -357,19 +357,20 @@ impl Session {
     }
 
     fn aws_cli(&self, tool: Tool) -> Invocation {
-        let config = self
+        let dir = self
             .aws_config
             .as_ref()
             .expect("written when the plan has an aws tool");
-        let profile = if tool == Tool::AwsCrt {
+        let client = if tool == Tool::AwsCrt {
             "crt"
         } else {
             "classic"
         };
+        // each client gets its own config with a default profile: naming a profile (`--profile`
+        // or AWS_PROFILE) makes the CLI skip the environment's credentials
         let invocation = Invocation::new("aws")
-            .env("AWS_CONFIG_FILE", config)
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-            .args(["--profile", profile]);
+            .env("AWS_CONFIG_FILE", dir.join(client))
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
         let invocation = match self.setup.store.endpoint_url() {
             Some(url) => invocation.args(["--endpoint-url", url.as_str()]),
             None => invocation,
@@ -421,7 +422,8 @@ impl Session {
         }
     }
 
-    /// An isolated AWS CLI config, so the user's own config is never read or changed
+    /// Isolated AWS CLI configs, one per transfer client, so the user's own config is never
+    /// read or changed; returns their directory
     fn write_aws_config(&self) -> Result<PathBuf> {
         let dir = self.setup.work.join("aws-config");
         std::fs::create_dir_all(&dir)?;
@@ -438,12 +440,19 @@ impl Session {
             .as_ref()
             .map(|bandwidth| format!("  target_bandwidth = {bandwidth}\n"))
             .unwrap_or_default();
-        let config = format!(
-            "[profile crt]\nregion = {region}\ns3 =\n  preferred_transfer_client = crt\n{bandwidth}[profile classic]\nregion = {region}\ns3 =\n  preferred_transfer_client = classic\n  max_concurrent_requests = 64\n  multipart_chunksize = 16MB\n"
-        );
-        let path = dir.join("config");
-        std::fs::write(&path, config)?;
-        Ok(path)
+        std::fs::write(
+            dir.join("crt"),
+            format!(
+                "[default]\nregion = {region}\ns3 =\n  preferred_transfer_client = crt\n{bandwidth}"
+            ),
+        )?;
+        std::fs::write(
+            dir.join("classic"),
+            format!(
+                "[default]\nregion = {region}\ns3 =\n  preferred_transfer_client = classic\n  max_concurrent_requests = 64\n  multipart_chunksize = 16MB\n"
+            ),
+        )?;
+        Ok(dir)
     }
 
     /// Deletes one of the run's objects now, leaving it for the final cleanup if that fails
