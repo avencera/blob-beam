@@ -361,3 +361,29 @@ async fn a_file_replaced_under_its_path_aborts_the_upload() {
     let error = upload.await.unwrap().unwrap_err();
     assert_aborted(&mock, "swapped", &error, "replaced by another file");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_a_growing_upload_aborts_its_multipart_upload() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let uploader = uploader();
+    let path = growing_path(dir.path(), "dropped.zblk");
+    let (mut producer, growing) = Producer::start(&path);
+    let upload = spawn_upload(
+        &uploader,
+        growing_job(&mock, "dropped", growing, StreamDigest::None, 4 * PART),
+    );
+    producer.append(&data(usize::try_from(PART + 5).unwrap(), 30));
+    eventually("part 1 is stored", || {
+        mock.requests_of(Op::UploadPart).len() == 1
+    })
+    .await;
+    // the caller gives up on the upload future while the producer is still writing
+    upload.abort();
+    assert!(upload.await.unwrap_err().is_cancelled());
+    eventually("the upload is aborted", || mock.open_uploads() == 0).await;
+    assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
+    assert!(mock.requests_of(Op::CompleteMultipartUpload).is_empty());
+    assert!(mock.object("/bucket/dropped").is_none());
+    drop(producer);
+}

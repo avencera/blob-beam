@@ -273,7 +273,13 @@ impl WriterLink {
 /// cannot deadlock each other or a plan (see the scheduler's acquisition order). What a writer
 /// can hold indefinitely is one partly filled buffer, between writes: a task that writes to
 /// several writers in turn needs a memory budget of at least one part per writer plus one, or
-/// it can wait on a buffer that only its own next write to another writer would free.
+/// it can wait on a buffer that only its own next write to another writer would free. A write
+/// that is cancelled while it waits for a buffer still takes that buffer once it frees, and
+/// keeps it (as the writer's one buffer) until the writer is written to, finished or dropped.
+///
+/// End of input is the commit: [`UploadWriter::finish`] completes whatever was written. A
+/// caller that learns of a failure upstream (a producer process that exited with an error)
+/// calls [`UploadWriter::abort`] instead.
 ///
 /// # Example
 ///
@@ -383,10 +389,14 @@ impl UploadWriter {
     pub async fn finish(mut self) -> Result<UploadReport> {
         self.acquiring = None;
         if !self.link.is_stopped() {
-            let tail = self.filling.take().map(|mut filling| {
-                filling.buffer.truncate(filling.filled);
-                (filling.buffer, filling.slot)
-            });
+            let tail = self
+                .filling
+                .take()
+                .filter(|filling| filling.filled > 0)
+                .map(|mut filling| {
+                    filling.buffer.truncate(filling.filled);
+                    (filling.buffer, filling.slot)
+                });
             let _ = self.parts.send(WriterMsg::Finish {
                 tail,
                 len: self.written,

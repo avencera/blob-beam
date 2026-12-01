@@ -1875,20 +1875,22 @@ impl Session {
                 }
             })
             .await;
-        let upload = match created.map_err(GaveUp::into_report) {
+        let upload = match created {
             Ok(Some(upload)) => upload,
             unfinished => {
                 // a journaled run leaves attempts whose replies were lost to its next run; with
-                // no journal (a stream), nothing else will ever abort what they created
-                let stopped = matches!(unfinished, Ok(None));
+                // no journal (a stream), nothing else will ever abort what they created. Only a
+                // run whose every attempt got a definite refusal is sure it created nothing
+                let refused_once =
+                    matches!(unfinished, Err(GaveUp::Fatal(_))) && !retried.load(Ordering::Relaxed);
                 let attempts = *window.lock().expect("window lock");
                 if self.ledger.is_none()
-                    && (stopped || retried.load(Ordering::Relaxed))
+                    && !refused_once
                     && let Some(attempts) = attempts
                 {
                     self.sweep(None, attempts).await;
                 }
-                return unfinished;
+                return unfinished.map_err(GaveUp::into_report);
             }
         };
         // with one attempt, the reply came from the only upload it made

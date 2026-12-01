@@ -649,10 +649,30 @@ pub(super) async fn run_growing_single(
         prepared: prepared.clone(),
         activity: None,
     };
-    on_private_queue(prepared.workers(), &signal, |open_seq, queue| {
-        run_growing(init, open_seq, queue, signal.clone())
+    // nothing is journaled, so the session runs on a task of its own: a caller that drops this
+    // future stops it, and it still aborts its multipart upload
+    let _stop = StopOnDrop(signal.clone());
+    let workers = prepared.workers();
+    tokio::spawn({
+        let signal = signal.clone();
+        async move {
+            on_private_queue(workers, &signal, |open_seq, queue| {
+                run_growing(init, open_seq, queue, signal.clone())
+            })
+            .await
+        }
     })
     .await
+    .map_err(|error| eyre!("the growing-file upload task failed: {error}"))?
+}
+
+/// Stops a signal when dropped
+struct StopOnDrop(Arc<FailureSignal>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop_only();
+    }
 }
 
 /// Runs one session with a part queue and `workers` part workers of its own, then drains them

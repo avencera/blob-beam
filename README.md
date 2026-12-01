@@ -451,8 +451,10 @@ The next `put` of the same file to the same key picks it up:
   upload that nobody knows the ID of. When a Create needed a retry, or a journal shows Create
   attempts whose reply was never saved, the run lists this exact key's uploads
   (`ListMultipartUploads`) and aborts every other upload initiated between the first and the
-  last of those attempts (give or take 60 s for clock skew). Only a concurrent writer of the
-  same key inside that window could lose an upload to this.
+  last of those attempts (give or take 60 s for clock skew). A stream or growing file keeps no
+  journal, so it does the same at once when its Create fails or is stopped after an attempt
+  that got no definite refusal. Only a concurrent writer of the same key inside that window
+  could lose an upload to this.
 
 Single `PutObject` uploads keep no journal; a killed one is simply sent again.
 
@@ -540,7 +542,10 @@ upload is aborted.
   reply are those of file uploads.
 - **Failure.** A part that fails for good, a stream dropped or abandoned before `finish`, a
   stream past the cap, or a producer mistake fails the upload and aborts its multipart upload,
-  so a truncated object is never completed. Every later write returns the failure. Streams keep
+  so a truncated object is never completed. A write cancelled while it waits for a buffer
+  keeps that buffer once it frees, until the writer is used, finished or dropped. The end of
+  the stream is the commit: `finish` completes whatever was written, so a caller that learns
+  its producer failed calls `abort` instead. Every later write returns the failure. Streams keep
   no journal and never resume: a killed process completes nothing and leaves its multipart
   upload to `blob-beam uploads abort` or the bucket's lifecycle rule. A writer dropped outside
   a Tokio runtime cannot abort; `UploadWriter::abort` waits for the abort.
@@ -555,7 +560,10 @@ must:
 - keep the path naming the same file (device and inode) until the upload ends.
 
 Dropping the sender without `Final`, a `Final` shorter than what was committed, a file shorter
-than what was committed, or a file replaced under its path fails and aborts the upload.
+than what was committed, or a file replaced under its path fails and aborts the upload. These
+checks see only the latest value on the watch channel, so a length that went back and forward
+again between two of them, or a rewrite inside committed bytes, goes unseen: the append-only
+contract is the guarantee, and the checks catch the mistakes they can.
 spark-store's `write_zblk` and tar/zstd bundle writers fit this contract. Tantivy's own segment
 files (`.store`, `.fast`, `.term`, `.fieldnorm`) are not written strictly append-only while
 open, so upload them once closed, as ordinary files.
@@ -564,7 +572,9 @@ In an `UploadPlan`, each growing job is a large-lane session ordered (largest fi
 `expected_len`. While it waits for bytes it holds one of the `max_open_uploads` slots but no
 buffer or connection, and it queues a part only once its bytes are committed, so the other
 sessions keep their workers. Its digest is a `StreamDigest`, so it can carry no metadata BLAKE3,
-and it belongs to no `WholeFileDigest` group.
+and it belongs to no `WholeFileDigest` group. Dropping an `upload_plan` future leaves a growing job's multipart
+upload open for `blob-beam uploads abort` or a lifecycle rule; dropping an `upload_growing`
+future aborts it.
 
 ## Single files
 
@@ -653,7 +663,7 @@ acknowledged, parts, parts resumed from an earlier run, retries, restarts and re
 tar -c ./pack | zstd | blob-beam put - s3://my-bucket/runs/r1/pack.tar.zst --size-hint 200GiB --blake3
 
 # exact part size, only create
-pg_dump db | blob-beam put - s3://my-bucket/dumps/db.sql --part-size 128MiB --if-absent --json
+zstd -c big.log | blob-beam put - s3://my-bucket/logs/big.log.zst --part-size 128MiB --if-absent --json
 ```
 
 `put -` reads stdin until it closes and uploads it as one object (see
@@ -663,6 +673,13 @@ one `PutObject`. `--if-absent`, `--if-match`, `--meta`, `--blake3`, `--json`, `-
 transport and S3 flags work as for files; `--blake3-meta` is refused. Nothing is journaled:
 if reading stdin fails, the upload is aborted, and a killed `put -` completes nothing (its
 multipart upload is left for `blob-beam uploads abort` or a lifecycle rule).
+
+End of stdin is the commit. `put -` cannot see the exit status of the command feeding it, so
+when that command fails part way (a dump that errors out after writing half its output),
+`put -` still uploads what it read; `set -o pipefail` reports the failure only after the object
+exists. When a partial object would be harmful, write the output to a file, check the
+producer's exit status, then `put` the file, or upload with `--if-absent` to a staging key and
+copy it into place once the producer succeeded.
 
 ### Directory uploads: `put-tree`
 

@@ -38,6 +38,10 @@ pub enum GrowingLen {
 /// - It reports lengths that never go back, then exactly one [`GrowingLen::Final`] with the
 ///   file's complete length. Dropping the sender without `Final` fails the upload, and its
 ///   multipart upload is aborted, so a truncated object is never completed.
+/// - The checks on each length see only the latest value on the channel, since a watch keeps
+///   no history: a length that went back and forward again between two of them, or a rewrite
+///   inside the committed bytes, goes unseen. The append-only contract is the guarantee; the
+///   checks catch the mistakes they can.
 /// - The path keeps naming the same file (device and inode) until the upload ends; a file
 ///   renamed over it, or removed, fails the upload. Once `Final` is sent the file must stay
 ///   exactly as it is until the upload ends (the usual unchanged-file check applies from there).
@@ -50,9 +54,10 @@ pub enum GrowingLen {
 /// # No resume
 ///
 /// A growing-file upload keeps no journal, so a crash or a failed run cannot resume it: run it
-/// again from the start. An interrupted run aborts its multipart upload (best effort); one that
-/// was killed leaves it to `blob-beam uploads abort` or an `AbortIncompleteMultipartUpload`
-/// lifecycle rule.
+/// again from the start. An interrupted run, or an [`crate::upload::Uploader::upload_growing`]
+/// future that is dropped, aborts its multipart upload (best effort). A killed process, or a
+/// dropped [`crate::upload::Uploader::upload_plan`] future, leaves it to `blob-beam uploads
+/// abort` or an `AbortIncompleteMultipartUpload` lifecycle rule.
 #[derive(Clone)]
 pub struct GrowingFile {
     handle: Arc<Handle>,

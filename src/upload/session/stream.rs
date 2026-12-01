@@ -25,7 +25,7 @@ use crate::upload::scheduler::{
     FailureSignal, LargePartQueue, PartResult, PlanActivity, SessionOutput,
 };
 use crate::upload::streaming::{StreamDigest, StreamLayout, WriterLink};
-use crate::upload::{UploadMethod, UploadReport, Uploader};
+use crate::upload::{UploadLeftOpen, UploadMethod, UploadReport, Uploader};
 
 /// What an [`crate::upload::UploadWriter`] hands its pipeline
 pub(crate) enum WriterMsg {
@@ -77,6 +77,7 @@ pub(crate) fn start_writer(
     let (done_tx, done) = oneshot::channel();
     runtime.spawn(async move {
         let context = format!("streaming to {}", session.spec.target);
+        let notifier = session.clone();
         let result = Pipeline {
             session,
             layout,
@@ -87,7 +88,12 @@ pub(crate) fn start_writer(
         .run(messages)
         .await
         .wrap_err(context);
-        let _ = done_tx.send(result);
+        // a writer dropped without finish() has no one to tell that its upload stayed open
+        if let Err(Err(error)) = done_tx.send(result)
+            && error.downcast_ref::<UploadLeftOpen>().is_some()
+        {
+            notifier.notice(format!("{error:#}"));
+        }
     });
     Ok((parts, done))
 }
@@ -172,8 +178,16 @@ impl Pipeline {
             None => self.put(tail, len).await,
             Some(upload) => {
                 let Some((buffer, slot)) = tail else {
-                    let error = eyre!("a multipart stream ended without its last part");
-                    return Err(self.abandon(error, &mut sends).await);
+                    // a write cancelled after it sent the full buffer but before it took a byte
+                    // of the next part leaves no tail: the part already sent is the last one
+                    if self.session.reporting() && acks.len() == 1 {
+                        let error = eyre!(
+                            "the stream's one part went out before finish(), hashed as the first of several, so its BLAKE3 cannot be reported; nothing was committed"
+                        );
+                        return Err(self.abandon(error, &mut sends).await);
+                    }
+                    acks.sort_by_key(|ack| ack.number);
+                    return self.complete(upload, acks, len).await;
                 };
                 let number = u16::try_from(acks.len() + 1).ok().and_then(PartNumber::new);
                 let Some(number) = number else {
@@ -292,6 +306,19 @@ fn part_outcome(joined: Result<PartResult, tokio::task::JoinError>) -> Result<Op
 }
 
 impl Session {
+    /// Aborts the multipart upload of a stream that was stopped from outside, which has no one
+    /// to return a failed abort to, so a failure becomes a notice
+    async fn abort_interrupted(&self) {
+        let Some(open) = self.open() else {
+            return;
+        };
+        if let Err(error) = self.abort(&open).await {
+            self.notice(format!(
+                "the upload was interrupted, and aborting its multipart upload failed ({error:#}); it still holds its parts until `blob-beam uploads abort` or an AbortIncompleteMultipartUpload lifecycle rule removes it"
+            ));
+        }
+    }
+
     /// Checksums and hashes a full buffer of a stream as part `number`, then sends it
     async fn stream_part(
         &self,
@@ -433,9 +460,7 @@ pub(crate) async fn run_growing(
     {
         Grew::Sent { acks, len } => (acks, len),
         Grew::Interrupted => {
-            if let Some(open) = session.open() {
-                let _ = session.abort(&open).await;
-            }
+            session.abort_interrupted().await;
             return Ok(SessionRun::Interrupted);
         }
         Grew::Failed(error) => {
@@ -460,9 +485,7 @@ pub(crate) async fn run_growing(
     {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
-            if let Some(open) = session.open() {
-                let _ = session.abort(&open).await;
-            }
+            session.abort_interrupted().await;
             return Ok(SessionRun::Interrupted);
         }
         Err(error) => return Err(error.wrap_err(context)),

@@ -533,3 +533,38 @@ async fn an_upload_made_by_a_lost_create_is_aborted_when_create_then_fails() {
     assert_eq!(mock.open_uploads(), 0);
     assert!(mock.object("/bucket/orphan").is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_cancelled_after_sending_a_full_part_still_finishes_the_stream() {
+    use futures::FutureExt;
+
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    // one part buffer, and part 1 held at the store so no second buffer frees up
+    let (uploader, _) = uploader(1, 8);
+    let gate = Arc::new(Semaphore::new(0));
+    mock.fault(
+        Op::UploadPart,
+        Some(1),
+        Fault::WaitThen {
+            arrived: None,
+            gate: gate.clone(),
+            then: None,
+        },
+        1,
+    );
+    let bytes = data(usize::try_from(PART).unwrap(), 12);
+    let mut writer = uploader
+        .writer(writer_job(&mock, "cancelled", Overwrite::Always))
+        .unwrap();
+    writer.write_all(&bytes).await.unwrap();
+    // one more byte sends the full part, then waits for a buffer; the caller gives up on it
+    assert!(writer.write(b"!").now_or_never().is_none());
+    assert_eq!(writer.written(), PART);
+    gate.add_permits(1);
+    let report = writer.finish().await.unwrap();
+    uploaded(&report);
+    assert!(matches!(report.method, UploadMethod::Multipart { .. }));
+    assert_eq!(mock.object("/bucket/cancelled").unwrap().data, bytes);
+    assert_eq!(mock.requests_of(Op::UploadPart).len(), 1);
+    assert_eq!(uploader.counters().buffered_bytes, 0);
+}
