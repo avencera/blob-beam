@@ -225,7 +225,8 @@ pub struct PullStage {
     pub query: SignedQuery,
     /// The expected BLAKE3 of `BLAKE3SUMS`, recorded when the run was sealed, if given
     pub sums_blake3: Option<Blake3Hex>,
-    /// Hash every file and joined file (off with `--no-verify`)
+    /// Hash every file and joined file (off with `--no-verify`); `ASSEMBLE` and `sums_blake3`
+    /// are checked either way
     pub verify: bool,
     /// Bulk settings
     pub options: BulkOptions,

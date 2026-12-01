@@ -198,13 +198,7 @@ async fn wrong_signature_key_is_refused() {
     let staged = staged_run().await;
     // a different key's signature fails the CloudFront stand-in
     let other = tempfile::tempdir().unwrap();
-    let key = other.path().join("other.pem");
-    let status = std::process::Command::new("openssl")
-        .args(["genrsa", "-out", key.to_str().unwrap(), "2048"])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let key = fixture("cf-test-other-pkcs8.pem");
     let resource = run_resource(
         &DOMAIN.parse().unwrap(),
         &"staging/".parse().unwrap(),

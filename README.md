@@ -493,15 +493,15 @@ plain-text files written once every object is in place:
 - `BLAKE3SUMS`: one `<64 lowercase hex>  <name>` line per object, `ASSEMBLE` and every part
   included. Its own BLAKE3, handed to whoever pulls the run, seals it.
 - `ASSEMBLE` (optional, read only when `BLAKE3SUMS` lists it): one `<whole blake3>  <base>
-  <parts>` line per file uploaded as `<base>.part-0000` to `<base>.part-<parts - 1>` (1 to
-  9999 parts), to be joined back into `<base>`.
+  <parts>` line per file uploaded in 1 to 9999 parts named with four digits,
+  `<base>.part-0000`, `<base>.part-0001` and so on, to be joined back into `<base>`.
 
 `pull-stage` downloads a sealed run into a directory and checks every file against the seal.
 
 ```sh
 export STAGE_DOMAIN=d111111abcdef8.cloudfront.net STAGE_KEY_PAIR_ID=K2JCJMDEHXQW5F
 export STAGE_PRIVATE_KEY=~/.config/blob-beam/staging-signer.key
-export STAGE_SUMS_BLAKE3=<BLAKE3 of the run's BLAKE3SUMS>
+export STAGE_SUMS_BLAKE3="<64-hex BLAKE3 of the run's BLAKE3SUMS>"   # replace with the digest
 blob-beam pull-stage "$RUN" /data/run-1
 ```
 
@@ -524,8 +524,8 @@ blob-beam pull-stage "$RUN" /data/run-1
   sets how many files download at once.
 - **The seal.** It fetches `BLAKE3SUMS` and checks it against `STAGE_SUMS_BLAKE3` when that is
   set. Every line must be `<64 lowercase hex>  <name>`, and every name must be `/`-separated
-  `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing outside those names is ever fetched or
-  written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
+  `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing but those names, `BLAKE3SUMS` itself
+  and the joined files is ever fetched or written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
   another's working file (`.blob-beam.part`, `.blob-beam.partial`, ...) or uses one as a
   directory, or if any existing component under the output directory is a symlink. The output
   directory itself may be a symlink.
@@ -539,7 +539,8 @@ blob-beam pull-stage "$RUN" /data/run-1
 - **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
   of partly downloaded files.
 - **`--no-verify`.** This skips the BLAKE3 hashing of files and joins for speed-critical boots.
-  `BLAKE3SUMS`/`ASSEMBLE` parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
+  `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, `ASSEMBLE` against its
+  `BLAKE3SUMS` line, and parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
   atomic renames still apply.
 
 `blob-beam stage-sign <run>` prints the signed query for a run, from the same `STAGE_*`

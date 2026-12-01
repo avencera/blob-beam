@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_rel_path_matches_stage_sh_rules() {
+    fn safe_rel_path_accepts_only_safe_segments() {
         for good in ["a", "a.bin", "sub/b_c-d.part-0001", "..a", "a..b/c"] {
             assert!(good.parse::<SafeRelPath>().is_ok(), "{good}");
         }

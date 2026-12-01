@@ -158,7 +158,7 @@ async fn signed_query_is_sent_verbatim_and_never_printed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pull_stage_cli_matches_pull_sh_environment() {
+async fn pull_stage_cli_reads_stage_environment() {
     let staged = staged_run().await;
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
