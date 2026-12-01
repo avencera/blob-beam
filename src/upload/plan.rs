@@ -510,10 +510,16 @@ mod tests {
         std::os::unix::fs::symlink(&tree, &linked_root).unwrap();
         assert_eq!(walk_tree(&linked_root).unwrap().len(), 3);
 
-        // non-UTF-8 filename is refused with a clear error
+        // non-UTF-8 filename is refused with a clear error (APFS rejects creating non-UTF-8
+        // names with EILSEQ, so only assert when the filesystem allows them)
         let bad = tree.join(OsString::from_vec(vec![b'x', 0xff, b'y']));
-        std::fs::write(&bad, b"bad").unwrap();
-        let err = walk_tree(&tree).unwrap_err();
-        assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
+        match std::fs::write(&bad, b"bad") {
+            Ok(()) => {
+                let err = walk_tree(&tree).unwrap_err();
+                assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {}
+            Err(err) => panic!("unexpected error creating non-UTF-8 test file: {err}"),
+        }
     }
 }

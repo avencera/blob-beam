@@ -810,12 +810,18 @@ async fn put_tree_uploads_skips_by_size_honors_if_absent_and_refuses_symlinks() 
     assert_eq!(mock.requests().len(), mark);
     std::fs::remove_file(&link).unwrap();
 
-    // refuses non-UTF-8 filenames before sending any request
+    // refuses non-UTF-8 filenames before sending any request (APFS rejects creating them with
+    // EILSEQ, so only assert when the filesystem allows non-UTF-8 names)
     let bad_name = tree.join(OsString::from_vec(vec![b'b', 0xff, b'd']));
-    std::fs::write(&bad_name, b"x").unwrap();
-    let mark = mock.mark();
-    let output = run(base_args(&[]), upload_env()).await;
-    assert!(!output.status.success());
-    assert!(text(&output).contains("UTF-8"), "{}", text(&output));
-    assert_eq!(mock.requests().len(), mark);
+    match std::fs::write(&bad_name, b"x") {
+        Ok(()) => {
+            let mark = mock.mark();
+            let output = run(base_args(&[]), upload_env()).await;
+            assert!(!output.status.success());
+            assert!(text(&output).contains("UTF-8"), "{}", text(&output));
+            assert_eq!(mock.requests().len(), mark);
+        }
+        Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {}
+        Err(err) => panic!("unexpected error creating non-UTF-8 test file: {err}"),
+    }
 }
