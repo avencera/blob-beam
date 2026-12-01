@@ -42,7 +42,7 @@
 //! # }
 //! ```
 //!
-//! With the default `cli` feature, [`cli`] is the whole `blob-beam` command line
+//! With the default `cli` feature, the `cli` module is the whole `blob-beam` command line
 
 // part files rely on flock, O_NOFOLLOW and positional writes
 #[cfg(not(unix))]

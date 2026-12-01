@@ -330,7 +330,9 @@ impl fmt::Display for ExpectedDigest {
 /// A relative path of `/`-separated `[A-Za-z0-9._-]+` segments with no `.` or `..` segment
 ///
 /// Staged names, manifest paths and listed keys must all follow these rules, so a manifest
-/// entry, `BLAKE3SUMS` line or listed key can never point outside the output directory
+/// entry, `BLAKE3SUMS` line or listed key can never name a path outside the output directory.
+/// This is a check of the text only; [`crate::bulk::check_no_symlinks`] checks the filesystem
+/// for symlinks along the way
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SafeRelPath(String);
 

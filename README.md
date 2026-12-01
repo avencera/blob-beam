@@ -510,9 +510,8 @@ blob-beam pull-stage "$RUN" /data/run-1
   The signature is RSA PKCS#1 v1.5 over SHA-256 with `Hash-Algorithm=SHA256`, which CloudFront
   accepts alongside its SHA-1 default. SHA-1 is not offered, because `ring` signs only with
   SHA-256 or stronger. The key is a PEM file, PKCS#8 (`PRIVATE KEY`) or PKCS#1
-  (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches what
-  `openssl dgst -sha256 -sign` produces byte for byte; a golden test pins this
-  (`tests/fixtures/README.md`).
+  (`RSA PRIVATE KEY`). For the same key, policy and expiry the query matches, byte for byte,
+  the one the OpenSSL recipe in `tests/fixtures/README.md` builds; a golden test pins this.
 - **Ready-made query.** Instead of signing, `--signed-query` (`STAGE_SIGNED_QUERY`) or
   `--signed-query-file` takes a query signed elsewhere, such as `blob-beam stage-sign <run>`
   output. The private key then stays on another host.
@@ -524,24 +523,30 @@ blob-beam pull-stage "$RUN" /data/run-1
   sets how many files download at once.
 - **The seal.** It fetches `BLAKE3SUMS` and checks it against `STAGE_SUMS_BLAKE3` when that is
   set. Every line must be `<64 lowercase hex>  <name>`, and every name must be `/`-separated
-  `[A-Za-z0-9._-]` segments with no `.` or `..`. Nothing but those names, `BLAKE3SUMS` itself
-  and the joined files is ever fetched or written. Before `BLAKE3SUMS` itself is written, the run is refused if any name collides with
-  another's working file (`.blob-beam.part`, `.blob-beam.partial`, ...) or uses one as a
-  directory, or if any existing component under the output directory is a symlink. The output
-  directory itself may be a symlink.
+  `[A-Za-z0-9._-]` segments with no `.` or `..`; `BLAKE3SUMS` may not list itself. The only
+  remote objects fetched are `BLAKE3SUMS` and the names it lists, and the only files written
+  under the output directory are those, the joined `<base>` files, and their working files
+  (`.blob-beam.part`, `.blob-beam.state.json` and its `.tmp`, `.blob-beam.partial`), which are
+  removed or renamed into place. Before `BLAKE3SUMS` itself is written, the run is refused if
+  any name collides with another's working file or uses one as a directory, or if any existing
+  component under the output directory is a symlink. The output directory itself may be a
+  symlink.
 - **Downloads.** Every file is downloaded with the engine above and checked with BLAKE3.
   `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
   first.
 - **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-beam.partial`
   while BLAKE3 hashes in the same pass. The result is checked and renamed to `<base>`. Parts are
   removed unless `--keep-parts`, and only after every join has succeeded. A part is skipped only
-  when every joined file that reads it is already in place and checked.
+  when every joined file that reads it is already in place and checked (see `--no-verify`
+  below).
 - **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
   of partly downloaded files.
 - **`--no-verify`.** This skips the BLAKE3 hashing of files and joins for speed-critical boots.
   `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, `ASSEMBLE` against its
   `BLAKE3SUMS` line, and parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
-  atomic renames still apply.
+  atomic renames still apply. Without hashing, any existing file at a joined `<base>` counts as
+  complete, even an empty one, so its parts are neither fetched nor joined, and local parts
+  are removed. `--force` downloads and joins everything again.
 
 `blob-beam stage-sign <run>` prints the signed query for a run, from the same `STAGE_*`
 settings, so a host with the private key can hand it to one without.

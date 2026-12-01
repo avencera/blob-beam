@@ -3,8 +3,8 @@
 //! A run lives at `<origin>/<prefix><run>/<name>`. It is sealed once `BLAKE3SUMS` exists: one
 //! `<64-hex blake3>  <name>` line per object (`ASSEMBLE` included when files were split), and
 //! `ASSEMBLE` holds `<whole blake3>  <base>  <parts>` lines for files staged as
-//! `<base>.part-0000..`. Only names `BLAKE3SUMS` lists are fetched, and every name must be a
-//! [`SafeRelPath`]
+//! `<base>.part-0000..`. Only `BLAKE3SUMS` and the names it lists are fetched, every name must
+//! be a [`SafeRelPath`], and `BLAKE3SUMS` may not list itself
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
