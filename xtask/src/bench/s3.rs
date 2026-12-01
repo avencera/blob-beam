@@ -1,6 +1,8 @@
 //! The bucket a bench run writes to, and the few requests the harness sends itself: deleting
 //! test objects and reading back an upload's CRC-64/NVME
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use blob_beam::checksum::{CRC64NVME_HEADER, Crc64Nvme};
@@ -18,6 +20,8 @@ pub struct S3Store {
     bucket: BucketName,
     signer: S3Signer,
     http: Client,
+    /// Set once a delete left a delete marker, so the warning prints once per run
+    versioned: Arc<AtomicBool>,
 }
 
 impl S3Store {
@@ -37,6 +41,7 @@ impl S3Store {
             bucket,
             signer: S3Signer::new(credentials, region),
             http,
+            versioned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -77,6 +82,20 @@ impl S3Store {
             .send()
             .wrap_err_with(|| format!("deleting {}", self.s3_url(key)))?;
         let status = response.status();
+        // a versioned bucket only hides the object behind a delete marker, and its versions
+        // stay stored (and billed) until a lifecycle rule or someone with version rights
+        // removes them
+        if response
+            .headers()
+            .get("x-amz-delete-marker")
+            .is_some_and(|value| value.as_bytes() == b"true")
+            && !self.versioned.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "bench: warning: s3://{} is versioned; deleted test objects leave noncurrent versions behind",
+                self.bucket
+            );
+        }
         if status.is_success() || status == http::StatusCode::NOT_FOUND {
             return Ok(());
         }
