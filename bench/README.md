@@ -15,6 +15,7 @@ name the machine. Results are in [RESULTS-P4.md](RESULTS-P4.md);
 | `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `link`, `upload`, `download`, `check-download`, `keys`, `netsample`, `verify`, `steady`, `delete`, `drop-cache` |
 | `Dockerfile.build`, `build-binaries.sh` | builds `s3-bench` against ubuntu:24.04's glibc |
 | `p4-job.sh` | the pool job: scratch, binary, tree, runs, verification, cleanup |
+| `sweep-run.sh` | the submitter's last step: copies a run's results out, aborts its open multipart uploads, empties it and checks that nothing is left |
 | `readbench.c` | reads one file with N threads buffered, with a per-part drop, with `RWF_DONTCACHE` or with `O_DIRECT` ([RESULTS-P3D.md](RESULTS-P3D.md)) |
 
 ## What is measured
@@ -104,9 +105,16 @@ same machine and tree, with one upload in all:
    when its estimate is under `BENCH_TOOL_CAP_USD` ($1, from `BENCH_TOOL_SECS` plus 360 s of
    machine and its GETs):
    - `dl-s5cmd`: `s5cmd --numworkers 20 run` over one `cp --concurrency <best connections>
-     --part-size <best range MiB>` line per object (`dl-s5cmd.commands.txt`).
+     --part-size <best range MiB>` line per object (`dl-s5cmd.commands.txt`), the per-file
+     settings P4b gave it. Its budget is per object, not shared like blob-beam's, so it may
+     keep many more requests in flight; each run's summary gives the connections netsample saw
+     busy at the median and the most it saw open, so the comparison shows what each client
+     actually used.
    - `dl-aws-crt`: `aws s3 cp --recursive` of `src/` with `--exclude '*'` and an `--include`
-     per object, through the CRT client aimed at the NIC baseline (8 MiB parts).
+     per object, through the CRT client aimed at the NIC baseline, its parts at least the
+     CLI's default 8 MiB. `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` turns off the
+     CLI's default validation of the stored CRC-64/NVME, since neither blob-beam's no-BLAKE3
+     runs nor s5cmd check content as they download; every run is checked afterwards.
 5. The whole tree at the best setting, 64 files at once (`P4D_FILES_ALL`), three ways:
    `dl-sync-nob3-…` as `blob-beam sync` fetches a prefix (one listing, no digests),
    `dl-get-b3-…` with every object checked against its BLAKE3 as it lands (the gap to the sync
@@ -129,7 +137,9 @@ Every download run:
   the downloader's connections (`<run>.net.json`), with `sys.txt` and `runs.txt` as for the
   uploads. Its wall time ends once the downloader has exited and `sync -f` has written the
   destination's file system out, so a tool that leaves its bytes dirty in the page cache pays
-  for writing them, as blob-beam does when it drops each range from the cache;
+  for writing them, as blob-beam does when it drops each range from the cache. The run's time
+  limit covers both, and every limit (the source's listing check included) stops short of the
+  minute the final delete needs;
 - is then checked by `s3-bench check-download` (`<run>.check.json`): the directory must hold
   exactly the manifest's files for its layout (staged objects, or for `stage` the tree's files
   joined) at their sizes, with no working file left over, and every file over 64 MiB and every
@@ -141,7 +151,10 @@ Every download run:
 - is emptied again before the next run.
 
 The job ends with `cost.json`: the machine from the job's start (the pool's boot and idle limit
-come on top) and its estimated PUT and GET requests. The run root, `src/` included, is deleted
+come on top) and its estimated PUT and GET requests. GETs are counted from the bytes netsample
+saw each run receive, failed runs included, at the run's range or part size (an upper bound
+for the CRT client), plus a probe and a GET per object and a tenth for retries; at $0.0004 per
+1,000 they are a few cents at most, and the pool's spend cap bounds the machine. The run root, `src/` included, is deleted
 by the exit trap as for P4b, which then leaves `results/results.tgz` and `results/job.log`.
 
 spark-pm's own uploader is not run: at spark-harness `5166881` its `put` always hashes a whole
@@ -283,20 +296,16 @@ CloudFront staging"), from `code`:
    (40 minutes by default, 30 for P4b) so that cleanup ends well inside `--kill-after`. Its
    trap cannot help when the machine is lost, when the job never fetched `s3-bench`, or with
    multipart uploads a killed uploader left open, which `ListObjectsV2` does not show and the
-   run's credentials cannot list. So once the job has ended, however it ended, copy the
-   results out and sweep the run from `main` with its default profile, then check that no
-   `clm-managed` instance is left and delete the env file:
+   run's credentials cannot list. So once the job has ended, however it ended, run
+   `sweep-run.sh` from `code` with `main`'s default profile. It copies the results out,
+   aborts every multipart upload left open under the run, deletes everything under it, and
+   exits non-zero unless the run then holds no object and no open upload; the run's cleanup
+   is complete only once it exits 0. Then check that no `clm-managed` instance is left and
+   delete the env file:
 
    ```sh
-   bucket=cloudlease-staging-805695164769-us-east-1 prefix=staging/blob-beam-bench-1/
-   aws s3 cp --recursive s3://$bucket/${prefix}results/ ./p4-results/
-   aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix \
-     --query 'Uploads[].[Key,UploadId]' --output text |
-     while read -r key id; do [ "$key" = None ] || aws s3api abort-multipart-upload \
-       --bucket $bucket --key "$key" --upload-id "$id"; done
-   aws s3 rm --recursive s3://$bucket/$prefix
-   aws s3api list-objects-v2 --bucket $bucket --prefix $prefix --query KeyCount
-   aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix --query 'length(Uploads || `[]`)'
+   bench/sweep-run.sh cloudlease-staging-805695164769-us-east-1 \
+     staging/blob-beam-bench-1/ ./p4-results/
    ```
 
 The job prints its results as a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`,

@@ -757,13 +757,24 @@ src=${root}src/
 put_requests=0
 get_requests=0
 
-# A command prefix, followed by the destination, a time limit in seconds and the downloader:
-# runs the downloader under the limit, then writes the destination's file system out
-# (`sync -f`), so a run's wall time ends once its bytes are on the disk whether or not the
-# downloader dropped them from the page cache as it wrote. The limit is inside, as `timeout
-# --foreground` would not stop a downloader behind a wrapper
-# shellcheck disable=SC2016 # expanded by the inner bash, from its own arguments
-durably=(bash -c 'timeout --foreground -s TERM -k 30 "$2" "${@:3}" && sync -f "$1"' durably)
+# Sets `timed` to a command prefix for a downloader: a time limit of $1 seconds over the
+# downloader and, after it, writing the destination's file system out (`sync -f`), so a run's
+# wall time ends once its bytes are on the disk whether or not the downloader dropped them
+# from the page cache as it wrote. Without --foreground, timeout signals its whole process
+# group, so the limit stops both the downloader behind the bash that runs it and the flush
+durably() {
+	# shellcheck disable=SC2016 # expanded by the inner bash, from its own arguments
+	timed=(timeout -s TERM -k 30 "$1" bash -c '"${@:2}" && sync -f "$1"' durably "$dlout")
+}
+
+# Adds a run's GETs to the estimate from the bytes netsample saw it receive, so a run that
+# failed or timed out counts what it moved: a GET per $2 MiB plus a probe and a GET per object
+# ($3), and a tenth more for retries. An upper bound for a client whose parts are larger
+count_gets() {
+	local moved
+	moved=$(grep -o '"bytes":[0-9]*' "$results/$1.net.json" 2>/dev/null | head -n 1 | cut -d: -f2 || true)
+	get_requests=$((get_requests + (${moved:-0} / ($2 << 20) + 2 * $3) * 11 / 10))
+}
 
 # Empties the destination and drops the page cache, so every run writes every byte anew to
 # the instance store from the same starting point
@@ -798,7 +809,7 @@ write_probe() {
 # Uploads the tree once to src/ with blob-beam and checks the listing against the manifest;
 # the downloads check the bytes
 stage_source() {
-	local label=up-src conns=${P4D_UPLOAD_CONNS:-192} memory remaining objects bytes
+	local label=up-src conns=${P4D_UPLOAD_CONNS:-192} memory remaining objects bytes verify_secs
 	started+=("$label")
 	if ! delete_run src pre-delete; then
 		failed+=("$label")
@@ -827,7 +838,11 @@ stage_source() {
 	# a create and a completion per multipart object (an overcount for single PUTs) and a part
 	# per 64 MiB
 	put_requests=$((put_requests + 2 * objects + bytes / 67108864))
-	if bg timeout --foreground -s TERM 300 "$bb" verify --manifest "$work/manifest.json" \
+	# at most 300 s, and never into the minute the final delete needs
+	verify_secs=$((budget - SECONDS - 60))
+	((verify_secs > 300)) && verify_secs=300
+	((verify_secs < 30)) && verify_secs=30
+	if bg timeout --foreground -s TERM "$verify_secs" "$bb" verify --manifest "$work/manifest.json" \
 		--prefix "$src" --files all --layout staged --digests none --list-only \
 		--out "$results/$label.verify.json" >/dev/null; then
 		log "run $label: listed $(head -c 400 "$results/$label.verify.json")"
@@ -872,7 +887,7 @@ dl_steady() {
 # (BLAKE3 checked as it downloads) or nob3, N connections, M MiB ranges; -large fetches only
 # the large files' objects. sync takes neither b3 nor -large
 dl_one() {
-	local label=$1 remaining mode digest conns chunk files concurrency layout cmd bytes objects b3=()
+	local label=$1 remaining mode digest conns chunk files concurrency layout cmd objects b3=() timed
 	remaining=$((budget - SECONDS))
 	if ((remaining < 300)); then
 		log "run $label: SKIPPED, ${remaining}s of the time budget left"
@@ -910,16 +925,13 @@ dl_one() {
 		--mode "$mode" "${b3[@]}" --dest "$dlout" --label "$label" --connections "$conns"
 		--chunk-size "${chunk}MiB" --file-concurrency "$concurrency"
 		--out "$results/$label.download.json")
+	durably "$((remaining - 120))"
 	if bg "$bb" netsample --direction receive --label "$label" --port "$port" \
 		--out "$results/$label.net.json" --log "$results/$label.log" -- \
-		"${durably[@]}" "$dlout" "$((remaining - 120))" "${cmd[@]}"; then
+		"${timed[@]}" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: downloaded"
-		bytes=$(grep -o '"total_bytes":[0-9]*' "$results/$label.download.json" | cut -d: -f2)
-		objects=$(grep -o '"objects":[0-9]*' "$results/$label.download.json" | cut -d: -f2)
-		run_bytes[$label]=$bytes
-		# a ranged GET per chunk plus a probe and a small-file GET per object, roughly
-		get_requests=$((get_requests + bytes / (chunk << 20) + 2 * objects))
+		run_bytes[$label]=$(grep -o '"total_bytes":[0-9]*' "$results/$label.download.json" | cut -d: -f2)
 		if check_dest "$label" "$files" "$layout" 600; then
 			verified+=("$label")
 			dl_steady "$label" --download "$results/$label.download.json" || true
@@ -932,6 +944,9 @@ dl_one() {
 		tail -n 40 "$results/$label.log" || true
 		failed+=("$label")
 	fi
+	objects=$all_objects
+	[[ $files == large ]] && objects=$large_objects
+	count_gets "$label" "$chunk" "$objects"
 	bg rm -rf "$dlout"
 	log "run $label: $(gib_per_sec "$label") GiB/s"
 }
@@ -941,7 +956,7 @@ dl_one() {
 # estimate, the machine for its whole run at its limits plus its GETs, is under
 # BENCH_TOOL_CAP_USD
 dl_tool() {
-	local label=$1 conns=$2 part=$3 remaining secs part_mib requests estimate cmd key
+	local label=$1 conns=$2 part=$3 remaining secs part_mib requests estimate cmd key timed
 	if [[ " ${started[*]} " == *" $label "* ]]; then
 		echo "run $label is listed twice" >&2
 		exit 2
@@ -949,10 +964,14 @@ dl_tool() {
 	started+=("$label")
 	case $label in
 	dl-aws-crt)
-		# the CLI's default multipart_chunksize, which it gives the CRT client as its part size
+		# the CLI's default multipart_chunksize, the smallest part the CRT client takes, so the
+		# GET count is an upper bound
 		part_mib=8
+		# the CLI validates a stored CRC-64/NVME on download by default; blob-beam's no-BLAKE3
+		# runs and s5cmd check no content as they download, so neither does this run (every run
+		# is checked against the manifest's BLAKE3 afterwards)
 		cmd=(env "AWS_CONFIG_FILE=$work/aws-config" AWS_SHARED_CREDENTIALS_FILE=/dev/null
-			"$aws" s3 cp --recursive --only-show-errors)
+			AWS_RESPONSE_CHECKSUM_VALIDATION=when_required "$aws" s3 cp --recursive --only-show-errors)
 		if [[ $dry == 1 ]]; then cmd+=(--endpoint-url "$BENCH_S3_ENDPOINT"); fi
 		cmd+=("s3://$STAGE_BUCKET/$src" "$dlout/" --exclude '*')
 		while IFS= read -r key; do cmd+=(--include "$key"); done <"$work/large-keys.txt"
@@ -990,13 +1009,13 @@ dl_tool() {
 	log "run $label: start, at most ${secs}s, estimate \$$estimate for the machine and about $requests GETs"
 	printf '%q ' "${cmd[@]}" >"$results/$label.cmd.txt"
 	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	durably "$secs"
 	if bg "$bb" netsample --direction receive --label "$label" --port "$port" \
 		--out "$results/$label.net.json" --log "$results/$label.log" -- \
-		"${durably[@]}" "$dlout" "$secs" "${cmd[@]}"; then
+		"${timed[@]}" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: downloaded"
 		run_bytes[$label]=$large_bytes
-		get_requests=$((get_requests + requests))
 		if check_dest "$label" large objects 300; then
 			verified+=("$label")
 			dl_steady "$label" || true
@@ -1009,6 +1028,7 @@ dl_tool() {
 		tail -n 40 "$results/$label.log" || true
 		failed+=("$label")
 	fi
+	count_gets "$label" "$part_mib" "$large_objects"
 	bg rm -rf "$dlout"
 	log "run $label: $(gib_per_sec "$label") GiB/s"
 }
@@ -1035,6 +1055,7 @@ p4d_plan() {
 	fi
 	"$bb" keys --manifest "$work/manifest.json" --files large >"$work/large-keys.txt"
 	large_objects=$(wc -l <"$work/large-keys.txt")
+	all_objects=$(grep -o '"objects":[0-9]*' "$results/gen.json" | cut -d: -f2)
 	for conns in ${P4D_CONNS:-96 192 256}; do
 		label=dl-get-nob3-c$conns-k$chunk-large
 		dl_one "$label"
@@ -1124,6 +1145,11 @@ for label in "${verified[@]}"; do
 	if [[ -s $results/$label.steady.json ]]; then
 		summary+=", steady $(steady_field "$label" gbps) Gbps ($(steady_field "$label" nic_fraction) of the NIC),"
 		summary+=" $(steady_field "$label" streams_fraction_p10) of connections busy at p10"
+	fi
+	# what each client actually kept busy, which differs between the tools' settings
+	if [[ -s $results/$label.net.json ]]; then
+		summary+=", $(grep -o '"active_streams":{[^}]*}' "$results/$label.net.json" | grep -o '"median":[0-9]*' | cut -d: -f2) connections active at the median"
+		summary+=" (peak $(grep -o '"established":{[^}]*}' "$results/$label.net.json" | grep -o '"max":[0-9]*' | cut -d: -f2) open)"
 	fi
 	log "summary $label: $summary"
 done
