@@ -187,6 +187,14 @@ impl ObjectMetadata {
         crate::types::Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
     }
 
+    /// Whether `stored` (a `HeadObject`'s metadata by lowercase name) has every entry with the
+    /// same value; entries only `stored` has are not compared
+    pub(crate) fn is_carried_by(&self, stored: &BTreeMap<String, String>) -> bool {
+        self.0
+            .iter()
+            .all(|(name, value)| stored.get(name) == Some(value))
+    }
+
     fn size(&self) -> usize {
         self.0
             .iter()

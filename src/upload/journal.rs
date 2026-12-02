@@ -217,7 +217,9 @@ enum OverwriteBinding {
 impl From<&Overwrite> for OverwriteBinding {
     fn from(overwrite: &Overwrite) -> Self {
         match overwrite {
-            Overwrite::Always => Self::Always,
+            // the skip check runs before the upload, which then sends no condition, exactly
+            // like `Always`: either mode resumes the other's journaled upload
+            Overwrite::Always | Overwrite::IfChecksumDiffers => Self::Always,
             Overwrite::IfAbsent => Self::IfAbsent,
             Overwrite::IfMatch(etag) => Self::IfMatch(etag.clone()),
         }

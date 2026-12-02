@@ -176,13 +176,39 @@ pub enum Overwrite {
     IfAbsent,
     /// Only replace this exact object: `If-Match: <etag>`
     IfMatch(ETag),
+    /// Replace whatever is there unless it already holds the source's bytes, which then are not
+    /// sent at all ([`crate::upload::UploadOutcome::Skipped`])
+    ///
+    /// Before any `PutObject` or `CreateMultipartUpload`, a `HeadObject` in checksum mode looks
+    /// at the stored object. When it has the source's size, a full-object CRC-64/NVME and every
+    /// user-metadata entry this upload would attach (digest metadata included), the source is
+    /// read once, checksummed (and hashed for a BLAKE3 report in the same pass), and the upload
+    /// is skipped if the CRCs match. A missing object (`404`, or `403` for a caller without
+    /// `s3:ListBucket`), another size, no full-object CRC-64/NVME (a store that keeps none, or an
+    /// object written without one), other metadata, or a failed `HEAD` uploads at once without
+    /// reading the source first; a CRC that differs uploads after that one read. Entries the
+    /// stored object has beyond this upload's metadata are not compared.
+    ///
+    /// The check is independent of [`ChecksumMode`]: with [`ChecksumMode::None`] the CRC is
+    /// computed only for the comparison, and an upload then sends none, so a later check of the
+    /// object it writes always uploads. No condition is sent, so a write landing between the
+    /// `HEAD` and the upload is replaced as with [`Overwrite::Always`], and a journaled
+    /// multipart upload of either mode resumes under the other.
+    ///
+    /// CRC-64/NVME catches accidental differences and partial writes; it is not a cryptographic
+    /// hash, so it does not protect against someone with write access to the bucket who stores
+    /// different bytes with the same CRC on purpose.
+    ///
+    /// Only for whole objects known before they are sent ([`crate::upload::UploadJob`]): a
+    /// stream or a growing file is refused when it is prepared
+    IfChecksumDiffers,
 }
 
 impl Overwrite {
     /// The condition header, if any
     pub(crate) fn header(&self) -> Result<Option<(HeaderName, HeaderValue)>> {
         Ok(match self {
-            Self::Always => None,
+            Self::Always | Self::IfChecksumDiffers => None,
             Self::IfAbsent => Some((IF_NONE_MATCH, HeaderValue::from_static("*"))),
             Self::IfMatch(etag) => Some((
                 IF_MATCH,
@@ -194,7 +220,12 @@ impl Overwrite {
 
     /// Whether the upload carries a condition
     pub fn is_conditional(&self) -> bool {
-        !matches!(self, Self::Always)
+        matches!(self, Self::IfAbsent | Self::IfMatch(_))
+    }
+
+    /// Whether the stored object is checked before the upload, which may then be skipped
+    pub fn skips_matching(&self) -> bool {
+        matches!(self, Self::IfChecksumDiffers)
     }
 }
 

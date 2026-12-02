@@ -51,7 +51,10 @@
 //! → `Transport`.
 //!
 //! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
-//! their buffer and read) acquire only `Transport`. No holder of `Transport` waits on anything
+//! their buffer and read) acquire only `Transport`. The skip check of
+//! [`crate::upload::Overwrite::IfChecksumDiffers`] sends its `Head` before the session reads
+//! anything, then reads a multipart source's parts through `BufferPool` → `spawn_blocking`,
+//! each read holding one buffer and releasing it before the next is awaited. No holder of `Transport` waits on anything
 //! else, a holder of `large_requests` waits only on `Transport`, no holder of `BufferPool`
 //! waits on `large_cap` or `hash_budget`, and changing the `large_requests` cap acquires
 //! nothing, so circular wait is impossible. `Transport` admits waiters in order, and each
@@ -108,9 +111,7 @@ use crate::upload::session::{
     GrowingInit, PartAck, PartSpec, Session, SessionInit, SessionRun, run_growing, run_multipart,
     run_single_put,
 };
-use crate::upload::{
-    PreparedUpload, UploadEvent, UploadMethod, UploadOutcome, UploadReport, Uploader,
-};
+use crate::upload::{PreparedUpload, UploadEvent, UploadMethod, UploadReport, Uploader};
 
 /// Per-plan active request counts and peaks (for [`BulkUploadReport`])
 #[derive(Default)]
@@ -1769,11 +1770,13 @@ fn build_whole_file_reports(
 ) -> Result<Vec<WholeFileDigestReport>> {
     let mut reports = Vec::with_capacity(prepared.whole_files.len());
     for (group_index, group) in prepared.whole_files.iter().enumerate() {
-        let all_uploaded = group
+        // a skipped object's file-relative hashes come from the read that compared its CRC, so
+        // a group of skipped and uploaded ranges still has every part hash
+        let all_stored = group
             .jobs
             .iter()
-            .all(|&idx| matches!(outputs[idx].report.outcome, UploadOutcome::Uploaded { .. }));
-        let blake3 = if !all_uploaded {
+            .all(|&idx| outputs[idx].report.outcome.holds_source());
+        let blake3 = if !all_stored {
             None
         } else {
             match &group.mode {

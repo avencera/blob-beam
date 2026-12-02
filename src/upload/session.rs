@@ -1,14 +1,15 @@
 //! One object's upload protocol state machine: the single `PutObject` path, the multipart path
 //! with its journal, and the recovery around them (resume from the journal, reply
 //! classification, `InvalidPart` reconcile, restart after a conditional conflict, abort,
-//! cleanup after a lost `CreateMultipartUpload` reply, and the `HeadObject` proof after an
-//! ambiguous reply)
+//! cleanup after a lost `CreateMultipartUpload` reply, the `HeadObject` proof after an
+//! ambiguous reply, and the skip check of [`Overwrite::IfChecksumDiffers`])
 //!
 //! Multipart parts are dispatched through the shared [`LargePartQueue`] in
 //! [`crate::upload::scheduler`], so both single-object [`Uploader::upload`] and bulk
 //! [`Uploader::upload_plan`] run on one engine
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
+use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -27,7 +29,9 @@ use crate::s3proto::{
     parse_initiate_multipart_upload, parse_list_parts,
 };
 use crate::source::Auth;
-use crate::transport::{LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse};
+use crate::transport::{
+    HeadReply, LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
+};
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
 use crate::upload::digest::{PartHash, PartTree};
 use crate::upload::file::{ActiveFile, ReadMode};
@@ -43,7 +47,7 @@ use crate::upload::scheduler::{
     FailureSignal, HashAllocation, LargeLane, LargePartQueue, PartResult, PartTask, PlanActivity,
     SessionOutput,
 };
-use crate::upload::target::{ObjectUrls, S3ObjectTarget};
+use crate::upload::target::{ObjectUrls, RemoteObjectInfo, S3ObjectTarget};
 use crate::upload::{
     Confirmation, MAX_RESTARTS, PreparedUpload, UploadEvent, UploadLeftOpen, UploadMethod,
     UploadOutcome, UploadReport, Uploader,
@@ -408,6 +412,42 @@ enum Proof {
     NotOurs(String),
     /// HEAD failed, so nothing is known
     Unreadable(String),
+}
+
+/// A stored object that [`Overwrite::IfChecksumDiffers`] compares the source with: it has the
+/// source's size, every metadata entry this upload attaches, and a full-object CRC-64/NVME
+struct Stored {
+    etag: ETag,
+    crc: Crc64Nvme,
+    version_id: Option<VersionId>,
+}
+
+impl Stored {
+    /// The outcome once the source's CRC equals the stored one
+    fn skipped(self) -> UploadOutcome {
+        UploadOutcome::Skipped {
+            etag: self.etag,
+            crc64nvme: self.crc,
+            version_id: self.version_id,
+        }
+    }
+}
+
+/// What one read of a multipart source gave for its skip check
+struct Scan {
+    crc: Crc64Nvme,
+    /// The object's BLAKE3, for a [`crate::upload::ContentDigest::Report`]
+    blake3: Option<Blake3Hex>,
+    /// File-relative part hashes, in a [`crate::upload::WholeFileDigestMode::Report`] group
+    file_hashes: Vec<(u64, PartHash)>,
+}
+
+/// One part of a [`Scan`]
+struct ScannedPart {
+    crc: Crc64Nvme,
+    len: u64,
+    blake3: Option<PartHash>,
+    file_hash: Option<(u64, PartHash)>,
 }
 
 /// Where a multipart run starts, from the journal
@@ -853,6 +893,28 @@ pub(super) async fn run_multipart(
         session.settle_journal(false).await;
         return Ok(SessionRun::Interrupted);
     }
+    if let Some(stored) = session.stored().await {
+        match session.scan(&plan, &signal).await {
+            Ok(None) => {
+                session.settle_journal(false).await;
+                return Ok(SessionRun::Interrupted);
+            }
+            Err(err) => {
+                session.settle_journal(false).await;
+                return Err(err).wrap_err(context);
+            }
+            Ok(Some(scan)) if scan.crc == stored.crc => {
+                let discarded = session.discard(start).await;
+                session.settle_journal(discarded).await;
+                return Ok(SessionRun::Finished(Box::new(SessionOutput {
+                    report: session.report(started, stored.skipped(), scan.blake3),
+                    file_hashes: Some(scan.file_hashes),
+                })));
+            }
+            // another CRC: the upload goes on, reading its parts again
+            Ok(Some(_)) => {}
+        }
+    }
     let ctx = MultipartCtx {
         parts: Some(PartQueue {
             open_seq,
@@ -1107,11 +1169,11 @@ impl Session {
         multipart_blake3: Option<Blake3Hex>,
     ) -> UploadReport {
         let shape = self.shape();
-        let uploaded = matches!(outcome, UploadOutcome::Uploaded { .. });
+        let holds_source = outcome.holds_source();
         let blake3 = multipart_blake3
             .or(self.precomputed_blake3)
             .or_else(|| *self.whole_blake3.lock().expect("blake3 lock"))
-            .filter(|_| uploaded);
+            .filter(|_| holds_source);
         UploadReport {
             target: self.urls.object.clone(),
             source: self.origin.path().map(Path::to_path_buf),
@@ -1281,6 +1343,18 @@ impl Session {
         whole_hashing: WholeHashing,
         large_cap: Option<&Arc<Semaphore>>,
     ) -> Result<Chunk> {
+        let digests = self.chunk_digests(hashing, whole_hashing);
+        self.read_with(offset, len, digests, large_cap).await
+    }
+
+    /// [`Session::read`], computing `digests`
+    async fn read_with(
+        &self,
+        offset: u64,
+        len: u64,
+        digests: ChunkDigests,
+        large_cap: Option<&Arc<Semaphore>>,
+    ) -> Result<Chunk> {
         let mut buffer = self
             .uploader
             .inner
@@ -1288,7 +1362,6 @@ impl Session {
             .acquire_capped(self.origin.buffer_len(len), large_cap)
             .await?;
         let origin = self.origin.clone();
-        let digests = self.chunk_digests(hashing, whole_hashing);
         tokio::task::spawn_blocking(move || -> Result<_> {
             origin.read_into(&mut buffer, offset, len)?;
             Ok(digests.chunk(buffer))
@@ -1349,11 +1422,32 @@ impl Session {
             },
             None => WholeHashing::None,
         };
-        let chunk = self
-            .read(0, len, self.whole_hashing(), whole_hashing, None)
-            .await?;
+        let stored = self.stored().await;
+        if signal.is_stopped() {
+            return Ok(None);
+        }
+        let mut digests = self.chunk_digests(self.whole_hashing(), whole_hashing);
+        // the skip check compares the source's CRC even when none is sent
+        digests.checksummed |= stored.is_some();
+        let mut chunk = self.read_with(0, len, digests, None).await?;
         self.origin.check_unchanged()?;
+        if let Some(stored) = stored {
+            if chunk.crc == Some(stored.crc) {
+                self.keep_single_hashes(&chunk);
+                return Ok(Some(stored.skipped()));
+            }
+            // the buffer just compared is the one sent, so the source is read once either way
+            if !self.checksummed() {
+                chunk.crc = None;
+            }
+        }
         self.put(chunk, signal).await
+    }
+
+    /// Keeps the BLAKE3 hashes of `chunk`, a single `PutObject`'s whole object, for the report
+    fn keep_single_hashes(&self, chunk: &Chunk) {
+        *self.whole_blake3.lock().expect("blake3 lock") = chunk.blake3.map(PartHash::root);
+        *self.single_file_hashes.lock().expect("hashes lock") = chunk.file_hashes.clone();
     }
 
     /// Sends `chunk`, the whole object, as one `PutObject`; an ambiguous reply is settled with
@@ -1361,8 +1455,7 @@ impl Session {
     async fn put(&self, chunk: Chunk, signal: &FailureSignal) -> Result<Option<UploadOutcome>> {
         let len = self.shape().len;
         let crc = chunk.crc;
-        *self.whole_blake3.lock().expect("blake3 lock") = chunk.blake3.map(PartHash::root);
-        *self.single_file_hashes.lock().expect("hashes lock") = chunk.file_hashes.clone();
+        self.keep_single_hashes(&chunk);
         if signal.is_stopped() {
             return Ok(None);
         }
@@ -2674,7 +2767,7 @@ impl Session {
     /// the condition on the next Complete
     async fn condition_still_holds(&self) -> bool {
         let expected = match &self.spec.overwrite {
-            Overwrite::Always => return true,
+            Overwrite::Always | Overwrite::IfChecksumDiffers => return true,
             Overwrite::IfAbsent => None,
             Overwrite::IfMatch(etag) => Some(etag),
         };
@@ -2732,6 +2825,154 @@ impl Session {
                 confirmed_by: Confirmation::Head,
             }),
             Some(why) => Proof::NotOurs(format!("{reason}; HEAD shows {why}")),
+        }
+    }
+
+    /// With [`Overwrite::IfChecksumDiffers`], the stored object the source is compared with, or
+    /// `None` when the upload goes ahead without reading the source first: no object (`404`,
+    /// or a `403` that hides whether there is one), another size, no full-object CRC-64/NVME,
+    /// other metadata, or a `HEAD` that failed. Sends nothing with any other [`Overwrite`]
+    async fn stored(&self) -> Option<Stored> {
+        if !self.spec.overwrite.skips_matching() {
+            return None;
+        }
+        let headers = match self.uploader.head_reply(&self.urls).await {
+            Ok(HeadReply::Found(headers)) => headers,
+            Ok(HeadReply::Missing | HeadReply::Forbidden(_)) => return None,
+            Err(err) => {
+                self.notice(format!(
+                    "could not look for a stored copy ({err:#}); uploading"
+                ));
+                return None;
+            }
+        };
+        let info = match RemoteObjectInfo::from_headers(&headers) {
+            Ok(info) => info,
+            Err(err) => {
+                self.notice(format!(
+                    "could not read the stored object's HEAD reply ({err:#}); uploading"
+                ));
+                return None;
+            }
+        };
+        // a composite checksum covers the part checksums, not the bytes
+        let crc = info
+            .crc64nvme
+            .filter(|_| info.checksum_type != Some(ChecksumType::Composite))?;
+        if info.size != self.shape().len || !self.metadata.is_carried_by(&info.metadata) {
+            return None;
+        }
+        self.emit(UploadEvent::Comparing {
+            target: self.urls.object.clone(),
+            bytes: info.size,
+        });
+        Some(Stored {
+            etag: info.etag,
+            crc,
+            version_id: info.version_id,
+        })
+    }
+
+    /// Reads every part of `plan` once for the source's full-object CRC-64/NVME and, in the
+    /// same pass, the BLAKE3 hashes the upload reports: parts are read as the upload reads them
+    /// (pool buffers, the planned [`ReadMode`]), as many at once as the memory budget and the
+    /// cores allow, and checksummed and hashed on the blocking pool. `None` once `signal` stops
+    /// the run
+    async fn scan(&self, plan: &PartPlan, signal: &FailureSignal) -> Result<Option<Scan>> {
+        let pool = &self.uploader.inner.pool;
+        let buffers = pool.buffers_of(self.origin.buffer_len(plan.part_size()));
+        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let width = usize::try_from(buffers)
+            .unwrap_or(usize::MAX)
+            .min(cores)
+            .min(usize::from(plan.count()))
+            .max(1);
+        let mut parts = futures::stream::iter(plan.numbers())
+            .map(|number| async move {
+                if signal.is_stopped() {
+                    return Ok(None);
+                }
+                let spec = self.part_spec(plan, number)?;
+                let mut digests = self.chunk_digests(spec.hashing, spec.whole_hashing);
+                // nothing is sent, so the CRC is needed whatever the checksum mode, and the
+                // SHA-256 of a signed payload is not
+                digests.checksummed = true;
+                digests.signed = false;
+                let chunk = self.read_with(spec.offset, spec.len, digests, None).await?;
+                Ok::<_, eyre::Report>(Some(ScannedPart {
+                    crc: chunk
+                        .crc
+                        .ok_or_else(|| eyre!("part {number} was not checksummed"))?,
+                    len: spec.len,
+                    blake3: chunk.blake3,
+                    file_hash: chunk.file_hashes.first().copied(),
+                }))
+            })
+            .buffered(width);
+        let mut crc: Option<Crc64Nvme> = None;
+        let mut hashes = Vec::new();
+        let mut file_hashes = Vec::new();
+        while let Some(part) = parts.next().await {
+            let Some(part) = part? else {
+                return Ok(None);
+            };
+            crc = Some(match crc {
+                None => part.crc,
+                Some(before) => before.combine(part.crc, part.len),
+            });
+            hashes.extend(part.blake3);
+            file_hashes.extend(part.file_hash);
+        }
+        drop(parts);
+        if signal.is_stopped() {
+            return Ok(None);
+        }
+        self.origin.check_unchanged()?;
+        let blake3 = if self.reporting() {
+            Some(PartTree::new(plan.len(), plan.part_size())?.finish(&hashes)?)
+        } else {
+            None
+        };
+        Ok(Some(Scan {
+            crc: crc.ok_or_else(|| eyre!("a multipart plan has no parts"))?,
+            blake3,
+            file_hashes,
+        }))
+    }
+
+    /// Once the source is found already stored, aborts the journaled upload `start` would have
+    /// resumed and any upload a lost Create reply may have left; `false` while the journaled
+    /// upload could not be aborted, so its journal keeps it for the next run
+    async fn discard(&self, start: Start) -> bool {
+        let (upload, orphans) = match start {
+            Start::Fresh { orphans } => (None, orphans),
+            Start::Resume {
+                upload, orphans, ..
+            } => (Some(upload), orphans),
+            Start::Completing { upload, .. } | Start::Sent { upload, .. } => (Some(upload), None),
+        };
+        if let Some(window) = orphans {
+            self.sweep(upload.as_ref(), window).await;
+        }
+        let Some(upload) = upload else {
+            return true;
+        };
+        match self.abort(&upload).await {
+            Ok(AbortOutcome::Aborted) => {
+                self.notice(
+                    "the store already holds these bytes, so the journaled multipart upload was aborted"
+                        .to_string(),
+                );
+                true
+            }
+            // completed or aborted already: nothing is left to clean up
+            Ok(AbortOutcome::Gone) => true,
+            Err(err) => {
+                self.notice(format!(
+                    "the store already holds these bytes, but the journaled multipart upload could not be aborted ({err:#}); its journal keeps it for the next run"
+                ));
+                false
+            }
         }
     }
 

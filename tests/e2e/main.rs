@@ -11,6 +11,7 @@ mod mock_s3;
 mod resume;
 mod s3;
 mod server;
+mod skip_matching;
 mod stage;
 mod stream_upload;
 mod support;

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
+use blob_beam::checksum::Crc64Nvme;
 use blob_beam::types::Blake3Hex;
 
 use crate::crc64::{crc64nvme, to_header};
@@ -995,4 +996,122 @@ async fn put_stdin_fails_at_once_when_the_upload_fails_while_stdin_stays_open() 
     assert_eq!(mock.requests_of(Op::AbortMultipartUpload).len(), 1);
     assert_eq!(mock.open_uploads(), 0);
     assert!(mock.object("/bucket/quiet").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_and_put_tree_skip_objects_already_stored() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let file = dir.path().join("s.bin");
+    let body = data((12 << 20) + 3, 80);
+    std::fs::write(&file, &body).unwrap();
+
+    // put: the first run finds nothing and uploads, the second compares and skips
+    let mut args = put_args(&mock, &state, &file, "s.bin");
+    args.extend(["--skip-existing", "checksum"].map(String::from));
+    let output = run(args.clone(), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        stdout(&output).starts_with("uploaded: "),
+        "{}",
+        text(&output)
+    );
+    let output = run(args.clone(), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let crc = Crc64Nvme::from_u64(crc64nvme(&body));
+    assert!(
+        stdout(&output).starts_with("already stored: ")
+            && stdout(&output).contains(&format!("CRC64NVME {crc}")),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("comparing "),
+        "{}",
+        text(&output)
+    );
+    let mut json = args.clone();
+    json.insert(0, "--json".into());
+    let output = run(json, upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "skipped");
+    assert_eq!(report["sent_bytes"], 0);
+    assert_eq!(mock.requests_of(Op::HeadObject).len(), 3);
+    assert_eq!(mock.requests_of(Op::CreateMultipartUpload).len(), 1);
+    for condition in [&["--if-absent"][..], &["--if-match", "abc"]] {
+        let mut refused = args.clone();
+        refused.extend(condition.iter().map(|arg| (*arg).to_string()));
+        let output = run(refused, upload_env()).await;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot be used with"),
+            "{}",
+            text(&output)
+        );
+    }
+
+    // put-tree: a file rewritten with the same size is compared and replaced, the rest skipped
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("nested")).unwrap();
+    let big = data((9 << 20) + 17, 81);
+    std::fs::write(tree.join("big.bin"), &big).unwrap();
+    std::fs::write(tree.join("a.txt"), data(4096, 82)).unwrap();
+    std::fs::write(tree.join("nested/b.txt"), data(1234, 83)).unwrap();
+    let tree_args = |extra: &[&str]| {
+        let mut args: Vec<String> = [
+            "-q",
+            "put-tree",
+            tree.to_str().unwrap(),
+            "s3://bucket/tree/",
+            "--provider",
+            "aws",
+            "--part-size",
+            "5MiB",
+            "--memory",
+            "24MiB",
+            "--single-put-max",
+            "1MiB",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(extra.iter().map(|arg| (*arg).to_string()));
+        args.extend(s3_flags(&mock, &state));
+        args
+    };
+    let output = run(tree_args(&["--skip-existing", "checksum"]), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let a_v2 = data(4096, 84);
+    std::fs::write(tree.join("a.txt"), &a_v2).unwrap();
+    let mark = mock.mark();
+    let output = run(tree_args(&["--skip-existing", "checksum"]), upload_env()).await;
+    assert!(output.status.success(), "{}", text(&output));
+    let out = stdout(&output);
+    assert!(out.contains("uploaded: ") && out.contains("a.txt"), "{out}");
+    assert!(
+        out.contains("already stored: ") && out.contains("big.bin"),
+        "{out}"
+    );
+    assert!(out.contains("3 files (2 already stored)"), "{out}");
+    assert_eq!(mock.object("/bucket/tree/a.txt").unwrap().data, a_v2);
+    let ops: Vec<Op> = mock.requests()[mark..]
+        .iter()
+        .filter_map(|request| request.op)
+        .collect();
+    assert_eq!(ops.iter().filter(|op| **op == Op::HeadObject).count(), 3);
+    assert_eq!(ops.iter().filter(|op| **op == Op::PutObject).count(), 1);
+    assert!(!ops.contains(&Op::CreateMultipartUpload), "{ops:?}");
+
+    let output = run(
+        tree_args(&["--skip-existing", "checksum", "--if-absent"]),
+        upload_env(),
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("pick one"),
+        "{}",
+        text(&output)
+    );
 }
