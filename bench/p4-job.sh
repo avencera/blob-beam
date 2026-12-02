@@ -24,6 +24,20 @@
 #                      BLAKE3 (hashed in the upload's own pass, no extra reads); then, only
 #                      if the gate passed and BENCH_TOOLS is not 0,
 #                      the AWS CLI with its CRT client and s5cmd on the large files
+#   BENCH_PLAN=p4-download  the download plan instead (bench/README.md, "P4-download"): the
+#                      tree goes up once under src/ (staged, no BLAKE3, P4D_UPLOAD_CONNS
+#                      connections, default 192, 64 MiB parts), then every run downloads from
+#                      there into a fresh directory on the instance store and is checked
+#                      against the manifest (names, sizes, BLAKE3 of every file over 64 MiB
+#                      and every 40th other, or P4D_CHECK=all|none) before it is removed: the
+#                      large files' objects at each of P4D_CONNS connections (default 96 192
+#                      256) with P4D_CHUNK MiB ranges (default 16), stopping at the first count
+#                      that gains under 5%; the best count with P4D_CHUNK_ALT MiB ranges
+#                      (default 64); unless BENCH_TOOLS is 0, s5cmd and the AWS CLI with its
+#                      CRT client on the same objects; then the whole tree at the best setting
+#                      as `sync` (no BLAKE3), `get` with BLAKE3 and `pull-stage` with BLAKE3
+#                      (split files joined). P4D_PROBE_MIB (default 4096) sizes each of the
+#                      16 writers of the disk-write probe
 #   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
 #                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
 #                      N connections, M MiB parts and 8*N*M MiB of buffers (at most half the
@@ -70,7 +84,7 @@ nic_gbps=${BENCH_NIC_GBPS:-100}
 price_per_hour=${BENCH_PRICE_PER_HOUR:-3.21}
 tool_secs=${BENCH_TOOL_SECS:-480}
 tool_cap=${BENCH_TOOL_CAP_USD:-1}
-if [[ -n ${BENCH_PLAN:-} && $BENCH_PLAN != p4b ]]; then
+if [[ -n ${BENCH_PLAN:-} && $BENCH_PLAN != p4b && $BENCH_PLAN != p4-download ]]; then
 	echo "unknown BENCH_PLAN $BENCH_PLAN" >&2
 	exit 2
 fi
@@ -152,6 +166,8 @@ tree=$work/tree
 large=$work/large
 results=$work/results
 bb=$bindir/s3-bench
+# the download plan's destination, emptied before and after every run
+dlout=$work/dl-out
 
 # whatever happens, nothing of this run but its results stays in the bucket: stop the
 # uploaders, delete the whole run root (bin/ included), then put the results tar and the job
@@ -733,7 +749,338 @@ p4b_plan() {
 	fi
 }
 
-if [[ ${BENCH_PLAN:-} == p4b ]]; then
+# ---- the download plan (BENCH_PLAN=p4-download) ----
+
+# the staged source every download run reads, uploaded once
+src=${root}src/
+# estimated S3 requests, for the cost summary
+put_requests=0
+get_requests=0
+
+# A command prefix, followed by the destination, a time limit in seconds and the downloader:
+# runs the downloader under the limit, then writes the destination's file system out
+# (`sync -f`), so a run's wall time ends once its bytes are on the disk whether or not the
+# downloader dropped them from the page cache as it wrote. The limit is inside, as `timeout
+# --foreground` would not stop a downloader behind a wrapper
+# shellcheck disable=SC2016 # expanded by the inner bash, from its own arguments
+durably=(bash -c 'timeout --foreground -s TERM -k 30 "$2" "${@:3}" && sync -f "$1"' durably)
+
+# Empties the destination and drops the page cache, so every run writes every byte anew to
+# the instance store from the same starting point
+fresh_dest() {
+	local start=$SECONDS
+	bg rm -rf "$dlout"
+	drop_cache
+	# downloads do not read the tree, so drop everything the earlier runs left too
+	as_root sh -c 'echo 3 >/proc/sys/vm/drop_caches' 2>/dev/null || true
+	log "dest: emptied and caches dropped in $((SECONDS - start))s"
+}
+
+# The disk's write ceiling: 16 writers of P4D_PROBE_MIB each at once, around the page cache
+write_probe() {
+	local dir=$work/write-probe mib=${P4D_PROBE_MIB:-4096} start elapsed_ns i pids=() bytes
+	mkdir -p "$dir"
+	start=$(date +%s%N)
+	for i in $(seq 1 16); do
+		dd if=/dev/zero of="$dir/$i" bs=16M count=$((mib / 16)) oflag=direct status=none &
+		pids+=($!)
+	done
+	bytes=$((16 * (mib / 16) * 16 * 1048576))
+	for i in "${pids[@]}"; do
+		wait "$i" || { echo "disk write probe: a writer failed" >&2; bytes=0; }
+	done
+	elapsed_ns=$(($(date +%s%N) - start))
+	echo "{\"files\":16,\"bytes\":$bytes,\"secs\":$(awk "BEGIN { print $elapsed_ns / 1e9 }")}" |
+		tee "$results/disk-write.json"
+	rm -rf "$dir"
+}
+
+# Uploads the tree once to src/ with blob-beam and checks the listing against the manifest;
+# the downloads check the bytes
+stage_source() {
+	local label=up-src conns=${P4D_UPLOAD_CONNS:-192} memory remaining objects bytes
+	started+=("$label")
+	if ! delete_run src pre-delete; then
+		failed+=("$label")
+		return 1
+	fi
+	drop_cache
+	remaining=$((budget - SECONDS))
+	memory=$((8 * conns * 64))
+	((memory > mem_mib / 2)) && memory=$((mem_mib / 2))
+	log "run $label: start"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	if ! bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
+		--log "$results/$label.log" -- timeout --foreground -s TERM -k 30 "$((remaining - 120))" \
+		"$bb" upload --dir "$tree" --prefix "$src" --label "$label" --connections "$conns" \
+		--part-size 64MiB --memory "${memory}MiB" --digests none --split-bytes "$split_bytes" \
+		--state-dir "$work/state-$label" --out "$results/$label.upload.json"; then
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: UPLOAD FAILED; last log lines:"
+		tail -n 40 "$results/$label.log" || true
+		failed+=("$label")
+		return 1
+	fi
+	echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+	objects=$(grep -o '"objects":[0-9]*' "$results/$label.upload.json" | head -n 1 | cut -d: -f2)
+	bytes=$(grep -o '"total_bytes":[0-9]*' "$results/$label.upload.json" | cut -d: -f2)
+	# a create and a completion per multipart object (an overcount for single PUTs) and a part
+	# per 64 MiB
+	put_requests=$((put_requests + 2 * objects + bytes / 67108864))
+	if bg timeout --foreground -s TERM 300 "$bb" verify --manifest "$work/manifest.json" \
+		--prefix "$src" --files all --layout staged --digests none --list-only \
+		--out "$results/$label.verify.json" >/dev/null; then
+		log "run $label: listed $(head -c 400 "$results/$label.verify.json")"
+		verified+=("$label")
+		run_bytes[$label]=$bytes
+		log "run $label: $(gib_per_sec "$label") GiB/s"
+	else
+		log "run $label: LISTING FAILED $(head -c 2000 "$results/$label.verify.json" 2>/dev/null)"
+		failed+=("$label")
+		return 1
+	fi
+}
+
+# Checks the destination against the manifest, limited to $4 seconds and to what is left
+# before the final delete needs its minute
+check_dest() {
+	local label=$1 files=$2 layout=$3 check_secs
+	check_secs=$((budget - SECONDS - 60))
+	(($4 < check_secs)) && check_secs=$4
+	((check_secs < 30)) && check_secs=30
+	if bg timeout --foreground -s TERM "$check_secs" "$bb" check-download \
+		--manifest "$work/manifest.json" --dir "$dlout" --files "$files" --layout "$layout" \
+		--blake3 "${P4D_CHECK:-sample}" --out "$results/$label.check.json" >/dev/null; then
+		log "run $label: checked $(head -c 600 "$results/$label.check.json")"
+	else
+		log "run $label: CHECK FAILED $(head -c 2000 "$results/$label.check.json" 2>/dev/null)"
+		return 1
+	fi
+}
+
+# the steady phase of a checked download: `steady` with the run's own counters, or with
+# netsample's alone for a tool
+dl_steady() {
+	local label=$1
+	shift
+	"$bb" steady "$@" --net "$results/$label.net.json" --nic-gbps "$nic_gbps" \
+		>"$results/$label.steady.json" 2>"$results/$label.steady.err" &&
+		log "run $label: steady $(head -c 600 "$results/$label.steady.json")"
+}
+
+# One blob-beam download, dl-MODE-DIGEST-cN-kM[-large]: MODE get, sync or stage, DIGEST b3
+# (BLAKE3 checked as it downloads) or nob3, N connections, M MiB ranges; -large fetches only
+# the large files' objects. sync takes neither b3 nor -large
+dl_one() {
+	local label=$1 remaining mode digest conns chunk files concurrency layout cmd bytes objects b3=()
+	remaining=$((budget - SECONDS))
+	if ((remaining < 300)); then
+		log "run $label: SKIPPED, ${remaining}s of the time budget left"
+		failed+=("$label")
+		return 0
+	fi
+	if [[ " ${started[*]} " == *" $label "* ]]; then
+		echo "run $label is listed twice" >&2
+		exit 2
+	fi
+	started+=("$label")
+	if [[ ! $label =~ ^dl-(get|sync|stage)-(b3|nob3)-c([0-9]+)-k([0-9]+)(-large)?$ ]] ||
+		[[ ${BASH_REMATCH[1]} == sync && (${BASH_REMATCH[2]} == b3 || -n ${BASH_REMATCH[5]}) ]]; then
+		echo "unknown run $label" >&2
+		exit 2
+	fi
+	mode=${BASH_REMATCH[1]} digest=${BASH_REMATCH[2]} conns=${BASH_REMATCH[3]} chunk=${BASH_REMATCH[4]}
+	files=all concurrency=${P4D_FILES_ALL:-64}
+	if [[ -n ${BASH_REMATCH[5]} ]]; then
+		files=large concurrency=${P4D_FILES_LARGE:-32}
+	fi
+	[[ $digest == b3 ]] && b3=(--blake3)
+	layout=objects
+	[[ $mode == stage ]] && layout=files
+	fresh_dest
+	remaining=$((budget - SECONDS))
+	if ((remaining < 240)); then
+		log "run $label: SKIPPED, ${remaining}s of the time budget left"
+		failed+=("$label")
+		return 0
+	fi
+	log "run $label: start"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	cmd=("$bb" download --manifest "$work/manifest.json" --prefix "$src" --files "$files"
+		--mode "$mode" "${b3[@]}" --dest "$dlout" --label "$label" --connections "$conns"
+		--chunk-size "${chunk}MiB" --file-concurrency "$concurrency"
+		--out "$results/$label.download.json")
+	if bg "$bb" netsample --direction receive --label "$label" --port "$port" \
+		--out "$results/$label.net.json" --log "$results/$label.log" -- \
+		"${durably[@]}" "$dlout" "$((remaining - 120))" "${cmd[@]}"; then
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: downloaded"
+		bytes=$(grep -o '"total_bytes":[0-9]*' "$results/$label.download.json" | cut -d: -f2)
+		objects=$(grep -o '"objects":[0-9]*' "$results/$label.download.json" | cut -d: -f2)
+		run_bytes[$label]=$bytes
+		# a ranged GET per chunk plus a probe and a small-file GET per object, roughly
+		get_requests=$((get_requests + bytes / (chunk << 20) + 2 * objects))
+		if check_dest "$label" "$files" "$layout" 600; then
+			verified+=("$label")
+			dl_steady "$label" --download "$results/$label.download.json" || true
+		else
+			failed+=("$label")
+		fi
+	else
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: DOWNLOAD FAILED; last log lines:"
+		tail -n 40 "$results/$label.log" || true
+		failed+=("$label")
+	fi
+	bg rm -rf "$dlout"
+	log "run $label: $(gib_per_sec "$label") GiB/s"
+}
+
+# Downloads the large files' objects from src/ with a comparison tool into the fresh
+# destination, then checks them as the blob-beam runs are checked. It starts only when its
+# estimate, the machine for its whole run at its limits plus its GETs, is under
+# BENCH_TOOL_CAP_USD
+dl_tool() {
+	local label=$1 conns=$2 part=$3 remaining secs part_mib requests estimate cmd key
+	if [[ " ${started[*]} " == *" $label "* ]]; then
+		echo "run $label is listed twice" >&2
+		exit 2
+	fi
+	started+=("$label")
+	case $label in
+	dl-aws-crt)
+		# the CLI's default multipart_chunksize, which it gives the CRT client as its part size
+		part_mib=8
+		cmd=(env "AWS_CONFIG_FILE=$work/aws-config" AWS_SHARED_CREDENTIALS_FILE=/dev/null
+			"$aws" s3 cp --recursive --only-show-errors)
+		if [[ $dry == 1 ]]; then cmd+=(--endpoint-url "$BENCH_S3_ENDPOINT"); fi
+		cmd+=("s3://$STAGE_BUCKET/$src" "$dlout/" --exclude '*')
+		while IFS= read -r key; do cmd+=(--include "$key"); done <"$work/large-keys.txt"
+		;;
+	dl-s5cmd)
+		# as for the uploads: every object at once, and as many parts in flight per object as
+		# blob-beam's best connection count, at its range size
+		part_mib=$part
+		while IFS= read -r key; do
+			echo "cp --concurrency $conns --part-size $part_mib s3://$STAGE_BUCKET/$src$key $dlout/$key"
+		done <"$work/large-keys.txt" >"$work/s5cmd-download.txt"
+		cp "$work/s5cmd-download.txt" "$results/$label.commands.txt"
+		cmd=(env "AWS_REGION=$region" "$s5cmd" --log error --numworkers "$large_objects")
+		if [[ $dry == 1 ]]; then cmd+=(--endpoint-url "$BENCH_S3_ENDPOINT"); fi
+		cmd+=(run "$work/s5cmd-download.txt")
+		;;
+	*)
+		echo "unknown tool run $label" >&2
+		exit 2
+		;;
+	esac
+	fresh_dest
+	remaining=$((budget - SECONDS))
+	secs=$tool_secs
+	((secs > remaining - 120)) && secs=$((remaining - 120))
+	# a GET per part and a HEAD per object, and a tenth more for retries
+	requests=$(((large_bytes / (part_mib << 20) + large_objects) * 11 / 10))
+	# the whole run at its limits: download, check (300 s) and emptying the destination
+	estimate=$(awk "BEGIN { printf \"%.2f\", ($secs + 360) * $price_per_hour / 3600 + $requests * 0.0004 / 1000 }")
+	if ((secs < 60)) || awk "BEGIN { exit !($estimate >= $tool_cap) }"; then
+		log "run $label: SKIPPED, ${secs}s left to download and an estimate of \$$estimate (cap \$$tool_cap)"
+		failed+=("$label")
+		return 0
+	fi
+	log "run $label: start, at most ${secs}s, estimate \$$estimate for the machine and about $requests GETs"
+	printf '%q ' "${cmd[@]}" >"$results/$label.cmd.txt"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	if bg "$bb" netsample --direction receive --label "$label" --port "$port" \
+		--out "$results/$label.net.json" --log "$results/$label.log" -- \
+		"${durably[@]}" "$dlout" "$secs" "${cmd[@]}"; then
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: downloaded"
+		run_bytes[$label]=$large_bytes
+		get_requests=$((get_requests + requests))
+		if check_dest "$label" large objects 300; then
+			verified+=("$label")
+			dl_steady "$label" || true
+		else
+			failed+=("$label")
+		fi
+	else
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: DOWNLOAD FAILED; last log lines:"
+		tail -n 40 "$results/$label.log" || true
+		failed+=("$label")
+	fi
+	bg rm -rf "$dlout"
+	log "run $label: $(gib_per_sec "$label") GiB/s"
+}
+
+# The job's cost so far: the machine since the job started (its boot and the pool's idle limit
+# come on top) and the S3 requests the runs made, roughly
+cost_summary() {
+	local machine requests
+	machine=$(awk "BEGIN { printf \"%.2f\", $SECONDS * $price_per_hour / 3600 }")
+	requests=$(awk "BEGIN { printf \"%.3f\", $put_requests * 0.005 / 1000 + $get_requests * 0.0004 / 1000 }")
+	echo "{\"job_secs\":$SECONDS,\"price_per_hour\":$price_per_hour,\"machine_usd\":$machine,\"put_requests\":$put_requests,\"get_requests\":$get_requests,\"requests_usd\":$requests}" |
+		tee "$results/cost.json"
+	log "cost: \$$machine of machine over ${SECONDS}s, about $put_requests PUTs and $get_requests GETs (\$$requests)"
+}
+
+# P4-download (see the header): the source, the large-file sweep, the tools, the whole tree
+p4d_plan() {
+	local conns label rate prev_rate=0 best_rate=0 best_conns='' best_chunk=''
+	local chunk=${P4D_CHUNK:-16} chunk_alt=${P4D_CHUNK_ALT:-64}
+	write_probe
+	if ! stage_source; then
+		log "p4-download: no source, stopping"
+		return 0
+	fi
+	"$bb" keys --manifest "$work/manifest.json" --files large >"$work/large-keys.txt"
+	large_objects=$(wc -l <"$work/large-keys.txt")
+	for conns in ${P4D_CONNS:-96 192 256}; do
+		label=dl-get-nob3-c$conns-k$chunk-large
+		dl_one "$label"
+		rate=$(gib_per_sec "$label")
+		[[ -n $rate ]] || rate=0
+		if awk "BEGIN { exit !($rate > $best_rate) }"; then
+			best_conns=$conns best_chunk=$chunk best_rate=$rate
+		fi
+		# a failed run is no gain, so the climb stops there too
+		if awk "BEGIN { exit !($rate < 1.05 * $prev_rate || $rate == 0) }"; then
+			log "sweep: $conns connections gained under 5% ($rate after $prev_rate GiB/s), stopping"
+			break
+		fi
+		prev_rate=$rate
+	done
+	if [[ -z $best_conns ]]; then
+		log "p4-download: no sweep run checked out, so no best setting; stopping"
+		return 0
+	fi
+	if [[ $chunk_alt != "$chunk" ]]; then
+		label=dl-get-nob3-c$best_conns-k$chunk_alt-large
+		dl_one "$label"
+		rate=$(gib_per_sec "$label")
+		if [[ -n $rate ]] && awk "BEGIN { exit !($rate > $best_rate) }"; then
+			best_chunk=$chunk_alt best_rate=$rate
+		fi
+	fi
+	log "p4-download: best large-file run at $best_conns connections and $best_chunk MiB ranges, $best_rate GiB/s"
+	if [[ ${BENCH_TOOLS:-1} == 0 ]]; then
+		log "tools: skipped, BENCH_TOOLS=0"
+	elif install_tools; then
+		dl_tool dl-s5cmd "$best_conns" "$best_chunk"
+		dl_tool dl-aws-crt "$best_conns" "$best_chunk"
+	else
+		log "tools: install FAILED"
+		failed+=(dl-s5cmd dl-aws-crt)
+	fi
+	dl_one "dl-sync-nob3-c$best_conns-k$best_chunk"
+	dl_one "dl-get-b3-c$best_conns-k$best_chunk"
+	dl_one "dl-stage-b3-c$best_conns-k$best_chunk"
+}
+
+if [[ ${BENCH_PLAN:-} == p4-download ]]; then
+	p4d_plan
+	cost_summary
+elif [[ ${BENCH_PLAN:-} == p4b ]]; then
 	p4b_plan
 elif [[ -n ${BENCH_SWEEP:-} ]]; then
 	sweep_part=${BENCH_SWEEP_PART:-64}

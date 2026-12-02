@@ -1,9 +1,13 @@
-//! `s3-bench`: the real-S3 upload benchmark driver (P4), run by `bench/p4-job.sh`
+//! `s3-bench`: the real-S3 upload and download benchmark driver (P4), run by `bench/p4-job.sh`
 //!
 //! - `gen` writes the release-shaped input tree and its manifest
 //! - `link` hard-links one set of the tree's files (the large files) into another directory
 //! - `upload` stages the tree through one `Uploader::upload_plan` in spark-pm's staged format
-//! - `netsample` runs any uploader and samples its TCP connections
+//! - `download` fetches a staged prefix into a fresh directory as `get`, `sync` or `pull-stage`
+//!   would
+//! - `check-download` compares a downloaded directory with the manifest
+//! - `keys` prints the staged keys of one set of the tree's files, for the other tools
+//! - `netsample` runs any uploader or downloader and samples its TCP connections
 //! - `verify` lists a run's prefix and HEADs its objects against the manifest
 //! - `steady` reads a run's steady phase and whether it saturated the NIC or its connections
 //! - `delete` empties a prefix
@@ -11,6 +15,7 @@
 //!
 //! Build with `cargo build --release --example s3-bench`; see `bench/README.md`
 
+mod download;
 mod netsample;
 mod remote;
 mod stats;
@@ -28,7 +33,7 @@ use serde::Serialize;
 #[derive(Parser)]
 #[command(
     name = "s3-bench",
-    about = "blob-beam's real-S3 upload benchmark driver"
+    about = "blob-beam's real-S3 upload and download benchmark driver"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,11 +48,17 @@ enum Cmd {
     Link(tree::LinkArgs),
     /// Upload a tree in spark-pm's staged format through one upload plan
     Upload(upload::UploadArgs),
+    /// Download a staged prefix into a fresh directory
+    Download(download::DownloadArgs),
+    /// Check a downloaded directory against the manifest
+    CheckDownload(download::CheckArgs),
+    /// Print the staged keys of one set of the tree's files
+    Keys(download::KeysArgs),
     /// Run a command while sampling its TCP connections
     Netsample(netsample::NetArgs),
     /// Check a run's objects against the manifest
     Verify(remote::VerifyArgs),
-    /// Summarize an upload's steady phase and decide whether it saturated
+    /// Summarize a run's steady phase and decide whether it saturated
     Steady(stats::SteadyArgs),
     /// Delete every object under a prefix
     Delete(remote::DeleteArgs),
@@ -90,6 +101,26 @@ fn main() -> Result<()> {
             let result = runtime()?.block_on(upload::upload(&args))?;
             print_json(&result)?;
         }
+        Cmd::Download(args) => {
+            let result = runtime()?.block_on(download::download(&args))?;
+            // the timeline is in the result file; stdout gets the summary only
+            let mut summary = serde_json::to_value(&result)?;
+            if let Some(object) = summary.as_object_mut() {
+                object.remove("timeline");
+            }
+            print_json(&summary)?;
+        }
+        Cmd::CheckDownload(args) => {
+            let report = download::check(&args)?;
+            if let Some(out) = &args.out {
+                std::fs::write(out, serde_json::to_vec(&report)?)?;
+            }
+            print_json(&report)?;
+            if !report.ok {
+                bail!("{} failed the check", report.dir);
+            }
+        }
+        Cmd::Keys(args) => print!("{}", download::keys(&args)?),
         Cmd::Netsample(args) => {
             let result = netsample::run(&args)?;
             std::fs::write(&args.out, serde_json::to_vec(&result)?)?;

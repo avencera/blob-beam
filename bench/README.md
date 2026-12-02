@@ -1,6 +1,7 @@
-# Real-S3 upload benchmark (P4)
+# Real-S3 upload and download benchmark (P4)
 
-This directory holds the benchmark of blob-beam's uploader on the kind of machine and network
+This directory holds the benchmark of blob-beam's uploader, and of its downloader (see
+[P4-download](#p4-download)), on the kind of machine and network
 where spark-pm stages releases: an AWS Spot machine with an NVMe instance store, uploading to
 the cloudlease staging bucket in us-east-1 through the VPC's S3 gateway endpoint. spark-pm
 staged the 9.39M PMC release on a c6id.24xlarge (96 vCPU, 4 NVMe disks, 37.5 Gbps) at about
@@ -11,7 +12,7 @@ name the machine. Results are in [RESULTS-P4.md](RESULTS-P4.md);
 
 | File | What it is |
 | --- | --- |
-| `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `link`, `upload`, `netsample`, `verify`, `steady`, `delete`, `drop-cache` |
+| `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `link`, `upload`, `download`, `check-download`, `keys`, `netsample`, `verify`, `steady`, `delete`, `drop-cache` |
 | `Dockerfile.build`, `build-binaries.sh` | builds `s3-bench` against ubuntu:24.04's glibc |
 | `p4-job.sh` | the pool job: scratch, binary, tree, runs, verification, cleanup |
 | `readbench.c` | reads one file with N threads buffered, with a per-part drop, with `RWF_DONTCACHE` or with `O_DIRECT` ([RESULTS-P3D.md](RESULTS-P3D.md)) |
@@ -84,6 +85,65 @@ small files are about 80% of a full run's PUT requests, so they go up twice in a
    versions to `tools.txt` and the CLI's config to `aws-config.txt`; credentials stay in the
    environment.
 
+### P4-download
+
+`BENCH_PLAN=p4-download` measures blob-beam's downloader against the same two tools, on the
+same machine and tree, with one upload in all:
+
+1. A disk-write probe: 16 writers of `P4D_PROBE_MIB` (4 GiB) each with `O_DIRECT` at once, as
+   the instance store's write ceiling (`disk-write.json`).
+2. **The source** (`up-src`): the whole tree uploaded once to `src/` under the run in the
+   staged layout, without BLAKE3, at `P4D_UPLOAD_CONNS` (192) connections and 64 MiB parts
+   (about 18 s and 11,700 PUT-class requests, about $0.06), then one listing checked against
+   the manifest's keys and sizes (`verify --list-only`). Every download reads this prefix.
+3. Large files only, no BLAKE3, `P4D_CHUNK` (16) MiB ranges, at 96, 192 and 256 connections
+   (`P4D_CONNS`), stopping at the first count that gains under 5%; then the best count with
+   `P4D_CHUNK_ALT` (64) MiB ranges. These runs fetch the 20 objects the 16 large files stage as
+   (the 3 split files stay `.part-NNNN` objects), every one at once (`P4D_FILES_LARGE`, 32).
+4. Unless `BENCH_TOOLS=0`, the same 20 objects with the same pinned tools as P4b, each only
+   when its estimate is under `BENCH_TOOL_CAP_USD` ($1, from `BENCH_TOOL_SECS` plus 360 s of
+   machine and its GETs):
+   - `dl-s5cmd`: `s5cmd --numworkers 20 run` over one `cp --concurrency <best connections>
+     --part-size <best range MiB>` line per object (`dl-s5cmd.commands.txt`).
+   - `dl-aws-crt`: `aws s3 cp --recursive` of `src/` with `--exclude '*'` and an `--include`
+     per object, through the CRT client aimed at the NIC baseline (8 MiB parts).
+5. The whole tree at the best setting, 64 files at once (`P4D_FILES_ALL`), three ways:
+   `dl-sync-nob3-…` as `blob-beam sync` fetches a prefix (one listing, no digests),
+   `dl-get-b3-…` with every object checked against its BLAKE3 as it lands (the gap to the sync
+   run is BLAKE3's cost; the listing costs a few requests), and `dl-stage-b3-…` as
+   `pull-stage` fetches a run (every part checked, each split file joined from its parts and
+   checked against its whole BLAKE3, the parts then removed). `pull-stage` itself reads
+   `BLAKE3SUMS` through CloudFront, so the bench builds the same `run_bulk` plan from the
+   manifest over SigV4 S3 instead.
+
+| Run | Settings |
+| --- | --- |
+| `dl-MODE-DIGEST-cN-kM[-large]` | `s3-bench download --mode MODE` (`get`, `sync` or `stage`) with `--blake3` for `b3`, N connections, M MiB ranges and per-file range workers up to N; `-large` fetches only the large files' objects |
+| `dl-s5cmd`, `dl-aws-crt` | the tools, on the large files' objects only |
+
+Every download run:
+
+- starts from an empty destination (`dl-out/` on the instance store) and a dropped page
+  cache, so every byte is written anew, and its time limit is set just before it starts;
+- is timed and sampled by `netsample --direction receive`, which counts `bytes_received` of
+  the downloader's connections (`<run>.net.json`), with `sys.txt` and `runs.txt` as for the
+  uploads. Its wall time ends once the downloader has exited and `sync -f` has written the
+  destination's file system out, so a tool that leaves its bytes dirty in the page cache pays
+  for writing them, as blob-beam does when it drops each range from the cache;
+- is then checked by `s3-bench check-download` (`<run>.check.json`): the directory must hold
+  exactly the manifest's files for its layout (staged objects, or for `stage` the tree's files
+  joined) at their sizes, with no working file left over, and every file over 64 MiB and every
+  40th other must match the manifest's BLAKE3 (`P4D_CHECK=all` hashes every file, `none`
+  none). The check runs outside the timed process, after the tool has exited;
+- gets a steady phase only once checked (`<run>.steady.json`): for blob-beam from its
+  fetcher's `bytes_received` (`<run>.download.json`) and netsample's active connections, for
+  a tool from netsample alone (no connection budget, so only the NIC share counts);
+- is emptied again before the next run.
+
+The job ends with `cost.json`: the machine from the job's start (the pool's boot and idle limit
+come on top) and its estimated PUT and GET requests. The run root, `src/` included, is deleted
+by the exit trap as for P4b, which then leaves `results/results.tgz` and `results/job.log`.
+
 spark-pm's own uploader is not run: at spark-harness `5166881` its `put` always hashes a whole
 file and each range before uploading (`put.rs`), so it cannot drop BLAKE3. Its 1.87 GiB/s on a
 c6id.24xlarge is context for machines whose NIC baseline is at least that machine's 37.5 Gbps,
@@ -107,8 +167,9 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
   between 10% and 90% of the run's bytes, as Gbps and as a share of the NIC baseline, and the
   requests in flight over that phase.
 - **Active streams** come from two places. `netsample` reads `bytes_acked` of every TCP
-  connection the uploader opened, with `ss`, every 250 ms; a connection is active in a period
-  when that count grew. The uploader also records `Uploader::counters()` (`UploadPart` and
+  connection the uploader opened (`bytes_received` with `--direction receive`, for
+  downloads), with `ss`, every 250 ms; a connection is active in a period when that count
+  grew. The uploader also records `Uploader::counters()` (`UploadPart` and
   `PutObject` requests on the wire) every 250 ms.
 - **Per-connection and per-peer rates** are bytes over the periods a connection was active.
   Bytes acknowledged after a connection's last sample before it closes are missed, so the
@@ -173,6 +234,11 @@ P4B_CONNS="8 16 32" BENCH_NIC_GBPS=1` (so the gate opens on a local server),
 pinned tools from their publishers as the paid run does. The `bb-rb3-` run fails there on the
 missing CRC only: its verify JSON shows whether every reported BLAKE3 matched.
 
+The download plan needs no copy: its source upload checks only the listing, and its downloads
+check BLAKE3 against the manifest, so it runs against RustFS as is. Use `BENCH_PLAN=p4-download
+P4D_CONNS="8 16 32" P4D_PROBE_MIB=64 BENCH_SCALE=0.02 BENCH_SPLIT_BYTES=268435456
+BENCH_TOOL_SECS=120`; the tools come from their publishers as in the paid run.
+
 ## The paid run
 
 Following private-workbench `ops/cloudlease/machines-deploy.md` ("Large Spot builds and
@@ -202,6 +268,11 @@ CloudFront staging"), from `code`:
      --commit <commit> --kill-after 35m -- env BENCH_PLAN=p4b BENCH_BUDGET_SECS=1800 \
      bench/p4-job.sh <s3-bench sha256>
    ```
+
+   For the download plan, the same pool with `--deadline 40m --spend-cap 2.00` and
+   `--kill-after 30m -- env BENCH_PLAN=p4-download BENCH_BUDGET_SECS=1500`. It takes about
+   15 minutes of machine (about $0.80 at $3.21/h, plus boot and the idle limit) and about
+   $0.07 of requests, about $1.00 to $1.50 in all, with the spend cap well under the $3 limit.
 
    The job's log holds the results, but a pool machine may stop serving it once the job
    ends, and the idle limit releases the machine minutes later, taking the log with it. So
