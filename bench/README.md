@@ -28,6 +28,11 @@ staged format, to their own prefix under the run:
 | `bb-c48-p64` | blob-beam defaults on the same budgets: 48 connections, 6 GiB of buffers (the reference's 48 x 128 MiB), 64 MiB parts |
 | `bb-cN-pM` | blob-beam with N connections, M MiB parts and 2 x N x M MiB of buffers |
 
+The two budgets are not the same kind of limit. spark-pm's 48 is a cap on part *bodies* held at
+once; its HEAD, LIST, Create and Complete requests are outside it, so it can have a few more
+than 48 requests open. blob-beam's 48 is its transport's cap on every request in flight. The
+reference keeps spark-pm's real setting rather than an imitation of blob-beam's.
+
 Each tool hashes what it uploads during its own run: spark-pm hashes each file (and each split
 part) before uploading it, and blob-beam hashes ahead of its upload queue
 (`ContentDigest::Metadata` and `WholeFileDigestMode::Metadata`).
@@ -44,7 +49,8 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
 
 ### Measurements
 
-- **Wall time** is the uploader process's run time (`netsample`), from start to exit.
+- **Wall time** is the uploader process's run time (`netsample`), from start to exit, and
+  throughput is the tree's bytes over it.
 - **Active streams** come from two places. `netsample` reads `bytes_acked` of every TCP
   connection the uploader opened, with `ss`, every 250 ms; a connection is active in a period
   when that count grew. This is the same counter for both tools. blob-beam runs also record
@@ -53,7 +59,10 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
   Bytes acknowledged after a connection's last sample before it closes are missed, so the
   `netsample` byte total is a little under the tree size.
 - **Retries and 503s**: blob-beam counts its retry events and those for `503`/`SlowDown`;
-  for both tools `netsample` also counts log lines that mention a retry, a `503` or `SlowDown`.
+  for both tools `netsample` also counts retry lines in the log, and those for an HTTP `503`
+  or `SlowDown`.
+- **Fresh prefixes**: each run's prefix is emptied before it starts, so no object an earlier
+  attempt left can count as uploaded.
 - **Verification** after every run: one `ListObjectsV2` of the run's prefix must hold exactly
   the manifest's keys and sizes, and `HeadObject` on every split part, every object over
   64 MiB and every 40th other object must show the manifest's `blake3`, `whole-blake3` and
@@ -100,14 +109,29 @@ CloudFront staging"), from `code`:
 
    ```sh
    homebased pool create blob-beam-bench --machine-class aws-c6id-24xl --max 1 --slots 1 \
-     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --min-free-disk 400 \
+     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --stall-after 15m \
      --env-file ~/.config/cloudlease/stage-blob-beam-bench-1.env
    homebased ci run --class blob-beam-bench --repo https://github.com/avencera/blob-beam.git \
      --commit <commit> --kill-after 45m -- bench/p4-job.sh <s3-bench sha256> <spark-pm-ref sha256>
    ```
 
-4. The job deletes everything under the run before it exits, on success or failure. Afterwards
-   check the prefix is empty from `main`, that no `clm-managed` instance is left, and delete
-   the env file.
+4. The job deletes everything under the run before it exits, on success, failure or a
+   signal, and stops starting runs (and stops a run's uploader) after `BENCH_BUDGET_SECS`
+   (40 minutes) so that cleanup ends well inside `--kill-after`. Its trap cannot help when the
+   machine is lost, when the job never fetched `s3-bench`, or with multipart uploads a killed
+   uploader left open, which `ListObjectsV2` does not show and the run's credentials cannot
+   list. So once the job has ended, however it ended, sweep the run from `main` with its
+   default profile, then check that no `clm-managed` instance is left and delete the env file:
+
+   ```sh
+   bucket=cloudlease-staging-805695164769-us-east-1 prefix=staging/blob-beam-bench-1/
+   aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix \
+     --query 'Uploads[].[Key,UploadId]' --output text |
+     while read -r key id; do [ "$key" = None ] || aws s3api abort-multipart-upload \
+       --bucket $bucket --key "$key" --upload-id "$id"; done
+   aws s3 rm --recursive s3://$bucket/$prefix
+   aws s3api list-objects-v2 --bucket $bucket --prefix $prefix --query KeyCount
+   aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix --query 'length(Uploads || `[]`)'
+   ```
 
 The job prints its results as a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.

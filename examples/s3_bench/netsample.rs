@@ -136,7 +136,7 @@ pub struct NetResult {
     top_peers: Vec<PeerStats>,
     /// Log lines mentioning a retry (JSON result lines left out)
     retry_lines: usize,
-    /// Log lines mentioning `503` or `SlowDown` (JSON result lines left out)
+    /// Retry lines for an HTTP `503` or `SlowDown`
     slowdown_lines: usize,
     /// `[ms, established, active, bytes acked in the period]`
     timeline: Vec<(u64, usize, usize, u64)>,
@@ -257,10 +257,12 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
         if line.starts_with('{') {
             continue;
         }
-        if line.to_ascii_lowercase().contains("retry") {
-            retry_lines += 1;
+        if !line.to_ascii_lowercase().contains("retry") {
+            continue;
         }
-        if line.contains("503") || line.contains("SlowDown") {
+        retry_lines += 1;
+        // spark-pm writes `HTTP 503 ...`, blob-beam `returned 503 ...`; keys may hold "503"
+        if line.contains("HTTP 503") || line.contains("returned 503") || line.contains("SlowDown") {
             slowdown_lines += 1;
         }
     }

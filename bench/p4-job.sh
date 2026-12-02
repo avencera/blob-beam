@@ -23,7 +23,7 @@
 #
 # The pool, from `code` (see bench/README.md for the minting and binary upload):
 #   homebased pool create blob-beam-bench --machine-class aws-c6id-24xl --max 1 --slots 1 \
-#     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --min-free-disk 400 \
+#     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --stall-after 15m \
 #     --env-file ~/.config/cloudlease/stage-blob-beam-bench-1.env
 set -euo pipefail
 
@@ -39,6 +39,10 @@ root="${STAGE_PREFIX:-staging/}${STAGE_RUN:?STAGE_RUN is required}/"
 export STAGE_REGION=$region
 
 log() { echo "p4: $(date -u +%H:%M:%S) $*"; }
+
+# the job stops starting runs, and stops a run's uploader, early enough that the cleanup
+# finishes well inside the pool job's --kill-after (45m)
+budget=${BENCH_BUDGET_SECS:-2400}
 
 if [[ $dry == 1 ]]; then
 	: "${BENCH_S3_ENDPOINT:?a dry run needs BENCH_S3_ENDPOINT}"
@@ -87,6 +91,47 @@ mount_scratch() {
 	chmod 1777 "$mount_point"
 }
 
+work=$scratch/blob-beam-p4
+bindir=$work/bin
+tree=$work/tree
+results=$work/results
+bb=$bindir/s3-bench
+ref=$bindir/spark-pm-ref
+
+# whatever happens, nothing of this run stays in the bucket: stop the uploaders, then delete
+# the whole run root (bin/ included). Installed before anything else, so a failed mount or
+# fetch also ends here; with no s3-bench yet there is nothing it can delete, and the submitter
+# sweeps the run from outside afterwards (bench/README.md), which also aborts multipart
+# uploads a killed uploader left open (the run's credentials cannot list those)
+cleanup() {
+	local status=$?
+	trap - EXIT INT TERM
+	pkill -TERM -f "^$bindir/" 2>/dev/null || true
+	sleep 0.5
+	pkill -KILL -f "^$bindir/" 2>/dev/null || true
+	if [[ -x $bb ]]; then
+		mkdir -p "$results"
+		log "cleanup: deleting everything under $root"
+		if "$bb" delete --prefix "$root" >"$results/final-delete.json"; then
+			log "cleanup: $(cat "$results/final-delete.json")"
+		else
+			log "cleanup: DELETE FAILED; the bucket's 7-day expiry is the backstop"
+			status=1
+		fi
+	fi
+	log "exit $status"
+	exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' INT TERM
+
+# bash runs a trap only once its foreground command returns, so long steps run in the
+# background and are waited for, which a signal interrupts at once
+bg() {
+	"$@" &
+	wait "$!"
+}
+
 if [[ $dry != 1 ]]; then
 	if ! mountpoint -q "$scratch"; then
 		if [[ $EUID -eq 0 ]]; then
@@ -116,44 +161,8 @@ if [[ $dry != 1 ]]; then
 	log "scratch: $source_dev at $scratch ($((size_bytes / 1000 ** 3)) GB)"
 fi
 
-work=$scratch/blob-beam-p4
-bindir=$work/bin
-tree=$work/tree
-results=$work/results
 rm -rf "$work"
 mkdir -p "$bindir" "$results"
-bb=$bindir/s3-bench
-ref=$bindir/spark-pm-ref
-
-# whatever happens, nothing of this run stays in the bucket: stop the uploaders, then delete
-# the whole run root (bin/ included)
-cleanup() {
-	local status=$?
-	trap - EXIT INT TERM
-	pkill -TERM -f "^$bindir/" 2>/dev/null || true
-	sleep 2
-	pkill -KILL -f "^$bindir/" 2>/dev/null || true
-	if [[ -x $bb ]]; then
-		log "cleanup: deleting everything under $root"
-		if "$bb" delete --prefix "$root" >"$results/final-delete.json"; then
-			log "cleanup: $(cat "$results/final-delete.json")"
-		else
-			log "cleanup: DELETE FAILED; the bucket's 7-day expiry is the backstop"
-			status=1
-		fi
-	fi
-	log "exit $status"
-	exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 143' INT TERM
-
-# bash runs a trap only once its foreground command returns, so long steps run in the
-# background and are waited for, which a signal interrupts at once
-bg() {
-	"$@" &
-	wait "$!"
-}
 
 fetch() {
 	local name=$1 sha256=$2 dest=$bindir/$1
@@ -232,6 +241,14 @@ echo "{\"files\":${#pids[@]},\"bytes\":$read_bytes,\"secs\":$(awk "BEGIN { print
 
 failed=()
 for label in $runs; do
+	remaining=$((budget - SECONDS))
+	if ((remaining < 300)); then
+		log "run $label: SKIPPED, ${remaining}s of the time budget left"
+		failed+=("$label")
+		continue
+	fi
+	# a fresh run root is empty; this makes sure no earlier object counts as uploaded
+	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
 	drop_cache
 	log "run $label: start"
 	case $label in
@@ -253,7 +270,7 @@ for label in $runs; do
 		;;
 	esac
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
-		--log "$results/$label.log" -- "${cmd[@]}"; then
+		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
 		log "run $label: uploaded"
 		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
 			--out "$results/$label.verify.json" >/dev/null; then
@@ -273,8 +290,14 @@ done
 
 # the reference prints its own JSON among the per-file lines; keep it next to the rest
 grep -h '"tool":"spark-pm put_tree"' "$results/ref.log" >"$results/ref.upload.json" 2>/dev/null || true
+# throughput is the manifest's bytes over the uploader's wall time; netsample's TCP byte
+# counts are for the network analysis only
+total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)
 for label in $runs; do
-	log "summary $label: $(grep -o '"wall_secs":[0-9.]*' "$results/$label.net.json" || true) $(grep -o '"gb_per_sec":[0-9.]*' "$results/$label.net.json" || true)"
+	wall=$(grep -o '"wall_secs":[0-9.]*' "$results/$label.net.json" 2>/dev/null | cut -d: -f2 || true)
+	if [[ -n $wall ]]; then
+		log "summary $label: ${wall}s, $(awk "BEGIN { printf \"%.3f GiB/s\", $total_bytes / 1073741824 / $wall }")"
+	fi
 done
 echo "P4 RESULTS BEGIN"
 tar -C "$results" -czf - . | base64 -w 0

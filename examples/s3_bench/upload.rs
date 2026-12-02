@@ -214,7 +214,8 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         Arc::new(move |event: &UploadEvent| {
             if let UploadEvent::Retrying { reason, .. } = event {
                 retry_events.fetch_add(1, Ordering::Relaxed);
-                if reason.contains("503") || reason.contains("SlowDown") {
+                // the reason names the object, whose key may hold "503"
+                if reason.contains("returned 503") || reason.contains("SlowDown") {
                     slowdowns.fetch_add(1, Ordering::Relaxed);
                 }
             }
