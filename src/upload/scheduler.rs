@@ -30,20 +30,33 @@
 //!    [`BulkUploadOptions::small_streams`] concurrent PUTs so thousands of small files never wait
 //!    behind multipart parts.
 //!
-//! Both lanes share one [`crate::Transport`] request budget and one [`BufferPool`]. When a plan
-//! contains both large and small jobs and the memory budget holds at least the largest part plus
-//! the largest single PUT, the scheduler caps large-lane buffers under a `large_cap` semaphore
-//! leaving `small_reserve` bytes available to the small lane (released back to the large lane
-//! once the small lane finishes).
+//! Both lanes share one [`crate::Transport`] request budget of `connections` and one
+//! [`BufferPool`]. When a plan contains both large and small jobs:
+//!
+//! - and the memory budget holds at least the largest part plus the largest single PUT, the
+//!   scheduler caps large-lane buffers under a `large_cap` semaphore leaving `small_reserve`
+//!   bytes available to the small lane (released back to the large lane once the small lane
+//!   finishes);
+//! - and there are at least four connections, large-lane parts also take a slot in a
+//!   `large_requests` cap ([`crate::transport::LaneCap`]) before their request permit. While
+//!   the small lane has a PUT in flight or queued (from before the first part, when PUTs are
+//!   ready at the start) the cap is `connections - min(small_streams, connections / 4)`, so
+//!   the large lane can never hold or queue for the small lane's share, and it is
+//!   `connections` again whenever the small lane is idle. Lowering it takes nothing
+//!   from a part already sent; the large lane just starts no new part until it is under it.
 //!
 //! Every acquisition follows the strict acyclic order:
 //!
-//! `hash_budget` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) → `Transport`.
+//! `hash_budget` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) → `large_requests`
+//! → `Transport`.
 //!
-//! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) acquire only
-//! `Transport`. Because no holder of `Transport` ever waits on `BufferPool`, `large_cap` or
-//! `hash_budget`, and no holder of `BufferPool` ever waits on `large_cap` or `hash_budget`,
-//! circular wait is impossible.
+//! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
+//! their buffer and read) acquire only `Transport`. No holder of `Transport` waits on anything
+//! else, a holder of `large_requests` waits only on `Transport`, no holder of `BufferPool`
+//! waits on `large_cap` or `hash_budget`, and changing the `large_requests` cap acquires
+//! nothing, so circular wait is impossible. `Transport` admits waiters in order, and each
+//! request it admits ends within the stall timeout, so a control request waits at most for
+//! the requests queued ahead of it, never indefinitely behind a lane's share.
 //!
 //! # Streams
 //!
@@ -79,6 +92,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::s3proto::UploadId;
+use crate::transport::LaneCap;
 use crate::types::Blake3Hex;
 use crate::upload::digest::{PartHash, PartTree};
 use crate::upload::file::LocalRange;
@@ -747,9 +761,14 @@ pub(super) async fn run_plan(
         });
     }
 
-    // reserve small-lane buffer headroom when both lanes have work
-    let (large_cap, small_reserve_units, large_workers) =
-        compute_lane_sizing(uploader, &prepared, options);
+    let connections = uploader.transport().config().connections.get();
+    // reserve small-lane buffer headroom and requests when both lanes have work
+    let LaneSizing {
+        lane,
+        small_reserve_units,
+        small_requests,
+        large_workers,
+    } = compute_lane_sizing(uploader, &prepared, options);
 
     let signal = Arc::new(FailureSignal::new());
     // a caller that drops this future stops hashes still running on the blocking pool
@@ -800,6 +819,15 @@ pub(super) async fn run_plan(
     for job in ready_large {
         let _ = large_tx.send(job);
     }
+    // the small lane's share of requests, taken before any large worker starts when PUTs are
+    // already queued, so the first parts cannot fill every connection ahead of them; the small
+    // driver gives it back as soon as it finds nothing to do
+    let small_share = lane.as_ref().and_then(|lane| {
+        let cap = lane.requests.clone()?;
+        let mut share = SmallRequests::new(cap, connections, small_requests);
+        share.hold(!ready_small.is_empty());
+        Some(share)
+    });
     for job in ready_small {
         let _ = small_tx.send(job);
     }
@@ -833,10 +861,10 @@ pub(super) async fn run_plan(
     let mut worker_tasks: JoinSet<()> = JoinSet::new();
     for _ in 0..large_workers {
         let queue = queue.clone();
-        let large_cap = large_cap.clone();
+        let lane = lane.clone();
         let signal = signal.clone();
         worker_tasks.spawn(async move {
-            run_large_worker(queue, large_cap, signal).await;
+            run_large_worker(queue, lane, signal).await;
         });
     }
 
@@ -863,9 +891,18 @@ pub(super) async fn run_plan(
         let activity = activity.clone();
         let results = results.clone();
         let small_streams = options.small_streams.get();
-        let release_cap = large_cap.clone();
+        let release_cap = lane.as_ref().and_then(|lane| lane.buffers.clone());
         top_tasks.spawn(async move {
-            run_small_driver(uploader, small_rx, signal, activity, results, small_streams).await;
+            run_small_driver(
+                uploader,
+                small_rx,
+                signal,
+                activity,
+                results,
+                small_streams,
+                small_share,
+            )
+            .await;
             // once the small lane finishes, return its reserved buffer units to the large lane
             if let Some(cap) = release_cap
                 && small_reserve_units > 0
@@ -920,18 +957,80 @@ pub(super) async fn run_plan(
     })
 }
 
-/// Computes `(large_cap, small_reserve_units, large_workers)` for a prepared plan
+/// The large lane's share of a plan whose small lane has work too
+pub(super) struct LargeLane {
+    /// Buffer units the large lane may hold, leaving the small lane's reserve
+    pub(super) buffers: Option<Arc<Semaphore>>,
+    /// Requests the large lane may hold or wait for, lowered while the small lane has work
+    pub(super) requests: Option<Arc<LaneCap>>,
+}
+
+/// How a plan's lanes share the buffer pool and the transport
+struct LaneSizing {
+    lane: Option<Arc<LargeLane>>,
+    small_reserve_units: u64,
+    /// Requests kept from the large lane while the small lane has work
+    small_requests: usize,
+    large_workers: usize,
+}
+
+/// The small lane's hold on the large lane's request cap: while the small lane has a PUT in
+/// flight or queued the large lane may hold `connections - reserved` requests, and all of them
+/// otherwise
+struct SmallRequests {
+    cap: Arc<LaneCap>,
+    connections: usize,
+    reserved: usize,
+    held: bool,
+}
+
+impl SmallRequests {
+    fn new(cap: Arc<LaneCap>, connections: usize, reserved: usize) -> Self {
+        Self {
+            cap,
+            connections,
+            reserved,
+            held: false,
+        }
+    }
+
+    /// Keeps the reserve from the large lane while `busy`, and gives it back otherwise
+    fn hold(&mut self, busy: bool) {
+        if busy != self.held {
+            self.held = busy;
+            let reserved = if busy { self.reserved } else { 0 };
+            self.cap.set_limit(self.connections - reserved);
+        }
+    }
+}
+
+impl Drop for SmallRequests {
+    fn drop(&mut self) {
+        self.hold(false);
+    }
+}
+
+/// How the lanes of a prepared plan share the pool and the transport, and the large-lane
+/// worker count
 ///
-/// When both lanes have work and the pool can hold at least one largest part plus one largest
-/// single PUT, reserves `min(sum of top small_streams PUTs, memory / 4)` (at least the largest
-/// single PUT, at most `memory - largest_part`) for the small lane so large-lane parts cannot
-/// starve small PUTs. The large lane stays capped at `memory - small_reserve` until the small
-/// lane finishes.
+/// When both lanes have work:
+///
+/// - **Buffers:** if the pool can hold at least one largest part plus one largest single PUT,
+///   reserves `min(sum of top small_streams PUTs, memory / 4)` (at least the largest single
+///   PUT, at most `memory - largest_part`) for the small lane so large-lane parts cannot starve
+///   small PUTs of memory. The large lane stays capped at `memory - small_reserve` until the
+///   small lane finishes.
+/// - **Requests:** reserves `min(small_streams, connections / 4)` of the transport's requests
+///   for the small lane while it has a PUT in flight or queued (from before the first large
+///   part when PUTs are ready at the start), so its PUTs never queue behind every large part;
+///   the large lane keeps at least three quarters of the connections, and all of them whenever
+///   the small lane is idle. With fewer than four connections nothing is
+///   reserved.
 fn compute_lane_sizing(
     uploader: &Uploader,
     prepared: &PreparedUploadPlan,
     options: BulkUploadOptions,
-) -> (Option<Arc<Semaphore>>, u64, usize) {
+) -> LaneSizing {
     let pool = &uploader.inner.pool;
     let total_units = pool.total_units();
     let connections = uploader.transport().config().connections.get();
@@ -964,7 +1063,12 @@ fn compute_lane_sizing(
     }
 
     if total_parts == 0 {
-        return (None, 0, 0);
+        return LaneSizing {
+            lane: None,
+            small_reserve_units: 0,
+            small_requests: 0,
+            large_workers: 0,
+        };
     }
 
     let max_buffers = usize::try_from(pool.buffers_of(min_large_part)).unwrap_or(usize::MAX);
@@ -974,14 +1078,31 @@ fn compute_lane_sizing(
         .max(1);
 
     if small_units.is_empty() {
-        return (None, 0, large_workers);
+        return LaneSizing {
+            lane: None,
+            small_reserve_units: 0,
+            small_requests: 0,
+            large_workers,
+        };
     }
 
+    let small_requests = options.small_streams.get().min(connections / 4);
+    let requests = (small_requests > 0).then(|| LaneCap::new(connections));
     small_units.sort_unstable_by(|a, b| b.cmp(a));
     let max_small_units = small_units[0];
     if max_small_units == 0 || total_units < max_large_units.saturating_add(max_small_units) {
         // pool holds less than one largest part + one largest single PUT: share fairly via FIFO
-        return (None, 0, large_workers);
+        return LaneSizing {
+            lane: requests.map(|requests| {
+                Arc::new(LargeLane {
+                    buffers: None,
+                    requests: Some(requests),
+                })
+            }),
+            small_reserve_units: 0,
+            small_requests,
+            large_workers,
+        };
     }
 
     let top_small_units: u64 = small_units
@@ -996,12 +1117,20 @@ fn compute_lane_sizing(
         .max(max_small_units)
         .min(max_reserve);
     let large_cap_units = total_units - small_reserve_units;
-    let cap = Arc::new(Semaphore::new(
+    let buffers = Arc::new(Semaphore::new(
         usize::try_from(large_cap_units)
             .unwrap_or(usize::MAX)
             .min(Semaphore::MAX_PERMITS),
     ));
-    (Some(cap), small_reserve_units, large_workers)
+    LaneSizing {
+        lane: Some(Arc::new(LargeLane {
+            buffers: Some(buffers),
+            requests,
+        })),
+        small_reserve_units,
+        small_requests,
+        large_workers,
+    }
 }
 
 /// Splits a prepared plan into immediately ready large jobs (LPT order), immediately ready
@@ -1301,7 +1430,7 @@ impl Drop for WorkerPanicGuard {
 
 async fn run_large_worker(
     queue: Arc<LargePartQueue>,
-    large_cap: Option<Arc<Semaphore>>,
+    lane: Option<Arc<LargeLane>>,
     signal: Arc<FailureSignal>,
 ) {
     let mut panic_guard = WorkerPanicGuard {
@@ -1311,7 +1440,7 @@ async fn run_large_worker(
     while let Some(task) = queue.pop(&signal).await {
         let result = task
             .session
-            .execute_part(&task.upload, task.spec, large_cap.as_ref(), &signal)
+            .execute_part(&task.upload, task.spec, lane.as_deref(), &signal)
             .await;
         if matches!(result, PartResult::Failed(_)) {
             signal.stop_only();
@@ -1501,26 +1630,34 @@ async fn run_small_driver(
     activity: Arc<PlanActivity>,
     results: Arc<Mutex<Vec<Option<SessionOutput>>>>,
     small_streams: usize,
+    mut requests: Option<SmallRequests>,
 ) {
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut channel_open = true;
+    // the reserve is held from before a PUT starts until nothing is in flight and nothing is
+    // queued, so back-to-back PUTs never hand it to the large lane in between
+    let mut hold = |busy: bool| {
+        if let Some(requests) = &mut requests {
+            requests.hold(busy);
+        }
+    };
 
     loop {
         if signal.is_stopped() {
             break;
         }
         while in_flight.len() < small_streams && channel_open && !signal.is_stopped() {
-            let next = if in_flight.is_empty() {
-                tokio::select! {
-                    job = rx.recv() => Some(job),
-                    () = signal.wait_stopped() => None,
+            let next = match rx.try_recv() {
+                Ok(job) => Some(Some(job)),
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::error::TryRecvError::Empty) if in_flight.is_empty() => {
+                    hold(false);
+                    tokio::select! {
+                        job = rx.recv() => Some(job),
+                        () = signal.wait_stopped() => None,
+                    }
                 }
-            } else {
-                match rx.try_recv() {
-                    Ok(job) => Some(Some(job)),
-                    Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
             };
             match next {
                 None => break,
@@ -1529,6 +1666,7 @@ async fn run_small_driver(
                     break;
                 }
                 Some(Some(ready)) => {
+                    hold(true);
                     spawn_small_job(
                         &mut in_flight,
                         ready,
@@ -1548,6 +1686,7 @@ async fn run_small_driver(
             continue;
         }
 
+        hold(true);
         if in_flight.len() < small_streams && channel_open {
             tokio::select! {
                 joined = in_flight.join_next() => {

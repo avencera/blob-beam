@@ -13,7 +13,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,9 @@ use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::types::Blake3Hex;
 use blob_beam::upload::{
     BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, Provider,
-    S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
-    UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode,
+    ReadMode, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent,
+    UploadJob, UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest,
+    WholeFileDigestMode,
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -124,7 +125,43 @@ struct SinkServer {
     state: Arc<Mutex<SinkState>>,
     active_parts: Arc<AtomicUsize>,
     active_puts: Arc<AtomicUsize>,
+    done: Arc<DoneTimes>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// When the sink last finished an `UploadPart` and a `PutObject`, in nanoseconds since `epoch`
+struct DoneTimes {
+    epoch: Instant,
+    last_part_ns: AtomicU64,
+    last_put_ns: AtomicU64,
+}
+
+impl DoneTimes {
+    fn mark(&self, slot: &AtomicU64) {
+        let now = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        slot.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// The last part and last single PUT, in seconds since `since`; `None` for a lane that sent
+    /// nothing
+    fn last_since(&self, since: Instant) -> (Option<f64>, Option<f64>) {
+        let base = since.duration_since(self.epoch).as_secs_f64();
+        let secs = |slot: &AtomicU64| match slot.load(Ordering::Relaxed) {
+            0 => None,
+            ns => Some(ns as f64 / 1e9 - base),
+        };
+        (secs(&self.last_part_ns), secs(&self.last_put_ns))
+    }
+}
+
+/// How the sink treats bodies
+#[derive(Clone, Copy)]
+struct SinkOptions {
+    per_conn_bps: u64,
+    latency: Duration,
+    /// BLAKE3 every part and PUT body for byte-exact checks (costly at GB/s); without it the sink
+    /// checks the CRC-64/NVME each request carries
+    blake3: bool,
 }
 
 impl Drop for SinkServer {
@@ -134,7 +171,7 @@ impl Drop for SinkServer {
 }
 
 impl SinkServer {
-    async fn start(per_conn_bps: u64, latency: Duration) -> Self {
+    async fn start(options: SinkOptions) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(SinkState {
@@ -145,10 +182,16 @@ impl SinkServer {
         }));
         let active_parts = Arc::new(AtomicUsize::new(0));
         let active_puts = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(DoneTimes {
+            epoch: Instant::now(),
+            last_part_ns: AtomicU64::new(0),
+            last_put_ns: AtomicU64::new(0),
+        });
 
         let s = state.clone();
         let ap = active_parts.clone();
         let aput = active_puts.clone();
+        let dn = done.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -158,8 +201,9 @@ impl SinkServer {
                 let s = s.clone();
                 let ap = ap.clone();
                 let aput = aput.clone();
+                let dn = dn.clone();
                 tokio::spawn(async move {
-                    let _ = serve_conn(stream, s, ap, aput, per_conn_bps, latency).await;
+                    let _ = serve_conn(stream, s, ap, aput, dn, options).await;
                 });
             }
         });
@@ -168,6 +212,7 @@ impl SinkServer {
             state,
             active_parts,
             active_puts,
+            done,
             task,
         }
     }
@@ -240,9 +285,14 @@ async fn serve_conn(
     state: Arc<Mutex<SinkState>>,
     active_parts: Arc<AtomicUsize>,
     active_puts: Arc<AtomicUsize>,
-    per_conn_bps: u64,
-    latency: Duration,
+    done: Arc<DoneTimes>,
+    options: SinkOptions,
 ) -> std::io::Result<()> {
+    let SinkOptions {
+        per_conn_bps,
+        latency,
+        blake3,
+    } = options;
     let mut reader = BufReader::with_capacity(256 * 1024, stream);
     let mut bucket = TokenBucket::new(per_conn_bps);
     let mut scratch = vec![0u8; 256 * 1024];
@@ -307,16 +357,18 @@ async fn serve_conn(
             Vec::new()
         };
         let mut blake3_hasher = blake3::Hasher::new();
-        let mut crc_acc = Crc64Nvme::from_u64(0);
+        // one running digest rather than a combine per read, which costs more than the CRC
+        let mut crc_digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
         let mut remaining = content_len;
         while remaining > 0 {
             let to_read = remaining.min(scratch.len());
             reader.read_exact(&mut scratch[..to_read]).await?;
             if is_part || is_put {
                 bucket.consume(to_read).await;
-                blake3_hasher.update(&scratch[..to_read]);
-                let chunk_crc = Crc64Nvme::of(&scratch[..to_read]);
-                crc_acc = crc_acc.combine(chunk_crc, to_read as u64);
+                if blake3 {
+                    blake3_hasher.update(&scratch[..to_read]);
+                }
+                crc_digest.update(&scratch[..to_read]);
             }
             if keep_body {
                 small_body.extend_from_slice(&scratch[..to_read]);
@@ -324,7 +376,7 @@ async fn serve_conn(
             remaining -= to_read;
         }
         let body_blake3 = Blake3Hex::from_bytes(*blake3_hasher.finalize().as_bytes());
-        let body_crc = crc_acc;
+        let body_crc = Crc64Nvme::from_u64(crc_digest.finalize());
 
         // fixed per-request latency (in-region S3 RTT)
         if !latency.is_zero() {
@@ -342,6 +394,11 @@ async fn serve_conn(
             body_crc,
             &small_body,
         );
+        if is_part {
+            done.mark(&done.last_part_ns);
+        } else if is_put {
+            done.mark(&done.last_put_ns);
+        }
 
         let mut head = format!("HTTP/1.1 {status} OK\r\n");
         for (k, v) in &resp_headers {
@@ -1045,7 +1102,12 @@ impl ServerSampler {
 }
 
 async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
-    let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
+    let server = SinkServer::start(SinkOptions {
+        per_conn_bps: PER_CONN_BYTES_PER_SEC,
+        latency: REQUEST_LATENCY,
+        blake3: true,
+    })
+    .await;
     let transport = Transport::new(TransportConfig {
         connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
         stall_timeout: Duration::from_secs(60),
@@ -1165,7 +1227,12 @@ impl DigestSettings {
 }
 
 async fn run_p3a(dataset: &Dataset, state_dir: &Path, digests: DigestSettings) -> RunMetrics {
-    let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
+    let server = SinkServer::start(SinkOptions {
+        per_conn_bps: PER_CONN_BYTES_PER_SEC,
+        latency: REQUEST_LATENCY,
+        blake3: true,
+    })
+    .await;
     let transport = Transport::new(TransportConfig {
         connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
         stall_timeout: Duration::from_secs(60),
@@ -1393,4 +1460,483 @@ async fn bench_upload_scheduler_vs_reference() {
         report.p3a.active_streams.median,
         report.reference.active_streams.median
     );
+}
+
+// ---------------------------------------------------------------------------
+// Read-path harness: a P4-shaped tree against a sink with a high per-connection cap, so the
+// client's reads rather than the sink bound the run
+// ---------------------------------------------------------------------------
+
+/// The read-path tree's layout version; a tree on disk with another version is rebuilt
+const READ_TREE_VERSION: u32 = 2;
+
+/// One object of the read-path tree and the CRC-64/NVME its bytes must have
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct ReadObject {
+    key: String,
+    path: PathBuf,
+    range: Option<(u64, u64)>,
+    len: u64,
+    crc64nvme: String,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct ReadTree {
+    version: u32,
+    objects: Vec<ReadObject>,
+    /// Object indices of each file split into several ranges
+    split_files: Vec<Vec<usize>>,
+    total_bytes: u64,
+}
+
+/// Writes `len` deterministic bytes to `path` and returns the CRC-64/NVME of each of `ranges`
+fn write_read_file(path: &Path, len: u64, seed: u64, ranges: &[(u64, u64)]) -> Vec<Crc64Nvme> {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = File::create(path).unwrap();
+    let mut block = vec![0u8; MIB as usize];
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut crcs = vec![Crc64Nvme::from_u64(0); ranges.len()];
+    let mut written = 0u64;
+    while written < len {
+        let take = ((len - written) as usize).min(block.len());
+        for word in block.as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *word = state.to_le_bytes();
+        }
+        file.write_all(&block[..take]).unwrap();
+        let end = written + take as u64;
+        for (crc, &(offset, range_len)) in crcs.iter_mut().zip(ranges) {
+            let from = written.max(offset);
+            let to = end.min(offset + range_len);
+            if from < to {
+                let slice = &block[(from - written) as usize..(to - written) as usize];
+                *crc = crc.combine(Crc64Nvme::of(slice), slice.len() as u64);
+            }
+        }
+        written = end;
+    }
+    file.sync_all().unwrap();
+    crcs
+}
+
+/// The read-path tree under `root`, built once and reused while its manifest matches
+///
+/// Shaped like P4's tree at an eighth of its size: three files split into 2 GiB ranges, the
+/// last range taking whatever is under 4 GiB (so the 3 GiB file is one range), which hold most
+/// of the bytes, six large files and 9,000 small files (median about 75 KiB). Sizes are not
+/// multiples of 4 KiB, so direct reads meet unaligned tails. A directory that holds anything
+/// but an earlier tree (one with a manifest) is never replaced
+fn read_tree(root: &Path) -> ReadTree {
+    let manifest = root.join("manifest.json");
+    if let Ok(text) = std::fs::read_to_string(&manifest)
+        && let Ok(tree) = serde_json::from_str::<ReadTree>(&text)
+        && tree.version == READ_TREE_VERSION
+    {
+        return tree;
+    }
+    if root.exists() {
+        let empty = std::fs::read_dir(root).unwrap().next().is_none();
+        assert!(
+            empty || manifest.exists(),
+            "{} is not a read-path tree (no manifest.json); refusing to replace it",
+            root.display()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    std::fs::create_dir_all(root).unwrap();
+    const GIB: u64 = 1 << 30;
+    let split = 2 * GIB;
+    let big: Vec<(String, u64, bool)> = [
+        ("split/a.zst", 6 * GIB + 12_345, true),
+        ("split/b.zblk", 4 * GIB + 777, true),
+        ("split/c.zblk", 3 * GIB + 4_097, true),
+        ("large/l0.bin", 2 * GIB + 1, false),
+        ("large/l1.bin", 1536 * MIB + 513, false),
+        ("large/l2.bin", GIB, false),
+        ("large/l3.bin", 512 * MIB + 100, false),
+        ("large/l4.bin", 300 * MIB + 4_095, false),
+        ("large/l5.bin", 100 * MIB + 7, false),
+    ]
+    .into_iter()
+    .map(|(name, len, split)| (name.to_string(), len, split))
+    .collect();
+    let handles: Vec<_> = big
+        .into_iter()
+        .enumerate()
+        .map(|(seed, (name, len, is_split))| {
+            let root = root.to_path_buf();
+            std::thread::spawn(move || {
+                let path = root.join(&name);
+                let mut ranges = Vec::new();
+                if is_split {
+                    let mut offset = 0;
+                    while offset < len {
+                        let range_len = if len - offset < 2 * split {
+                            len - offset
+                        } else {
+                            split
+                        };
+                        ranges.push((offset, range_len));
+                        offset += range_len;
+                    }
+                } else {
+                    ranges.push((0, len));
+                }
+                let crcs = write_read_file(&path, len, seed as u64 + 1, &ranges);
+                (name, path, is_split, len, ranges, crcs)
+            })
+        })
+        .collect();
+    let mut objects = Vec::new();
+    let mut split_files = Vec::new();
+    let mut total_bytes = 0;
+    for handle in handles {
+        let (name, path, is_split, len, ranges, crcs) = handle.join().unwrap();
+        let mut indices = Vec::new();
+        for (i, (&(offset, range_len), crc)) in ranges.iter().zip(crcs).enumerate() {
+            indices.push(objects.len());
+            objects.push(ReadObject {
+                key: if is_split {
+                    format!("{name}.part-{i:04}")
+                } else {
+                    name.clone()
+                },
+                path: path.clone(),
+                range: is_split.then_some((offset, range_len)),
+                len: range_len,
+                crc64nvme: crc.to_base64(),
+            });
+        }
+        total_bytes += len;
+        if is_split {
+            split_files.push(indices);
+        }
+    }
+    for i in 0..9000u64 {
+        let len = ((i * 7919) % 150) * KIB + (i * 131) % 1000 + 1;
+        let name = format!("small/s-{i:04}.parquet");
+        let path = root.join(&name);
+        let crc = write_read_file(&path, len, 1000 + i, &[(0, len)])[0];
+        total_bytes += len;
+        objects.push(ReadObject {
+            key: name,
+            path,
+            range: None,
+            len,
+            crc64nvme: crc.to_base64(),
+        });
+    }
+    let tree = ReadTree {
+        version: READ_TREE_VERSION,
+        objects,
+        split_files,
+        total_bytes,
+    };
+    std::fs::write(&manifest, serde_json::to_string(&tree).unwrap()).unwrap();
+    tree
+}
+
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} is not valid: {value}")),
+        Err(_) => default,
+    }
+}
+
+/// Process CPU seconds (user, system) and page faults (minor, major) so far
+fn rusage() -> (f64, f64, i64, i64) {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage fills the struct it is handed
+    let usage = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        usage.assume_init()
+    };
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (
+        secs(usage.ru_utime),
+        secs(usage.ru_stime),
+        usage.ru_minflt,
+        usage.ru_majflt,
+    )
+}
+
+/// TLB shootdown interrupts so far, summed over CPUs (host-wide)
+fn tlb_shootdowns() -> u64 {
+    std::fs::read_to_string("/proc/interrupts")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with("TLB:"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .skip(1)
+                        .map_while(|field| field.parse::<u64>().ok())
+                        .sum()
+                })
+        })
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Serialize)]
+struct ReadPathRun {
+    label: String,
+    connections: usize,
+    part_mib: u64,
+    conn_mb_per_sec: u64,
+    latency_ms: u64,
+    small_streams: usize,
+    blake3_metadata: bool,
+    read_mode: ReadMode,
+    /// Objects the uploader read directly
+    direct_objects: usize,
+    objects: usize,
+    total_bytes: u64,
+    elapsed_secs: f64,
+    gib_per_sec: f64,
+    /// Process CPU over the run as a share of every core (the in-process sink included)
+    user_cpu_pct: f64,
+    sys_cpu_pct: f64,
+    minor_faults: i64,
+    major_faults: i64,
+    /// Host-wide, so other load on the machine counts too
+    tlb_shootdowns: u64,
+    peak_buffered_mib: u64,
+    /// `None` when the lane sent nothing
+    large_parts_end_secs: Option<f64>,
+    small_puts_end_secs: Option<f64>,
+    /// How long the last single PUT finished after the last part, when both lanes ran
+    small_tail_secs: Option<f64>,
+    /// Single PUTs on the wire while parts were (median, p10)
+    small_while_large_median: usize,
+    small_while_large_p10: usize,
+    streams_median: usize,
+}
+
+/// The read path against a sink that is not the bottleneck; one run per invocation, appended
+/// as a JSON line to `BLOB_BEAM_READ_BENCH_OUT` (default `_scratch/read-path/runs.jsonl`)
+///
+/// Knobs (defaults): `BLOB_BEAM_READ_BENCH_TREE` (`~/.cache/blob-beam-read-bench`, reused
+/// across runs), `_LABEL`, `_CONNECTIONS` (96), `_PART_MIB` (64), `_CONN_MBPS` (400),
+/// `_LATENCY_MS` (10), `_SMALL_STREAMS` (64), `_DIGEST` (`none` or `metadata`), `_READ`
+/// (`direct` or `buffered`)
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "local read-path benchmark; run with `just bench-read-path`"]
+async fn bench_read_path() {
+    let tree_dir = std::env::var_os("BLOB_BEAM_READ_BENCH_TREE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME set"))
+                .join(".cache/blob-beam-read-bench")
+        });
+    let gen_start = Instant::now();
+    let tree = read_tree(&tree_dir);
+    eprintln!(
+        "tree of {} objects ({:.2} GiB) ready in {:.1}s under {}",
+        tree.objects.len(),
+        tree.total_bytes as f64 / (1u64 << 30) as f64,
+        gen_start.elapsed().as_secs_f64(),
+        tree_dir.display()
+    );
+    let label: String = env_or("BLOB_BEAM_READ_BENCH_LABEL", "run".to_string());
+    let connections: usize = env_or("BLOB_BEAM_READ_BENCH_CONNECTIONS", 96);
+    let part_mib: u64 = env_or("BLOB_BEAM_READ_BENCH_PART_MIB", 64);
+    let conn_mbps: u64 = env_or("BLOB_BEAM_READ_BENCH_CONN_MBPS", 400);
+    let latency_ms: u64 = env_or("BLOB_BEAM_READ_BENCH_LATENCY_MS", 10);
+    let small_streams: usize = env_or("BLOB_BEAM_READ_BENCH_SMALL_STREAMS", 64);
+    let metadata = match env_or("BLOB_BEAM_READ_BENCH_DIGEST", "none".to_string()).as_str() {
+        "none" => false,
+        "metadata" => true,
+        other => panic!("BLOB_BEAM_READ_BENCH_DIGEST is `none` or `metadata`, not `{other}`"),
+    };
+    let read_mode = match env_or("BLOB_BEAM_READ_BENCH_READ", "direct".to_string()).as_str() {
+        "direct" => ReadMode::Direct,
+        "buffered" => ReadMode::Buffered,
+        other => panic!("BLOB_BEAM_READ_BENCH_READ is `direct` or `buffered`, not `{other}`"),
+    };
+    let part_size = part_mib * MIB;
+
+    // every file starts cold
+    for object in &tree.objects {
+        if let Ok(file) = File::open(&object.path) {
+            drop_page_cache(&file, 0, 0);
+        }
+    }
+
+    let server = SinkServer::start(SinkOptions {
+        per_conn_bps: conn_mbps * 1_000_000,
+        latency: Duration::from_millis(latency_ms),
+        blake3: false,
+    })
+    .await;
+    let transport = Transport::new(TransportConfig {
+        connections: NonZeroUsize::new(connections).unwrap(),
+        stall_timeout: Duration::from_secs(60),
+        http2: false,
+    })
+    .unwrap();
+    let state = ScratchDir::create();
+    let cfg = UploadConfig {
+        budget: UploadBudget::new(
+            4 * connections as u64 * part_size,
+            PartSize::new(part_size).unwrap(),
+        )
+        .unwrap(),
+        single_put_max: SinglePutMax::new(part_size).unwrap(),
+        read_mode,
+        ..UploadConfig::new(StateDir::new(state.path()).unwrap())
+    };
+    let uploader = Uploader::with_transport(transport, cfg, blob_beam::upload::silent());
+    let mut plan = UploadPlan {
+        jobs: tree
+            .objects
+            .iter()
+            .map(|object| {
+                let source = match object.range {
+                    Some((offset, len)) => {
+                        UploadSource::deferred_range(&object.path, LocalRange { offset, len })
+                    }
+                    None => UploadSource::deferred(&object.path),
+                }
+                .unwrap();
+                UploadJob {
+                    source,
+                    target: target(&server, &object.key),
+                    metadata: ObjectMetadata::new(),
+                    overwrite: Overwrite::Always,
+                    digest: ContentDigest::None,
+                }
+            })
+            .collect(),
+        whole_files: Vec::new(),
+        growing: Vec::new(),
+    };
+    if metadata {
+        for job in &mut plan.jobs {
+            job.digest = ContentDigest::metadata("blake3").unwrap();
+        }
+        plan.whole_files = tree
+            .split_files
+            .iter()
+            .map(|jobs| WholeFileDigest {
+                jobs: jobs.clone(),
+                mode: WholeFileDigestMode::metadata("whole-blake3").unwrap(),
+            })
+            .collect();
+    }
+    let options = BulkUploadOptions {
+        max_open_uploads: NonZeroUsize::new(16).unwrap(),
+        small_streams: NonZeroUsize::new(small_streams).unwrap(),
+        progress_interval: None,
+        ..BulkUploadOptions::default()
+    };
+
+    // (parts, puts) on the wire at the sink
+    let samples = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (samples, stop) = (samples.clone(), stop.clone());
+        let (parts, puts) = (server.active_parts.clone(), server.active_puts.clone());
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
+            while !stop.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                samples
+                    .lock()
+                    .unwrap()
+                    .push((parts.load(Ordering::Relaxed), puts.load(Ordering::Relaxed)));
+            }
+        })
+    };
+
+    let (user0, sys0, minflt0, majflt0) = rusage();
+    let tlb0 = tlb_shootdowns();
+    let started = Instant::now();
+    let report = uploader.upload_plan(&plan, options).await.unwrap();
+    let elapsed = started.elapsed().as_secs_f64();
+    let (user1, sys1, minflt1, majflt1) = rusage();
+    let tlb1 = tlb_shootdowns();
+    stop.store(true, Ordering::Relaxed);
+    let _ = sampler.await;
+    assert!(!report.has_unsettled());
+
+    // every object is there with the bytes of its range
+    let stored = server.objects();
+    assert_eq!(stored.len(), tree.objects.len());
+    for object in &tree.objects {
+        let path = format!("/bench/{}", object.key);
+        let actual = stored
+            .get(&path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(actual.total_len, object.len, "length of {path}");
+        assert_eq!(
+            actual.crc64nvme.map(Crc64Nvme::to_base64).as_deref(),
+            Some(object.crc64nvme.as_str()),
+            "CRC-64/NVME of {path}"
+        );
+    }
+    if metadata {
+        assert!(report.objects.iter().all(|object| object.blake3.is_some()));
+    }
+
+    let samples = samples.lock().unwrap().clone();
+    let mut while_large: Vec<usize> = samples
+        .iter()
+        .filter(|(parts, _)| *parts > 0)
+        .map(|&(_, puts)| puts)
+        .collect();
+    while_large.sort_unstable();
+    let pct = |v: &[usize], p: usize| v.get(v.len().saturating_sub(1) * p / 100).copied();
+    let mut streams: Vec<usize> = samples.iter().map(|(a, b)| a + b).collect();
+    streams.sort_unstable();
+    let (large_end, small_end) = server.done.last_since(started);
+    let cores = std::thread::available_parallelism().unwrap().get() as f64;
+    let run = ReadPathRun {
+        label,
+        connections,
+        part_mib,
+        conn_mb_per_sec: conn_mbps,
+        latency_ms,
+        small_streams,
+        blake3_metadata: metadata,
+        read_mode,
+        direct_objects: report
+            .objects
+            .iter()
+            .filter(|object| object.read_mode == Some(ReadMode::Direct))
+            .count(),
+        objects: tree.objects.len(),
+        total_bytes: tree.total_bytes,
+        elapsed_secs: elapsed,
+        gib_per_sec: tree.total_bytes as f64 / (1u64 << 30) as f64 / elapsed,
+        user_cpu_pct: 100.0 * (user1 - user0) / (elapsed * cores),
+        sys_cpu_pct: 100.0 * (sys1 - sys0) / (elapsed * cores),
+        minor_faults: minflt1 - minflt0,
+        major_faults: majflt1 - majflt0,
+        tlb_shootdowns: tlb1 - tlb0,
+        peak_buffered_mib: uploader.counters().peak_buffered_bytes / MIB,
+        large_parts_end_secs: large_end,
+        small_puts_end_secs: small_end,
+        small_tail_secs: large_end
+            .zip(small_end)
+            .map(|(large, small)| (small - large).max(0.0)),
+        small_while_large_median: pct(&while_large, 50).unwrap_or(0),
+        small_while_large_p10: pct(&while_large, 10).unwrap_or(0),
+        streams_median: pct(&streams, 50).unwrap_or(0),
+    };
+    let line = serde_json::to_string(&run).unwrap();
+    println!("{line}");
+    let out = std::env::var_os("BLOB_BEAM_READ_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("_scratch/read-path/runs.jsonl"));
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
 }

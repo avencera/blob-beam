@@ -15,7 +15,7 @@ use crate::upload::growing::{GrowingJob, PreparedGrowing};
 use crate::upload::journal::endpoint_label;
 use crate::upload::limits::{MAX_PARTS, format_bytes};
 use crate::upload::metadata::MetadataName;
-use crate::upload::{PreparedUpload, UploadJob, UploadOutcome, UploadReport, Uploader};
+use crate::upload::{PlanTerms, PreparedUpload, UploadJob, UploadOutcome, UploadReport, Uploader};
 
 const GIB: u64 = 1 << 30;
 
@@ -257,6 +257,7 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
     // validate whole-file groups and collect any forced power-of-two part sizes
     let mut job_whole_file: Vec<Option<usize>> = vec![None; plan.jobs.len()];
     let mut forced_part_size: HashMap<usize, u64> = HashMap::new();
+    let mut hashed_ahead: HashSet<usize> = HashSet::new();
     let mut whole_files = Vec::with_capacity(plan.whole_files.len());
     for (group_index, group) in plan.whole_files.iter().enumerate() {
         if group.jobs.is_empty() {
@@ -335,6 +336,7 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
             }
             WholeFileDigestMode::Metadata { key } => {
                 for &job_idx in &group.jobs {
+                    hashed_ahead.insert(job_idx);
                     let job = &plan.jobs[job_idx];
                     let mut extra: Vec<(&MetadataName, usize)> = vec![(key, BLAKE3_HEX_LEN)];
                     if let Some(obj_key) = job.digest.metadata_key() {
@@ -367,9 +369,12 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
                 job.target
             )
         })?;
-        let forced = forced_part_size.get(&index).copied();
+        let terms = PlanTerms {
+            part_size: forced_part_size.get(&index).copied(),
+            hashed_ahead: hashed_ahead.contains(&index),
+        };
         let prepared = uploader
-            .prepare_inner(job.clone(), forced)
+            .prepare_inner(job.clone(), terms)
             .wrap_err_with(|| format!("preparing plan job {index} ({})", job.target))?;
         prepared_jobs.push(prepared);
     }

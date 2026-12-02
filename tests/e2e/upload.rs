@@ -15,9 +15,9 @@ use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::upload::{
     ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
-    PayloadSigning, PreparedUpload, Provider, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget,
-    UploadConfig, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome, UploadReport,
-    UploadSource, Uploader,
+    PayloadSigning, PreparedUpload, Provider, ReadMode, S3ObjectTarget, SinglePutMax, StateDir,
+    UploadBudget, UploadConfig, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome,
+    UploadReport, UploadSource, Uploader,
 };
 
 use crate::crc64::{crc64nvme, to_header};
@@ -124,6 +124,95 @@ pub fn joined(events: &Events) -> String {
     events.lock().unwrap().join("\n")
 }
 
+/// What a multipart upload of a file on a disk-backed file system reads with by default
+pub const DIRECT_HERE: ReadMode = if cfg!(any(target_os = "linux", target_os = "macos")) {
+    ReadMode::Direct
+} else {
+    ReadMode::Buffered
+};
+
+/// A temporary directory under Cargo's target directory rather than `TMPDIR`, which may be a
+/// tmpfs that refuses direct reads; tests that expect [`DIRECT_HERE`] keep their files here
+pub fn direct_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_modes_follow_the_method_the_digest_the_range_and_the_config() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = direct_dir();
+    let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 4_097, 7);
+    let (uploader, _) = uploader();
+    let prepare = |uploader: &Uploader, job: UploadJob| uploader.prepare(job).unwrap().read_mode();
+
+    // a single PUT reads buffered
+    let (small, _) = source(dir.path(), "small.bin", 1000, 8);
+    let small = job(&small, target(&mock, "small"), Overwrite::Always);
+    assert_eq!(prepare(&uploader, small.clone()), ReadMode::Buffered);
+    assert_eq!(
+        run(&uploader, small).await.read_mode,
+        Some(ReadMode::Buffered)
+    );
+
+    // a BLAKE3 metadata digest hashes the file first, so the upload reads what that left
+    // in the page cache
+    let mut hashed = job(&path, target(&mock, "hashed"), Overwrite::Always);
+    hashed.digest = ContentDigest::metadata("blake3").unwrap();
+    assert_eq!(prepare(&uploader, hashed), ReadMode::Buffered);
+
+    // a range that starts off the direct-I/O alignment reads buffered on Linux
+    let range = LocalRange {
+        offset: 1,
+        len: 2 * PART,
+    };
+    let unaligned = UploadJob {
+        source: UploadSource::open_range(&path, range).unwrap(),
+        ..job(&path, target(&mock, "range"), Overwrite::Always)
+    };
+    let expected = if cfg!(target_os = "linux") {
+        ReadMode::Buffered
+    } else {
+        DIRECT_HERE
+    };
+    assert_eq!(prepare(&uploader, unaligned.clone()), expected);
+    let report = run(&uploader, unaligned).await;
+    assert_eq!(report.read_mode, Some(expected));
+    assert_eq!(
+        mock.object("/bucket/range").unwrap().data,
+        bytes[1..=usize::try_from(2 * PART).unwrap()]
+    );
+
+    // a range at an aligned offset ending off the alignment reads directly
+    let range = LocalRange {
+        offset: PART,
+        len: PART + 4_097,
+    };
+    let aligned = UploadJob {
+        source: UploadSource::open_range(&path, range).unwrap(),
+        ..job(&path, target(&mock, "aligned"), Overwrite::Always)
+    };
+    let report = run(&uploader, aligned).await;
+    assert_eq!(report.read_mode, Some(DIRECT_HERE));
+    assert_eq!(
+        mock.object("/bucket/aligned").unwrap().data,
+        bytes[usize::try_from(PART).unwrap()..]
+    );
+
+    // and a config that asks for buffered reads gets them
+    let state = tempfile::tempdir().unwrap();
+    let buffered = Uploader::new(
+        UploadConfig {
+            read_mode: ReadMode::Buffered,
+            ..config_in(StateDir::new(state.path()).unwrap(), 4 * PART, MIB)
+        },
+        blob_beam::upload::silent(),
+    )
+    .unwrap();
+    let whole = job(&path, target(&mock, "whole"), Overwrite::Always);
+    assert_eq!(prepare(&buffered, whole.clone()), ReadMode::Buffered);
+    assert_eq!(prepare(&uploader, whole), DIRECT_HERE);
+}
+
 /// No upload ID ever reaches an event, error or report
 pub fn assert_no_upload_id(text: &str) {
     assert!(!text.contains("mock-upload-"), "upload ID leaked: {text}");
@@ -132,7 +221,7 @@ pub fn assert_no_upload_id(text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = direct_dir();
     // an uneven last part: 5 MiB + 5 MiB + 123 bytes
     let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 123, 1);
     // parts 1 and 2 each wait for the other to arrive, so both are on the wire at once
@@ -159,7 +248,11 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     };
     assert_eq!((plan.count(), plan.part_size()), (3, PART));
     assert_eq!(prepared.checksum(), ChecksumMode::Crc64Nvme);
+    // parts read around the page cache, the 123-byte tail as a whole block (on a temporary
+    // directory that is not tmpfs)
+    assert_eq!(prepared.read_mode(), DIRECT_HERE);
     let report = uploader.upload(&prepared).await.unwrap();
+    assert_eq!(report.read_mode, Some(DIRECT_HERE));
 
     let stored = mock.object("/bucket/dir/a%20b.bin").unwrap();
     assert_eq!(stored.data, bytes, "the assembled object is the source");

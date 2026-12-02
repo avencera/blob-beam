@@ -18,9 +18,12 @@
 #                      N connections, M MiB parts and 8*N*M MiB of buffers (at most half the
 #                      machine's memory), so buffers never limit a run; bb-nob3-cN-pM the same
 #                      without BLAKE3; a -hG suffix sets the BLAKE3 hash-ahead budget to G GiB
-#                      (default 4); a -keep suffix leaves read bytes in the page cache
-#                      instead of dropping each acknowledged part; a -perf suffix also records a system-wide `perf` profile of
-#                      the run's middle (installed with apt when missing)
+#                      (default 4); a -keep suffix leaves buffered reads in the page cache
+#                      instead of dropping them once each object is uploaded; a -buffered
+#                      suffix reads parts through the page cache instead of around it (blob-beam
+#                      reads parts directly by default); a -perf suffix also records a
+#                      system-wide `perf` profile of the run's middle (installed with apt when
+#                      missing)
 #   BENCH_SWEEP        connection counts to climb instead of BENCH_RUNS, without BLAKE3 and with
 #                      BENCH_SWEEP_PART MiB parts (default 64): the climb stops at the first
 #                      count that gains under 5% on the one before; then the best count runs
@@ -351,7 +354,7 @@ run_one() {
 		exit 2
 	fi
 	started+=("$label")
-	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-keep)?(-perf)?$ ]]; then
+	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-keep)?(-buffered)?(-perf)?$ ]]; then
 		echo "unknown run $label" >&2
 		exit 2
 	fi
@@ -360,7 +363,7 @@ run_one() {
 	conns=${BASH_REMATCH[2]}
 	part=${BASH_REMATCH[3]}
 	hash_ahead=${BASH_REMATCH[5]:-4}
-	local keep=${BASH_REMATCH[6]} profiled=${BASH_REMATCH[7]}
+	local keep=${BASH_REMATCH[6]} buffered=${BASH_REMATCH[7]} profiled=${BASH_REMATCH[8]}
 	if [[ -n $profiled ]] && ! perf_ready; then
 		log "run $label: no perf on this machine, running without a profile"
 		profiled=''
@@ -387,6 +390,7 @@ run_one() {
 		--digests "$digests" --hash-ahead "${hash_ahead}GiB" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
 		--out "$results/$label.upload.json")
 	[[ -n $keep ]] && cmd+=(--keep-page-cache)
+	[[ -n $buffered ]] && cmd+=(--read-mode buffered)
 	if [[ -n $profiled ]]; then
 		profile "$label" &
 		profiler=$!

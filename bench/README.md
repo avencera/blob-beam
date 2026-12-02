@@ -5,13 +5,15 @@ where spark-pm stages releases: an AWS Spot machine with an NVMe instance store,
 the cloudlease staging bucket in us-east-1 through the VPC's S3 gateway endpoint. spark-pm
 staged the 9.39M PMC release on a c6id.24xlarge (96 vCPU, 4 NVMe disks, 37.5 Gbps) at about
 1.87 GiB/s; the benchmark runs on whichever `aws-nvme-NN` fleet class has Spot capacity, and
-the results name the machine. Results are in [RESULTS-P4.md](RESULTS-P4.md).
+the results name the machine. Results are in [RESULTS-P4.md](RESULTS-P4.md);
+[RESULTS-P3D.md](RESULTS-P3D.md) measures the upload read path locally.
 
 | File | What it is |
 | --- | --- |
 | `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `upload`, `netsample`, `verify`, `delete`, `drop-cache` |
 | `Dockerfile.build`, `build-binaries.sh` | builds `s3-bench` against ubuntu:24.04's glibc |
 | `p4-job.sh` | the pool job: scratch, binary, tree, runs, verification, cleanup |
+| `readbench.c` | reads one file with N threads buffered, with a per-part drop, with `RWF_DONTCACHE` or with `O_DIRECT` ([RESULTS-P3D.md](RESULTS-P3D.md)) |
 
 ## What is measured
 
@@ -25,7 +27,8 @@ under the run. A file over 24 GiB becomes `<name>.part-NNNN` objects of 24 GiB w
 | `bb-nob3-c48-p64` | the same without BLAKE3 (`ContentDigest::None`, no hash-ahead): S3's full-object CRC-64/NVME is the only check, so this is the transfer alone and the gap to `bb-c48-p64` is the cost of the BLAKE3 metadata |
 | `bb-cN-pM` | BLAKE3 metadata, N connections, M MiB parts and 8 x N x M MiB of buffers |
 | `-hG` suffix | a G GiB BLAKE3 hash-ahead budget instead of 4 GiB |
-| `-keep` suffix | the same run without blob-beam's page-cache drop (`posix_fadvise(DONTNEED)` on each acknowledged part), to measure what the drop costs |
+| `-keep` suffix | the same run without blob-beam's page-cache drop (`posix_fadvise(DONTNEED)` once each object read through the cache is uploaded), to measure what the drop costs |
+| `-buffered` suffix | the same run with multipart parts read through the page cache (`--read-mode buffered`) instead of around it with `O_DIRECT`, blob-beam's default, to compare the two on one machine. Use it on `bb-nob3-…` runs: BLAKE3 runs hash ahead and read through the cache either way. Direct reads need a file system that supports them; the result's `direct_objects` shows how many objects got them |
 | `-perf` suffix | the same run with a system-wide `perf record -e cpu-clock -a -g` of 12 s from its 4th second; the job writes flat, per-binary and call-graph reports and installs `linux-tools` when `perf` is missing |
 
 The budget of eight parts per connection is never what limits a run: blob-beam caps its

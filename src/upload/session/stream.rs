@@ -328,10 +328,7 @@ impl Session {
             Hashing::None
         };
         match self.chunk_of(buffer, hashing).await {
-            Ok(chunk) => {
-                self.send_part(upload, number, index * part_size, chunk, signal)
-                    .await
-            }
+            Ok(chunk) => self.send_part(upload, number, chunk, None, signal).await,
             Err(error) => PartResult::Failed(error),
         }
     }

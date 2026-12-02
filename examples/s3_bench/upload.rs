@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use blob_beam::source::BucketName;
 use blob_beam::types::ByteSize;
 use blob_beam::upload::{
-    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, ReadMode,
     S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
     UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode, walk_tree,
 };
@@ -37,6 +37,16 @@ pub enum Digests {
     Blake3,
     /// No BLAKE3; S3's CRC-64/NVME only
     None,
+}
+
+/// How multipart parts are read
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Reads {
+    /// Around the page cache where the file system allows it (blob-beam's default)
+    #[default]
+    Direct,
+    /// Through the page cache, to compare against direct reads on the same machine
+    Buffered,
 }
 
 /// `upload` arguments
@@ -77,10 +87,14 @@ pub struct UploadArgs {
     /// Bytes hashed ahead of the upload queue for metadata digests (0 with `--digests none`)
     #[arg(long, default_value = "4GiB")]
     pub hash_ahead: ByteSize,
-    /// Leave read bytes in the page cache instead of dropping each acknowledged part with
-    /// `posix_fadvise(DONTNEED)`, to measure what the drop costs
+    /// Leave read bytes in the page cache instead of dropping each buffered upload's range with
+    /// `posix_fadvise(DONTNEED)` when it ends, to measure what the drop costs; direct reads
+    /// never fill the cache, so this changes only buffered ones
     #[arg(long)]
     pub keep_page_cache: bool,
+    /// How multipart parts are read
+    #[arg(long, value_enum, default_value_t = Reads::Direct)]
+    pub read_mode: Reads,
     /// Where multipart journals go
     #[arg(long)]
     pub state_dir: PathBuf,
@@ -105,6 +119,7 @@ pub struct Settings {
     hash_ahead: u64,
     digests: Digests,
     checksum: String,
+    read_mode: ReadMode,
     drop_page_cache: bool,
     max_retries: u32,
 }
@@ -131,6 +146,10 @@ pub struct UploadResult {
     peak_active_parts: usize,
     peak_active_puts: usize,
     peak_buffered_bytes: u64,
+    /// Objects whose report gives direct reads (around the page cache); the others were read
+    /// through it. An upload that a rerun only confirmed with `HeadObject` read nothing but
+    /// still counts by the mode it was given, which the job's fresh prefixes never produce
+    direct_objects: usize,
     /// Request retries the reports count
     retries: u64,
     /// Retry events seen
@@ -220,6 +239,10 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let config = UploadConfig {
         budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
         single_put_max: SinglePutMax::new(args.single_put_max.0)?,
+        read_mode: match args.read_mode {
+            Reads::Direct => ReadMode::Direct,
+            Reads::Buffered => ReadMode::Buffered,
+        },
         drop_page_cache: !args.keep_page_cache,
         ..UploadConfig::new(StateDir::new(&args.state_dir)?)
     };
@@ -237,6 +260,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
             Some(mode) => format!("{mode:?}"),
             None => "provider default".to_string(),
         },
+        read_mode: config.read_mode,
         drop_page_cache: config.drop_page_cache,
         max_retries: config.retry.max_retries,
     };
@@ -341,6 +365,11 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         peak_active_parts: report.peak_active_parts,
         peak_active_puts: report.peak_active_puts,
         peak_buffered_bytes: counters.peak_buffered_bytes,
+        direct_objects: report
+            .objects
+            .iter()
+            .filter(|object| object.read_mode == Some(ReadMode::Direct))
+            .count(),
         retries: report.objects.iter().map(|o| o.retries).sum(),
         retry_events: retry_events.load(Ordering::Relaxed),
         slowdown_503: slowdowns.load(Ordering::Relaxed),

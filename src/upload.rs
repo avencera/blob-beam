@@ -12,7 +12,8 @@
 //! counts as done.
 //!
 //! A part is read with `pread` from the source's one descriptor into a buffer from a pool sized
-//! by the [`UploadBudget`], checksummed (and, with [`ContentDigest::Report`], hashed as a BLAKE3
+//! by the [`UploadBudget`] (around the page cache for multipart parts by default; see
+//! [`ReadMode`]), checksummed (and, with [`ContentDigest::Report`], hashed as a BLAKE3
 //! subtree) on the blocking pool, and only then waits for a request slot on the shared
 //! [`Transport`], so disk reads never hold a connection and reading one part overlaps sending
 //! another.
@@ -158,7 +159,7 @@ mod streaming;
 mod target;
 
 pub use digest::ContentDigest;
-pub use file::{FileIdentity, LocalRange, UploadSource};
+pub use file::{FileIdentity, LocalRange, ReadMode, UploadSource};
 pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
 pub use limits::{
@@ -177,6 +178,7 @@ pub use plan::{
 pub use streaming::{StreamDigest, StreamLayout, StreamPartSize, UploadWriter, WriterJob};
 pub use target::{RemoteObjectInfo, S3ObjectTarget};
 
+use file::PartReads;
 use limits::format_bytes;
 use plan::BLAKE3_HEX_LEN;
 use pool::BufferPool;
@@ -205,7 +207,12 @@ pub struct UploadConfig {
     pub payload: PayloadSigning,
     /// Retries per request (per part, counted since that part's last acknowledgment)
     pub retry: RetryPolicy,
-    /// Drop acknowledged bytes of the source from the page cache
+    /// How multipart uploads read their files: [`ReadMode::Direct`] (the default) reads parts
+    /// around the page cache wherever the file allows it and buffered elsewhere (see
+    /// [`UploadSource`]); single `PutObject`s, growing files and files hashed before they are
+    /// uploaded always read buffered
+    pub read_mode: ReadMode,
+    /// Drop what buffered reads put in the page cache once each upload ends
     pub drop_page_cache: bool,
     /// Where multipart upload journals live
     pub state_dir: StateDir,
@@ -215,8 +222,8 @@ pub struct UploadConfig {
 
 impl UploadConfig {
     /// The defaults (64 MiB parts in 4 GiB of buffers, 64 MiB single-PUT limit, the provider's
-    /// checksum, unsigned payloads, default retries, page-cache dropping, one-second
-    /// checkpoints) with journals in `state_dir`
+    /// checksum, unsigned payloads, default retries, direct reads, page-cache dropping,
+    /// one-second checkpoints) with journals in `state_dir`
     pub fn new(state_dir: StateDir) -> Self {
         Self {
             budget: UploadBudget::default(),
@@ -224,11 +231,21 @@ impl UploadConfig {
             checksum: None,
             payload: PayloadSigning::Unsigned,
             retry: RetryPolicy::default(),
+            read_mode: ReadMode::Direct,
             drop_page_cache: true,
             state_dir,
             checkpoint_interval: CHECKPOINT_INTERVAL,
         }
     }
+}
+
+/// What a plan settles for one of its jobs before [`Uploader::prepare_inner`] plans it
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlanTerms {
+    /// The part size a whole-file BLAKE3 report group needs
+    pub(crate) part_size: Option<u64>,
+    /// Whether a whole-file BLAKE3 metadata group hashes the file before it is uploaded
+    pub(crate) hashed_ahead: bool,
 }
 
 /// One upload as asked for; [`Uploader::prepare`] checks it can run
@@ -266,6 +283,7 @@ pub enum UploadMethod {
 pub struct PreparedUpload {
     job: UploadJob,
     method: UploadMethod,
+    reads: PartReads,
     checksum: ChecksumMode,
     workers: usize,
 }
@@ -279,6 +297,12 @@ impl PreparedUpload {
     /// Single `PutObject` or multipart, and the part layout
     pub fn method(&self) -> UploadMethod {
         self.method
+    }
+
+    /// How the file is planned to be read; [`UploadReport::read_mode`] says how it was, which
+    /// is buffered when the file could not be reopened for direct reads
+    pub fn read_mode(&self) -> ReadMode {
+        self.reads.mode()
     }
 
     /// The checksum that will be sent
@@ -344,6 +368,8 @@ pub struct UploadReport {
     pub outcome: UploadOutcome,
     /// Single `PutObject` or multipart
     pub method: UploadMethod,
+    /// How the file was read: `None` for a stream written through an [`UploadWriter`]
+    pub read_mode: Option<ReadMode>,
     /// The checksum sent
     pub checksum: ChecksumMode,
     /// Body bytes handed to connections, retries and resends included
@@ -672,14 +698,10 @@ impl Uploader {
     /// budget, and otherwise a multipart plan whose part size fits both S3's limits and the
     /// budget
     pub fn prepare(&self, job: UploadJob) -> Result<PreparedUpload> {
-        self.prepare_inner(job, None)
+        self.prepare_inner(job, PlanTerms::default())
     }
 
-    pub(crate) fn prepare_inner(
-        &self,
-        job: UploadJob,
-        forced_part_size: Option<u64>,
-    ) -> Result<PreparedUpload> {
+    pub(crate) fn prepare_inner(&self, job: UploadJob, terms: PlanTerms) -> Result<PreparedUpload> {
         let provider = job.target.provider;
         check_condition(&job.target, &job.overwrite)?;
         let config = &self.inner.config;
@@ -699,7 +721,7 @@ impl Uploader {
         let (method, buffer) = if len <= single_max && pool.fits(len) {
             (UploadMethod::Single, len)
         } else {
-            let plan = match forced_part_size {
+            let plan = match terms.part_size {
                 Some(size) => PartPlan::with_exact_part_size(len, size, provider)?,
                 None => match &job.digest {
                     ContentDigest::None | ContentDigest::Metadata { .. } => {
@@ -726,9 +748,20 @@ impl Uploader {
         };
         let buffers = usize::try_from(pool.buffers_of(buffer)).unwrap_or(usize::MAX);
         let workers = buffers.min(connections.saturating_mul(2)).min(parts).max(1);
+        // a file hashed before it is uploaded is read buffered, so the upload finds the bytes
+        // the hash read in the page cache instead of reading the disk a second time
+        let reads = match method {
+            UploadMethod::Multipart { plan }
+                if !terms.hashed_ahead && job.digest.metadata_key().is_none() =>
+            {
+                job.source.part_reads(config.read_mode, plan.part_size())
+            }
+            UploadMethod::Single | UploadMethod::Multipart { .. } => PartReads::Buffered,
+        };
         Ok(PreparedUpload {
             job,
             method,
+            reads,
             checksum,
             workers,
         })

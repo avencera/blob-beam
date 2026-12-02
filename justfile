@@ -28,7 +28,11 @@ check: fmt clippy test lib-deps
 
 # local throughput harness comparing the reference schedule against P3a's global scheduler
 bench-upload:
-    cargo test --release --test bench_upload -- --ignored --nocapture
+    cargo test --release --test bench_upload -- --ignored --nocapture bench_upload_scheduler_vs_reference
+
+# local read-path run against a sink with a high per-connection cap; knobs in tests/bench_upload.rs
+bench-read-path:
+    cargo test --release --test bench_upload -- --ignored --nocapture --exact bench_read_path
 
 # BLAKE3 hash-ahead throughput of one local file, from disk and from page cache
 bench-hash file:
