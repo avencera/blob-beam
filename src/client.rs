@@ -170,11 +170,13 @@ impl HttpClient {
         current.client.clone()
     }
 
-    /// Skips the peer that sent `response` for new connections when the transport pools
-    /// addresses
-    fn penalize(&self, peer: Option<SocketAddr>) {
-        if let (Resolver::Pool(pool), Some(peer)) = (&self.inner.resolver, peer) {
-            pool.penalize(peer);
+    /// Puts `peer`, which answered a request to `url`, last in new connections to that host
+    /// when the transport pools addresses
+    fn penalize(&self, url: &RedactedUrl, peer: Option<SocketAddr>) {
+        if let (Resolver::Pool(pool), Some(host), Some(peer)) =
+            (&self.inner.resolver, url.expose().host_str(), peer)
+        {
+            pool.penalize(host, peer);
         }
     }
 
@@ -245,7 +247,7 @@ impl HttpClient {
             };
             let status = response.status();
             if status.is_server_error() {
-                self.penalize(response.remote_addr());
+                self.penalize(&url, response.remote_addr());
             }
             if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
                 let Some(location) = response
@@ -358,7 +360,7 @@ impl HttpClient {
         };
         let status = response.status();
         if status.is_server_error() {
-            self.penalize(response.remote_addr());
+            self.penalize(url, response.remote_addr());
         }
         if status.is_redirection() {
             return Err(AttemptError::fatal(eyre!(
@@ -414,7 +416,7 @@ impl HttpClient {
             Ok(Ok(chunk)) => Ok(chunk),
         };
         if result.is_err() {
-            self.penalize(response.inner.remote_addr());
+            self.penalize(&response.url, response.inner.remote_addr());
         }
         result
     }
