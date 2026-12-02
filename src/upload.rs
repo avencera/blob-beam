@@ -299,7 +299,8 @@ impl PreparedUpload {
         self.method
     }
 
-    /// How the file will be read
+    /// How the file is planned to be read; [`UploadReport::read_mode`] says how it was, which
+    /// is buffered when the file could not be reopened for direct reads
     pub fn read_mode(&self) -> ReadMode {
         self.reads.mode()
     }

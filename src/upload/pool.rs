@@ -30,8 +30,10 @@ const UNIT: u64 = 1024;
 /// ask for
 pub(crate) const BUFFER_ALIGN: usize = 4096;
 
+/// Units a `len`-byte buffer is charged: whole pages, which is what a page-aligned buffer
+/// takes, so many small buffers cannot hold more memory than the budget counts
 fn units(len: u64) -> u64 {
-    len.div_ceil(UNIT)
+    len.next_multiple_of(BUFFER_ALIGN as u64) / UNIT
 }
 
 struct Inner {
@@ -229,7 +231,7 @@ impl BufferPool {
         // the caller holds `len` of the budget, so dropping free buffers always makes room
         let budget = self.inner.total_units * UNIT;
         let mut evicted = Vec::new();
-        while free.allocated + len as u64 > budget {
+        while free.allocated + share > budget {
             let Some(index) = (0..free.buffers.len()).max_by_key(|&i| free.buffers[i].capacity)
             else {
                 break;
@@ -238,11 +240,11 @@ impl BufferPool {
             free.allocated -= dropped.capacity as u64;
             evicted.push(dropped);
         }
-        free.allocated += len as u64;
+        free.allocated += share;
         drop(free);
         // unmapping and allocating run outside the lock; allocating only reserves address space
         drop(evicted);
-        Allocation::new(len)
+        Allocation::new(share as usize)
     }
 }
 
@@ -276,7 +278,12 @@ impl PoolBuffer {
     /// Fills the buffer through `read`, which is handed all `len` bytes, possibly
     /// uninitialized, writes from their start and returns how many it wrote; the buffer is then
     /// that long
-    pub(crate) fn fill(
+    ///
+    /// # Safety
+    ///
+    /// When `read` returns `Ok(n)` with `n <= len`, it must have initialized the first `n`
+    /// bytes it was handed: they become readable through [`PoolBuffer::freeze`]
+    pub(crate) unsafe fn fill(
         &mut self,
         read: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<usize>,
     ) -> Result<()> {
@@ -406,17 +413,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_small_buffer_never_borrows_a_large_one() {
-        // 9 KiB: one 8 KiB part and one 1 KiB part at a time
-        let pool = BufferPool::new(9 * 1024);
+    async fn a_small_buffer_never_borrows_a_large_one_and_takes_a_whole_page() {
+        // 12 KiB: one 8 KiB part and one small buffer, charged a whole 4 KiB page, at a time
+        let pool = BufferPool::new(12 * 1024);
+        assert_eq!(BufferPool::units_for(1), 4);
         drop(pool.acquire_capped(8192, None).await.unwrap());
-        // the free 8 KiB buffer is too big for a 1 KiB share, so a 1 KiB one is made instead
+        // the free 8 KiB buffer is too big for a one-page share, so a page is made instead
         let small = pool.acquire_capped(1024, None).await.unwrap();
-        assert_eq!(small.memory.capacity, 1024);
-        // the 8 KiB buffer is still there for the large part, and the pool holds 9 KiB in all
+        assert_eq!(small.memory.capacity, 4096);
+        drop(small);
+        // a small buffer of another size reuses that page rather than adding one
+        let other = pool.acquire_capped(3000, None).await.unwrap();
+        assert_eq!(other.memory.capacity, 4096);
+        // the 8 KiB buffer is still there for the large part, and the pool holds 12 KiB in all
         let large = pool.acquire_capped(8192, None).await.unwrap();
         assert_eq!(large.memory.capacity, 8192);
-        assert_eq!(pool.inner.free.lock().unwrap().allocated, 9 * 1024);
+        assert_eq!(pool.inner.free.lock().unwrap().allocated, 12 * 1024);
     }
 
     #[tokio::test]
@@ -428,22 +440,21 @@ mod tests {
             0,
             "a buffer starts on a direct-read boundary"
         );
-        buffer
-            .fill(|spare| {
-                for byte in &mut spare[..100] {
-                    byte.write(9);
-                }
-                Ok(100)
-            })
-            .unwrap();
-        assert_eq!(buffer.len(), 100);
-        assert!(
+        // SAFETY: the read initializes the 100 bytes it reports
+        unsafe {
             buffer
-                .fill(|spare| Ok(spare.len() + 1))
-                .unwrap_err()
-                .to_string()
-                .contains("claimed")
-        );
+                .fill(|spare| {
+                    for byte in &mut spare[..100] {
+                        byte.write(9);
+                    }
+                    Ok(100)
+                })
+                .unwrap();
+        }
+        assert_eq!(buffer.len(), 100);
+        // SAFETY: a count past the buffer is refused before any byte counts as initialized
+        let claimed = unsafe { buffer.fill(|spare| Ok(spare.len() + 1)) };
+        assert!(claimed.unwrap_err().to_string().contains("claimed"));
         let bytes = buffer.freeze();
         assert_eq!(&bytes[..], &[9; 100][..]);
         drop(bytes);

@@ -243,6 +243,12 @@ async fn large_lane_runs_lpt_capped_by_max_open_uploads_and_oldest_session_first
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn small_puts_keep_their_share_of_connections_while_parts_hold_the_rest() {
+    keep_a_connection_for_small_puts(8).await;
+    // one stream finishes each PUT before the next starts, and the share stays held in between
+    keep_a_connection_for_small_puts(1).await;
+}
+
+async fn keep_a_connection_for_small_puts(small_streams: usize) {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
@@ -275,11 +281,11 @@ async fn small_puts_keep_their_share_of_connections_while_parts_hold_the_rest() 
             .push(job(&path, target(&mock, &name), Overwrite::Always));
     }
 
-    // four connections: while the small lane has a PUT in flight it keeps min(8, 4 / 4) = 1 of
-    // them, so parts hold at most three
+    // four connections: while the small lane has work it keeps min(small_streams, 4 / 4) = 1
+    // of them, so parts hold at most three
     let (uploader, _) = make_uploader(&state, 4, 8 * PART, MIB);
     let options = BulkUploadOptions {
-        small_streams: NonZeroUsize::new(8).unwrap(),
+        small_streams: NonZeroUsize::new(small_streams).unwrap(),
         ..BulkUploadOptions::default()
     };
     let report = uploader.upload_plan(&plan, options).await.unwrap();
@@ -304,7 +310,7 @@ async fn small_puts_keep_their_share_of_connections_while_parts_hold_the_rest() 
         .count();
     assert!(
         parts_before <= 3,
-        "{parts_before} parts went before the last PUT"
+        "{parts_before} parts went before the last PUT with {small_streams} small streams"
     );
 }
 

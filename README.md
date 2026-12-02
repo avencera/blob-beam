@@ -376,17 +376,19 @@ request budget. It is the building block for S3 uploads, and it differs from the
    whose offset or part size is off the alignment, a single `PutObject`, and an object already
    hashed ahead for its metadata digest all read through the page cache instead (the last so the
    upload reads the pages the hash just filled rather than the disk a second time). The report's
-   `read_mode` says which one an upload used. Its device, inode, size,
-   `mtime` and `ctime` are recorded at open and checked again when the upload starts and before
-   the `PutObject` or `CompleteMultipartUpload`; any change fails the upload and nothing is
-   committed.
+   `read_mode` says which one an upload used, and a file that cannot be reopened for direct
+   reads falls back to buffered ones. The file's device, inode, size, `mtime` and `ctime` are
+   recorded at open and checked again when the upload starts and before the `PutObject` or
+   `CompleteMultipartUpload`; any difference fails the upload and nothing is committed. A write
+   that changes none of them (such as one through a shared memory map whose pages were already
+   dirty) goes unseen, so the file must not change until the upload ends.
 3. **Buffers.** Part buffers come from one pool of `--memory` bytes (4 GiB), reused across parts
    and uploads. A buffer goes back to the pool only when the last reference to its bytes drops,
-   so a body still owned by a connection is never overwritten. Buffers are page-aligned and are
-   never zeroed before a read fills them, so a fresh buffer is first touched by the thread that
-   reads into it. Each part is read and
-   checksummed on the blocking pool before it waits for a request slot, so disk reads never hold
-   a connection and reading one part overlaps sending others. Parts of one object run
+   so a body still owned by a connection is never overwritten. Buffers are page-aligned, take
+   and are charged whole 4 KiB pages, and are never zeroed before a read fills them, so a fresh
+   buffer is first touched by the thread that reads into it. Each part is read and checksummed
+   on the blocking pool before it waits for a request slot, so disk reads never hold a
+   connection and reading one part overlaps sending others. Parts of one object run
    concurrently: up to `min(connections, memory / part size)` sending and, memory allowing,
    as many again read ahead.
 4. **Send.** Each part, or the single `PutObject`, carries its CRC-64/NVME as

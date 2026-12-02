@@ -1626,7 +1626,8 @@ async fn run_small_driver(
 ) {
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut channel_open = true;
-    // the reserve follows whether a PUT is in flight, set before every wait below
+    // the reserve is held from before a PUT starts until nothing is in flight and nothing is
+    // queued, so back-to-back PUTs never hand it to the large lane in between
     let mut hold = |busy: bool| {
         if let Some(requests) = &mut requests {
             requests.hold(busy);
@@ -1638,18 +1639,17 @@ async fn run_small_driver(
             break;
         }
         while in_flight.len() < small_streams && channel_open && !signal.is_stopped() {
-            let next = if in_flight.is_empty() {
-                hold(false);
-                tokio::select! {
-                    job = rx.recv() => Some(job),
-                    () = signal.wait_stopped() => None,
+            let next = match rx.try_recv() {
+                Ok(job) => Some(Some(job)),
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::error::TryRecvError::Empty) if in_flight.is_empty() => {
+                    hold(false);
+                    tokio::select! {
+                        job = rx.recv() => Some(job),
+                        () = signal.wait_stopped() => None,
+                    }
                 }
-            } else {
-                match rx.try_recv() {
-                    Ok(job) => Some(Some(job)),
-                    Err(mpsc::error::TryRecvError::Disconnected) => Some(None),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
             };
             match next {
                 None => break,
@@ -1658,6 +1658,7 @@ async fn run_small_driver(
                     break;
                 }
                 Some(Some(ready)) => {
+                    hold(true);
                     spawn_small_job(
                         &mut in_flight,
                         ready,

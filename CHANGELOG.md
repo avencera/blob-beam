@@ -44,7 +44,8 @@ All notable changes to blob-beam are listed here. The format follows
 - While the small lane has a `PutObject` in flight, large parts hold at most
   `connections - min(small_streams, connections / 4)` requests, so small files keep their
   share of connections; the large lane gets them back once the small lane is idle.
-- Part buffers are page-aligned and are not zeroed before a read fills them.
+- Part buffers are page-aligned, are charged to the memory budget in whole 4 KiB pages, and
+  are not zeroed before a read fills them.
 
 - Metadata digests (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`) hash each
   range in 4 MiB chunks on 32 parallel readers instead of one serial read loop, and a split

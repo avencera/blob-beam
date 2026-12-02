@@ -42,7 +42,15 @@ use crate::upload::pool::PoolBuffer;
 const READ_SLICE: usize = 8 << 20;
 
 /// How an upload reads its file; [`crate::upload::UploadConfig::read_mode`] asks for one, and
-/// each prepared upload settles on what its file allows (see the [module docs](self))
+/// each prepared upload settles on what its file allows
+///
+/// Only multipart parts read directly. They read buffered instead on a file system that
+/// reports no direct-I/O alignment (on Linux, `statx` `STATX_DIOALIGN`, which tmpfs, most
+/// network and FUSE file systems and kernels before 6.1 lack), when the range offset or the
+/// part size is off that alignment, when the file cannot be opened for direct reads, and when
+/// the object was hashed ahead for a metadata digest, so the upload reads the pages the hash
+/// just read. `O_DIRECT` and `F_NOCACHE` skip the page cache, so many workers reading one
+/// large file neither contend on its page-cache lock nor fill the cache only to drop it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadMode {
@@ -299,21 +307,24 @@ impl UploadSource {
 
     /// Activates this source (see [`UploadSource::activate`]) to be read as `reads` says; a
     /// direct read goes through a second descriptor on the same file, checked against the
-    /// recorded identity like the first
+    /// recorded identity like the first, and reads fall back to the first descriptor when
+    /// that second one cannot be opened
     pub(crate) fn activate_reads(&self, reads: PartReads) -> Result<ActiveFile> {
         let source = self.activate()?;
         let reads = match reads {
             PartReads::Buffered => ActiveReads::Buffered,
-            PartReads::Direct(align) => {
-                let file = open_direct(source.open_file()?, &source.path).wrap_err_with(|| {
-                    format!("opening {} for direct reads", source.path.display())
-                })?;
-                check_file_unchanged(&file, &source.path, source.identity)?;
-                ActiveReads::Direct {
-                    file: Arc::new(file),
-                    align,
+            PartReads::Direct(align) => match open_direct(source.open_file()?, &source.path) {
+                // no /proc mounted, or a file system that refuses the flag at open: the
+                // checked buffered descriptor reads the same range
+                Err(_) => ActiveReads::Buffered,
+                Ok(file) => {
+                    check_file_unchanged(&file, &source.path, source.identity)?;
+                    ActiveReads::Direct {
+                        file: Arc::new(file),
+                        align,
+                    }
                 }
-            }
+            },
         };
         Ok(ActiveFile { source, reads })
     }
@@ -416,10 +427,13 @@ impl ActiveFile {
                 (file.as_ref(), true)
             }
         };
-        buffer.fill(|spare| {
-            pread_full(file, spare, at, direct)
-                .map_err(|err| eyre!("reading {}: {err}", path.display()))
-        })?;
+        // SAFETY: `pread_full` returns how many bytes `pread` wrote from the start of `spare`
+        unsafe {
+            buffer.fill(|spare| {
+                pread_full(file, spare, at, direct)
+                    .map_err(|err| eyre!("reading {}: {err}", path.display()))
+            })?;
+        }
         if (buffer.len() as u64) < len {
             bail!(
                 "{} shrank during the upload; nothing was committed",
