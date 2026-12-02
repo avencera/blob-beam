@@ -4,16 +4,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use blob_beam::checksum::Crc64Nvme;
 use blob_beam::engine::silent;
-use blob_beam::retry::is_retryable_status;
 use blob_beam::s3proto::ChecksumType;
 use blob_beam::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use blob_beam::source::{Addressing, BucketName, S3Auth, S3Endpoint, S3Key, S3Prefix};
 use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects};
-use blob_beam::transport::{WriteBody, WriteMethod, WriteRequest};
 use blob_beam::upload::{RemoteObjectInfo, S3ObjectTarget, StateDir, UploadConfig, Uploader};
 use blob_beam::{FetchConfig, Fetcher, SourceResolver, Transport, TransportConfig};
 use clap::{Args, ValueEnum};
@@ -136,30 +133,12 @@ impl S3Context {
 
     /// `HeadObject` in checksum mode
     pub async fn head(&self, key: &str) -> Result<Option<RemoteObjectInfo>> {
-        self.uploader.head(&self.target(key)?).await
+        self.uploader.head(&self.target(key)?).await?.into_option()
     }
 
     /// `DeleteObject`, retried on transient failures
     pub async fn delete(&self, key: &str) -> Result<()> {
-        let url = self.target(key)?.url()?;
-        let auth = self.resolver.s3_request_auth();
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            let request = WriteRequest::new(WriteMethod::Delete, &url, &auth, WriteBody::empty());
-            let reason = match self.uploader.transport().send_write(request).await {
-                Ok(response) if response.status.is_success() => return Ok(()),
-                Ok(response) if !is_retryable_status(response.status) => {
-                    bail!("DELETE {key}: HTTP {}", response.status)
-                }
-                Ok(response) => format!("HTTP {}", response.status),
-                Err(err) => format!("{err:?}"),
-            };
-            if attempt >= 6 {
-                bail!("DELETE {key}: {reason} after {attempt} attempts");
-            }
-            tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
-        }
+        self.uploader.delete_object(&self.target(key)?).await
     }
 }
 

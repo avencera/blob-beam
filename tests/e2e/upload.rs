@@ -319,6 +319,7 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
         .head(&target(&mock, "dir/a b.bin"))
         .await
         .unwrap()
+        .into_found()
         .unwrap();
     assert_eq!(info.size, bytes.len() as u64);
     assert_eq!(info.etag.as_str(), stored.etag);
@@ -332,6 +333,8 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
         uploader
             .head(&target(&mock, "missing"))
             .await
+            .unwrap()
+            .into_option()
             .unwrap()
             .is_none()
     );

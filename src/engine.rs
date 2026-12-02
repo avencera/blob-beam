@@ -40,7 +40,7 @@ use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
 use crate::state::{ResumeState, SourceRecord, Validator};
-use crate::transport::{LaneCap, RequestSlot, Transport, TransportConfig};
+use crate::transport::{LaneCap, ObjectReply, RequestSlot, Transport, TransportConfig};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
 use crate::writer::{ChunkWriter, PartFile, Sink};
 
@@ -578,7 +578,15 @@ impl Fetcher {
 
     /// Fetches a whole small object into memory (manifests, checksum lists, listings), with
     /// retries, refusing bodies over `limit` bytes
-    pub async fn fetch_bytes(&self, object: &RemoteObject, limit: usize) -> Result<Bytes> {
+    ///
+    /// A `404` or `403` comes back as [`ObjectReply::Missing`] or [`ObjectReply::Forbidden`],
+    /// neither retried, so the caller picks the policy (say, treat `404` as gone but retry a
+    /// `403`); [`ObjectReply::into_found`] turns both into errors
+    pub async fn fetch_bytes(
+        &self,
+        object: &RemoteObject,
+        limit: usize,
+    ) -> Result<ObjectReply<Bytes>> {
         let headers = HeaderMap::new();
         self.with_retries(&object.url, None, || {
             self.inner.transport.get_bytes(object, &headers, limit)

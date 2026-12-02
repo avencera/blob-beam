@@ -21,8 +21,10 @@
 //!
 //! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and an
 //! uploader can share one ([`Fetcher::with_transport`], [`upload::Uploader::with_transport`]).
-//! Writes go through [`Transport::send_write`], S3 replies parse into the typed values of
-//! [`s3proto`], and [`checksum`] holds CRC-64/NVME
+//! Writes go through [`Transport::send_write`], [`retry::retry`] retries a caller's own
+//! requests with the same backoff, S3 replies parse into the typed values of [`s3proto`], and
+//! [`checksum`] holds CRC-64/NVME. Small reads ([`Fetcher::fetch_bytes`]) and
+//! [`upload::Uploader::head`] answer `404` and `403` as a typed [`transport::ObjectReply`]
 //!
 //! ```no_run
 //! use std::path::PathBuf;

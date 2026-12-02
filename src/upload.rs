@@ -147,7 +147,9 @@ use serde::Serialize;
 use crate::checksum::Crc64Nvme;
 use crate::retry::{GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::s3proto::{ETag, UploadId, VersionId};
-use crate::transport::{HeadReply, Transport, TransportConfig};
+use crate::transport::{
+    ObjectReply, Transport, TransportConfig, WriteBody, WriteMethod, WriteRequest,
+};
 use crate::types::{Blake3Hex, RedactedUrl};
 
 mod digest;
@@ -950,14 +952,19 @@ impl Uploader {
         scheduler::run_plan(self, prepared, options).await
     }
 
-    /// What the store holds at `target` (`HeadObject` in checksum mode), or `None` when there is
-    /// no such object
-    pub async fn head(&self, target: &S3ObjectTarget) -> Result<Option<RemoteObjectInfo>> {
+    /// What the store holds at `target` (`HeadObject` in checksum mode)
+    ///
+    /// A `404` is [`ObjectReply::Missing`]. A `403` is [`ObjectReply::Forbidden`]: S3 answers
+    /// it for a missing key when the caller may not `s3:ListBucket` there, so a caller holding
+    /// a prefix-scoped grant can fall back to listing the exact key. Other statuses, transport
+    /// failures and exhausted retries are errors; [`ObjectReply::into_option`] gives `None` for
+    /// a missing object and an error for a `403`
+    pub async fn head(&self, target: &S3ObjectTarget) -> Result<ObjectReply<RemoteObjectInfo>> {
         let urls = ObjectUrls::new(target)?;
         self.head_at(&urls).await
     }
 
-    async fn head_at(&self, urls: &ObjectUrls) -> Result<Option<RemoteObjectInfo>> {
+    async fn head_at(&self, urls: &ObjectUrls) -> Result<ObjectReply<RemoteObjectInfo>> {
         let notice = |notice: RetryNotice| {
             self.emit(UploadEvent::Retrying {
                 target: urls.object.clone(),
@@ -966,11 +973,54 @@ impl Uploader {
                 reason: format!("HeadObject: {}", notice.reason),
             });
         };
-        match self.head_reply(urls, notice).await? {
-            HeadReply::Found(headers) => RemoteObjectInfo::from_headers(&headers).map(Some),
-            HeadReply::Missing => Ok(None),
-            HeadReply::Forbidden(error) => Err(error),
-        }
+        self.head_reply(urls, notice)
+            .await?
+            .try_map(|headers| RemoteObjectInfo::from_headers(&headers))
+    }
+
+    /// Deletes the object at `target` (`DeleteObject`), retrying transient failures
+    ///
+    /// S3 answers `204` whether or not the key existed, so `Ok` says only that no object is
+    /// left there. A `404 NoSuchKey`, which some S3-compatible stores send for a missing key
+    /// (or for a retry whose earlier attempt deleted it), counts as done too; any other status
+    /// is an error. On a versioned bucket this adds a delete marker
+    ///
+    /// The delete is unconditional, and so is each retry, as in the AWS SDKs: when a first
+    /// attempt deleted the object but its reply was lost, a retry deletes whatever another
+    /// writer put at the key in between, and on a versioned bucket it adds a second delete
+    /// marker
+    pub async fn delete_object(&self, target: &S3ObjectTarget) -> Result<()> {
+        let urls = ObjectUrls::new(target)?;
+        let notice = |notice: RetryNotice| {
+            self.emit(UploadEvent::Retrying {
+                target: urls.object.clone(),
+                attempt: notice.attempt,
+                delay: notice.delay,
+                reason: format!("DeleteObject: {}", notice.reason),
+            });
+        };
+        retry(&self.inner.config.retry, notice, |_| async {
+            let request = WriteRequest::new(
+                WriteMethod::Delete,
+                &urls.object,
+                &urls.auth,
+                WriteBody::empty(),
+            );
+            let response = self.inner.transport.send_write(request).await?;
+            match response.status {
+                status if status.is_success() => Ok(()),
+                http::StatusCode::NOT_FOUND
+                    if response
+                        .s3_error()
+                        .is_some_and(|error| error.code.as_str() == "NoSuchKey") =>
+                {
+                    Ok(())
+                }
+                _ => Err(response.into_error("DeleteObject")),
+            }
+        })
+        .await
+        .map_err(GaveUp::into_report)
     }
 
     /// One checksum-mode `HeadObject` of `urls`, with retries told to `notice`, under the
@@ -979,7 +1029,7 @@ impl Uploader {
         &self,
         urls: &ObjectUrls,
         notice: impl FnMut(RetryNotice),
-    ) -> Result<HeadReply> {
+    ) -> Result<ObjectReply<http::HeaderMap>> {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-checksum-mode",

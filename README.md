@@ -124,9 +124,38 @@ in which case nothing is sent and the outcome is `UploadOutcome::Skipped` (see
 usual choice, sends no `HeadObject` before the upload (only resume recovery may send one).
 
 `Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
-type, version ID, user metadata), or `None`. `Uploader::list_uploads` and
+type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` sends a
+`DeleteObject`, retrying transient failures (unconditionally, as the AWS SDKs do, so a retry
+after a lost reply can delete an object another writer put there meanwhile). `Uploader::list_uploads` and
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
 `StateDir::journaled_uploads` names the ones a local journal will resume.
+
+`Uploader::head` and `Fetcher::fetch_bytes` (a small object read into memory) answer `404` and
+`403` as `ObjectReply::Missing` and `ObjectReply::Forbidden`, each with a `StatusError`, and
+retry neither. This lets a caller treat `404` as gone, retry a `403`, or, under a
+prefix-scoped `s3:ListBucket` grant where S3 answers `403` for a missing key, fall back to
+listing the key. `into_found` turns both into errors, and `into_option` turns `404` into
+`None`. An error from a status that fails the call carries its `StatusError`, except for
+`408`, `429` and `5xx`, which are retried and end as text once retries run out, and redirects,
+which can fail before their status is classified:
+
+```rust
+use blob_beam::transport::{ObjectReply, StatusError};
+
+match uploader.head(&target).await {
+    Ok(ObjectReply::Found(info)) => println!("{} bytes", info.size),
+    Ok(ObjectReply::Missing(_)) => println!("no such object"),
+    Ok(ObjectReply::Forbidden(_)) => println!("denied, or missing under a prefix-scoped grant"),
+    Err(err) => match err.downcast_ref::<StatusError>() {
+        Some(status) => println!("HEAD answered {}", status.status()),
+        None => println!("HEAD failed: {err:#}"),
+    },
+}
+```
+
+`blob_beam::retry::retry` runs any request built on `Transport::send_write` with the same
+backoff as the built-in calls: each attempt returns an `AttemptError` (from
+`WriteResponse::into_error`, say), and `408`, `429`, `5xx` and transport failures are retried.
 
 To upload many objects (including split ranges of large files) through the global scheduler,
 build an `UploadPlan`:
@@ -210,9 +239,10 @@ plan.growing.push(GrowingJob {
 
 | Module | Use |
 |---|---|
-| `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE` |
+| `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE`; `ObjectReply` and `StatusError` |
+| `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`, `Uploader::list_uploads`/`abort_upload` |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
 | `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |

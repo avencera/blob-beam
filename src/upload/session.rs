@@ -31,7 +31,7 @@ use crate::s3proto::{
 };
 use crate::source::Auth;
 use crate::transport::{
-    HeadReply, LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
+    LaneCap, ObjectReply, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
 };
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
 use crate::upload::digest::{PartHash, PartTree, RangeDigest};
@@ -2799,8 +2799,9 @@ impl Session {
             Overwrite::IfMatch(etag) => Some(etag),
         };
         match self.uploader.head_at(&self.urls).await {
-            Ok(info) => info.map(|info| info.etag).as_ref() == expected,
-            Err(_) => true,
+            Ok(ObjectReply::Found(info)) => Some(&info.etag) == expected,
+            Ok(ObjectReply::Missing(_)) => expected.is_none(),
+            Ok(ObjectReply::Forbidden(_)) | Err(_) => true,
         }
     }
 
@@ -2825,8 +2826,13 @@ impl Session {
             reason: reason.clone(),
         });
         let info = match self.uploader.head_at(&self.urls).await {
-            Ok(Some(info)) => info,
-            Ok(None) => return Proof::NotOurs(format!("{reason}; HEAD finds no object")),
+            Ok(ObjectReply::Found(info)) => info,
+            Ok(ObjectReply::Missing(_)) => {
+                return Proof::NotOurs(format!("{reason}; HEAD finds no object"));
+            }
+            Ok(ObjectReply::Forbidden(error)) => {
+                return Proof::Unreadable(format!("{reason}; HEAD failed: {error}"));
+            }
             Err(err) => return Proof::Unreadable(format!("{reason}; HEAD failed: {err:#}")),
         };
         let len = self.shape().len;
@@ -2868,8 +2874,8 @@ impl Session {
             .head_reply(&self.urls, self.retry_notice("HeadObject"))
             .await
         {
-            Ok(HeadReply::Found(headers)) => headers,
-            Ok(HeadReply::Missing | HeadReply::Forbidden(_)) => return None,
+            Ok(ObjectReply::Found(headers)) => headers,
+            Ok(ObjectReply::Missing(_) | ObjectReply::Forbidden(_)) => return None,
             Err(err) => {
                 self.notice(format!(
                     "could not look for a stored copy ({err:#}); uploading"

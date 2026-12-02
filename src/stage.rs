@@ -22,6 +22,7 @@ use crate::bulk::{
 use crate::cloudfront::SignedQuery;
 use crate::engine::{DownloadJob, Fetcher, PARTIAL_SUFFIX, Verification, with_suffix};
 use crate::source::RemoteObject;
+use crate::transport::ObjectReply;
 use crate::types::{Blake3Hex, ExpectedDigest, RedactedUrl, SafeRelPath};
 use crate::workfile::open_locked;
 
@@ -256,6 +257,7 @@ pub async fn pull_stage(
     let sums_bytes = fetcher
         .fetch_bytes(&sums_object, MAX_LIST_BYTES)
         .await
+        .and_then(ObjectReply::into_found)
         .wrap_err_with(|| {
             format!(
                 "no {SUMS} for run {}: it is not sealed yet, or the run name is wrong",
