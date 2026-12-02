@@ -77,7 +77,7 @@ struct Knobs {
 
 impl Knobs {
     fn from_env() -> Self {
-        Self {
+        let knobs = Self {
             vips: env_or("DNS_BENCH_VIPS", 16),
             answer: env_or("DNS_BENCH_ANSWER", 8),
             vip_mbps: env_or("DNS_BENCH_VIP_MBPS", 100.0),
@@ -87,7 +87,34 @@ impl Knobs {
             request_bytes: env_or("DNS_BENCH_REQUEST_BYTES", 8 << 20),
             requests: env_or("DNS_BENCH_REQUESTS", 600),
             repeats: env_or("DNS_BENCH_REPEATS", 3),
+        };
+        for (name, count) in [
+            ("DNS_BENCH_VIPS", knobs.vips),
+            ("DNS_BENCH_ANSWER", knobs.answer),
+            ("DNS_BENCH_CONNECTIONS", knobs.connections),
+            ("DNS_BENCH_REQUEST_BYTES", knobs.request_bytes),
+            ("DNS_BENCH_REQUESTS", knobs.requests),
+            ("DNS_BENCH_REPEATS", knobs.repeats),
+        ] {
+            assert!(count > 0, "{name} must be above zero");
         }
+        for (name, rate) in [
+            ("DNS_BENCH_VIP_MBPS", knobs.vip_mbps),
+            ("DNS_BENCH_SLOW_MBPS", knobs.slow_mbps),
+            ("DNS_BENCH_CONN_MBPS", knobs.conn_mbps),
+        ] {
+            assert!(
+                rate.is_finite() && rate > 0.0,
+                "{name} must be a positive rate"
+            );
+        }
+        assert!(
+            knobs.answer <= knobs.vips,
+            "DNS_BENCH_ANSWER ({}) must not exceed DNS_BENCH_VIPS ({})",
+            knobs.answer,
+            knobs.vips
+        );
+        knobs
     }
 }
 
@@ -182,8 +209,9 @@ async fn serve(
             let vip = shared.lock().unwrap().reserve(slice.len());
             let conn = own.reserve(slice.len());
             tokio::time::sleep_until(vip.max(conn)).await;
-            stream.write_all(slice).await?;
+            // counted first, so a client that has the whole body never sees it uncounted
             sent.fetch_add(slice.len() as u64, Ordering::Relaxed);
+            stream.write_all(slice).await?;
         }
         stream.flush().await?;
     }
@@ -248,7 +276,7 @@ fn percentile(sorted: &[Duration], fraction: f64) -> f64 {
 async fn run_once(knobs: &Knobs, answers: Answers, pool: bool, repeat: usize) -> Run {
     let body = Bytes::from(vec![0u8; knobs.request_bytes]);
     // the throttled VIP sits in the middle of the fixed answer, never first
-    let slow = knobs.answer.min(knobs.vips) / 2;
+    let slow = knobs.answer / 2;
     let vips = join_all((0..knobs.vips).map(|index| {
         let mbps = if index == slow {
             knobs.slow_mbps
@@ -260,7 +288,7 @@ async fn run_once(knobs: &Knobs, answers: Answers, pool: bool, repeat: usize) ->
     .await;
     let upstream = Arc::new(Upstream {
         vips: vips.iter().map(|vip| vip.addr).collect(),
-        answer: knobs.answer.min(knobs.vips),
+        answer: knobs.answer,
         answers,
         lookups: AtomicUsize::new(0),
     });

@@ -4,7 +4,9 @@
 loopback). The mock is a model, not S3: each front end ("VIP") has a 100 MB/s ceiling shared by
 its connections, every connection a 50 MB/s ceiling, and one VIP is throttled to 10 MB/s.
 Settings: 16 VIPs, 8 addresses per answer, 32 connections, 600 requests of 8 MiB per run,
-three interleaved repeats. Latency is per request, from send to last body byte.
+three interleaved repeats. Latency is per request: the time around one `fetch_bytes` call, from
+starting it to the checked body, so a request on a new connection includes its lookup and
+connect.
 
 `rotating`: each lookup answers a random 8 of the 16 VIPs in random order (a resolver that does
 not cache). `fixed`: every lookup answers the same first 8 VIPs in the same order (a caching stub
@@ -48,8 +50,9 @@ What it shows:
 The pool stays off by default. The gain depends on per-VIP ceilings that bind, which this mock
 assumes; on real S3 at 100 Gbps, system resolution reached the uplink and NVMe ceilings
 (`RESULTS-P4.md`, `RESULTS-DOWNLOAD.md`), so there is no measured case yet where it was the
-limit. The pool also keeps an address for up to 5 minutes after it leaves every answer, so after
-a DNS failover new connections still try it first (the connect then falls back to the next
-pooled address after its share of the connect timeout). Turn it on with `--dns-pool` for
+limit. The pool also keeps an address for 5 minutes after it leaves every answer (longer while
+refreshes fail, since only a successful one drops it), so after a DNS failover a new connection
+can still try it first (the connect then falls back to the next pooled address after its share
+of the connect timeout). Turn it on with `--dns-pool` for
 200+ Gbps links, behind caching resolvers, and with `--max-connection-age` for long-lived
 transports.

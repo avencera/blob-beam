@@ -42,8 +42,9 @@ let report = fetcher.download(&job).await?;
 ```
 
 `Fetcher::new` builds its own transport with `TransportConfig::default()`. To set the
-connection budget, stall timeout or HTTP/2, or to share one budget between several engines,
-build a `Transport` and pass it in:
+connection budget, stall timeout, HTTP/2 or
+[host resolution](downloads.md#many-front-ends-the-dns-pool), or to share one budget between
+several engines, build a `Transport` and pass it in:
 
 ```rust
 use std::num::NonZeroUsize;
@@ -54,7 +55,7 @@ use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
 let transport = Transport::new(TransportConfig {
     connections: NonZeroUsize::new(64).unwrap(),
     stall_timeout: Duration::from_secs(30),
-    http2: false,
+    ..TransportConfig::default()
 })?;
 let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
 ```

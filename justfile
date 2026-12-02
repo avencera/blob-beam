@@ -105,4 +105,4 @@ bench-download:
 
 # local multi-VIP run comparing system resolution with the DNS pool; knobs in tests/bench_dns_pool.rs
 bench-dns-pool:
-    cargo test --release --test bench_dns_pool -- --ignored --nocapture --exact bench_dns_pool
+    NO_PROXY="vips.test${NO_PROXY:+,$NO_PROXY}" cargo test --release --test bench_dns_pool -- --ignored --nocapture --exact bench_dns_pool
