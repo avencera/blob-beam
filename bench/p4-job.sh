@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
-# P4 benchmark job for one aws-c6id-24xl Spot machine (a homebased pool job; bench/README.md):
-# mounts the NVMe RAID 0 at /scratch, pulls the two pinned binaries from the run's bin/,
-# writes the release-shaped tree once, then uploads it with spark-pm's put_tree (the
-# reference) and with blob-beam at several settings, each to its own prefix under the run, each
-# from a cold page cache, verifying and deleting each run's objects before the next. Everything
-# under the run is deleted again on any exit. The results are printed at the end as a base64
-# tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.
+# P4 benchmark job for one Spot machine with an NVMe instance store (a homebased pool job of an
+# aws-nvme-* class; bench/README.md): mounts the instance store at /scratch (RAID 0 over
+# several disks), pulls the pinned s3-bench from the run's bin/, writes the release-shaped tree
+# once, then uploads it with blob-beam at several settings, each to its own prefix under the
+# run, each from a cold page cache, verifying and deleting each run's objects before the next.
+# Everything under the run is deleted again on any exit. The results are printed at the end as
+# a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.
 #
-#   bench/p4-job.sh <s3-bench sha256> <spark-pm-ref sha256>
+#   bench/p4-job.sh <s3-bench sha256>
 #
 # Environment (the pool's --env-file, from cloudlease infra/aws-staging/mint.sh):
 #   STAGE_BUCKET STAGE_REGION STAGE_PREFIX STAGE_RUN
 #   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 # Optional:
-#   BENCH_RUNS         runs in order (default: ref bb-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128);
-#                      bb-cN-pM is blob-beam with N connections, M MiB parts and 2*N*M MiB of
-#                      buffers (bb-c48-p64: 6 GiB, the reference's 48 x 128 MiB)
+#   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
+#                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
+#                      N connections, M MiB parts and 2*N*M MiB of buffers (at most half the
+#                      machine's memory); bb-nob3-cN-pM the same without BLAKE3
 #   BENCH_SCALE BENCH_SMALL_FILES BENCH_SPLIT_BYTES  a smaller tree (dry runs)
 #   BENCH_DRY_RUN=1    any directory as SCRATCH and BENCH_S3_ENDPOINT (a local MinIO) allowed
 #   BENCH_S3_ENDPOINT  path-style endpoint, dry runs only
 #   SCRATCH            default /scratch
 #
 # The pool, from `code` (see bench/README.md for the minting and binary upload):
-#   homebased pool create blob-beam-bench --machine-class aws-c6id-24xl --max 1 --slots 1 \
+#   homebased pool create blob-beam-bench --machine-class aws-nvme-NN --max 1 --slots 1 \
 #     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --stall-after 15m \
 #     --env-file ~/.config/cloudlease/stage-blob-beam-bench-1.env
 set -euo pipefail
 
-bb_sha256=${1:?usage: p4-job.sh <s3-bench sha256> <spark-pm-ref sha256>}
-ref_sha256=${2:?usage: p4-job.sh <s3-bench sha256> <spark-pm-ref sha256>}
+bb_sha256=${1:?usage: p4-job.sh <s3-bench sha256>}
 scratch=${SCRATCH:-/scratch}
 dry=${BENCH_DRY_RUN:-0}
-runs=${BENCH_RUNS:-ref bb-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128}
+runs=${BENCH_RUNS:-bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128}
 split_bytes=${BENCH_SPLIT_BYTES:-25769803776}
 region=${STAGE_REGION:-us-east-1}
 root="${STAGE_PREFIX:-staging/}${STAGE_RUN:?STAGE_RUN is required}/"
@@ -49,12 +49,10 @@ if [[ $dry == 1 ]]; then
 	port=${BENCH_S3_ENDPOINT##*:}
 	port=${port%%/*}
 	bin_base="$BENCH_S3_ENDPOINT/$STAGE_BUCKET/${root}bin"
-	ref_endpoint=(--endpoint "$BENCH_S3_ENDPOINT/$STAGE_BUCKET")
 else
 	unset BENCH_S3_ENDPOINT
 	port=443
 	bin_base="https://$STAGE_BUCKET.s3.$region.amazonaws.com/${root}bin"
-	ref_endpoint=()
 fi
 
 # Stripes every NVMe instance-store disk into one RAID 0 array, formats it ext4 and mounts it
@@ -96,7 +94,6 @@ bindir=$work/bin
 tree=$work/tree
 results=$work/results
 bb=$bindir/s3-bench
-ref=$bindir/spark-pm-ref
 
 # whatever happens, nothing of this run stays in the bucket: stop the uploaders, then delete
 # the whole run root (bin/ included). Installed before anything else, so a failed mount or
@@ -140,22 +137,30 @@ if [[ $dry != 1 ]]; then
 			sudo -n bash -c "$(declare -f mount_scratch); mount_scratch $(printf '%q' "$scratch")"
 		fi
 	fi
-	# the benchmark reads from disk: refuse anything but the c6id's striped instance store
+	# the benchmark reads from disk: refuse anything but the instance store, one NVMe disk or a
+	# RAID 0 of all of them, with room for the 166 GB tree
 	source_dev=$(findmnt -no SOURCE --mountpoint "$scratch" || true)
 	size_bytes=$(df --output=size -B1 "$scratch" | tail -n 1 | tr -d ' ')
 	case $source_dev in
-	/dev/md*) ;;
+	/dev/md*)
+		if ! grep -q "$(basename "$(readlink -f "$source_dev")") : active raid0" /proc/mdstat; then
+			echo "$scratch is on $source_dev, which is not an active RAID 0 array" >&2
+			exit 1
+		fi
+		;;
+	/dev/nvme*)
+		if ! lsblk -dno MODEL "$source_dev" | grep -q 'Amazon EC2 NVMe Instance Storage'; then
+			echo "$scratch is on $source_dev, which is not instance storage" >&2
+			exit 1
+		fi
+		;;
 	*)
-		echo "$scratch is not an NVMe RAID 0 mount (source ${source_dev:-none})" >&2
+		echo "$scratch is not on the NVMe instance store (source ${source_dev:-none})" >&2
 		exit 1
 		;;
 	esac
-	if ! grep -q "$(basename "$(readlink -f "$source_dev")") : active raid0" /proc/mdstat; then
-		echo "$scratch is on $source_dev, which is not an active RAID 0 array" >&2
-		exit 1
-	fi
-	if ((size_bytes < 4 * 1000 ** 4)); then
-		echo "$scratch holds $size_bytes bytes, under 4 TB: not the striped instance store of a c6id.24xlarge" >&2
+	if ((size_bytes < 230 * 1000 ** 3)); then
+		echo "$scratch holds $size_bytes bytes, under 230 GB: too small for the tree" >&2
 		exit 1
 	fi
 	log "scratch: $source_dev at $scratch ($((size_bytes / 1000 ** 3)) GB)"
@@ -179,14 +184,7 @@ fetch() {
 	chmod +x "$dest"
 }
 fetch s3-bench "$bb_sha256"
-fetch spark-pm-ref "$ref_sha256"
-log "binaries: s3-bench $bb_sha256, spark-pm-ref $ref_sha256"
-
-# the reference reads its target from RELEASE_*, as `pack aws-run` does
-export RELEASE_STAGE_BUCKET=$STAGE_BUCKET RELEASE_STAGE_REGION=$region \
-	RELEASE_STAGE_PREFIX=${STAGE_PREFIX:-staging/} RELEASE_STAGE_RUN=$STAGE_RUN \
-	RELEASE_AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID RELEASE_AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY \
-	RELEASE_AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
+log "binaries: s3-bench $bb_sha256"
 ulimit -n "$(ulimit -Hn)" || true
 
 {
@@ -202,8 +200,14 @@ ulimit -n "$(ulimit -Hn)" || true
 	echo "memory: $(awk '/MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)"
 	# shellcheck disable=SC1091 # the machine's own file
 	echo "kernel: $(uname -r), $(. /etc/os-release && echo "$PRETTY_NAME")"
-	echo "scratch: $(findmnt -no SOURCE,FSTYPE --target "$scratch")"
+	echo "scratch: $(findmnt -no SOURCE,FSTYPE,SIZE --target "$scratch")"
+	echo "instance store disks:"
+	lsblk -dno NAME,SIZE,MODEL | grep 'Instance Storage' | sed 's/^/  /' || true
+	# the NIC's baseline bandwidth is the instance type's (describe-instance-types)
+	nic=$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+	echo "nic: ${nic:-unknown}, driver $(basename "$(readlink -f "/sys/class/net/$nic/device/driver")")"
 } | tee "$results/machine.txt"
+mem_mib=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
 
 drop_cache() {
 	bg sync
@@ -252,28 +256,28 @@ for label in $runs; do
 	drop_cache
 	log "run $label: start"
 	case $label in
-	ref)
-		cmd=("$ref" --dir "$tree" --name ref --part-bytes "$split_bytes" "${ref_endpoint[@]}")
-		;;
-	bb-c*-p*)
-		conns=${label#bb-c}
-		conns=${conns%%-*}
-		part=${label##*-p}
-		cmd=("$bb" upload --dir "$tree" --prefix "${root}$label/" --label "$label"
-			--connections "$conns" --part-size "${part}MiB" --memory "$((2 * conns * part))MiB"
-			--split-bytes "$split_bytes" --state-dir "$work/state-$label"
-			--out "$results/$label.upload.json")
-		;;
+	bb-nob3-c*-p*) digests=none ;;
+	bb-c*-p*) digests=blake3 ;;
 	*)
 		echo "unknown run $label" >&2
 		exit 2
 		;;
 	esac
+	conns=${label##*-c}
+	conns=${conns%%-*}
+	part=${label##*-p}
+	# buffers of two parts per connection, but never more than half the machine's memory
+	memory=$((2 * conns * part))
+	((memory > mem_mib / 2)) && memory=$((mem_mib / 2))
+	cmd=("$bb" upload --dir "$tree" --prefix "${root}$label/" --label "$label"
+		--connections "$conns" --part-size "${part}MiB" --memory "${memory}MiB"
+		--digests "$digests" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
+		--out "$results/$label.upload.json")
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
 		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
 		log "run $label: uploaded"
 		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
-			--out "$results/$label.verify.json" >/dev/null; then
+			--digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
 			log "run $label: verified $(head -c 400 "$results/$label.verify.json")"
 		else
 			log "run $label: VERIFY FAILED $(head -c 2000 "$results/$label.verify.json" 2>/dev/null)"
@@ -288,8 +292,6 @@ for label in $runs; do
 	log "run $label: $(cat "$results/$label.delete.json")"
 done
 
-# the reference prints its own JSON among the per-file lines; keep it next to the rest
-grep -h '"tool":"spark-pm put_tree"' "$results/ref.log" >"$results/ref.upload.json" 2>/dev/null || true
 # throughput is the manifest's bytes over the uploader's wall time; netsample's TCP byte
 # counts are for the network analysis only
 total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)

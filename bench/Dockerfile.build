@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Builds the P4 benchmark binaries against ubuntu:24.04's glibc, the Spot machines' image, so
+# Builds the P4 benchmark binary against ubuntu:24.04's glibc, the Spot machines' image, so
 # they link only glibc, libm and libgcc_s. `build-binaries.sh` passes the sources as the `src`
 # build context and exports the `export` stage to a local directory
 FROM ubuntu:24.04 AS toolchain
@@ -13,14 +13,12 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-too
 
 FROM toolchain AS build
 ARG JOBS=16
-# the bind is writable so cargo can update spark-pm-ref's lockfile; nothing is kept
-RUN --mount=type=bind,from=src,target=/src,rw \
+RUN --mount=type=bind,from=src,target=/src \
     --mount=type=cache,id=blob-beam-p4-registry,target=/opt/cargo/registry \
     --mount=type=cache,id=blob-beam-p4-target,target=/target \
     cd /src/blob-beam && cargo build --locked --release -j "$JOBS" --target-dir /target --example s3-bench \
-    && cd /src/spark-pm-ref && cargo build --release -j "$JOBS" --target-dir /target \
     && mkdir -p /out \
-    && cp /target/release/examples/s3-bench /target/release/spark-pm-ref /out/ \
+    && cp /target/release/examples/s3-bench /out/ \
     && rustc --version >/out/rustc-version
 
 FROM scratch AS export

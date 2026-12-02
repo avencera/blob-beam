@@ -21,6 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::tree::{ExpectedObject, Manifest};
+use crate::upload::Digests;
 
 /// Where a run's objects go; credentials come from `AWS_ACCESS_KEY_ID`,
 /// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` only
@@ -175,6 +176,10 @@ pub struct VerifyArgs {
     /// Requests at once
     #[arg(long, default_value_t = 64)]
     pub concurrency: usize,
+    /// The digests the upload attached; with `none`, every sampled HEAD must carry the
+    /// manifest's CRC-64/NVME instead of `blake3` and `whole-blake3`
+    #[arg(long, value_enum, default_value_t = Digests::Blake3)]
+    pub digests: Digests,
     /// Where the JSON result goes (stdout too)
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -203,7 +208,10 @@ pub struct VerifyReport {
     pub heads: usize,
     /// Split parts among them (every one is checked)
     pub split_parts_checked: usize,
-    /// HEADs whose `blake3` (and on parts `whole-blake3`, `whole-parts`) matched
+    /// The digests checked
+    pub digests: Digests,
+    /// HEADs whose metadata matched: `whole-parts`, plus `blake3` and on parts `whole-blake3`
+    /// unless the digests are `none`
     pub metadata_ok: usize,
     /// HEADs whose stored CRC-64/NVME matched the bytes written
     pub crc_ok: usize,
@@ -221,8 +229,25 @@ struct HeadCheck {
     crc: Option<Result<(), String>>,
 }
 
-/// Compares HEAD `info` with `expected`
-fn check_head(expected: &ExpectedObject, info: &RemoteObjectInfo) -> HeadCheck {
+/// What `verify` compares of a HEAD
+struct Seen<'a> {
+    size: u64,
+    crc64nvme: Option<Crc64Nvme>,
+    metadata: &'a BTreeMap<String, String>,
+}
+
+impl<'a> From<&'a RemoteObjectInfo> for Seen<'a> {
+    fn from(info: &'a RemoteObjectInfo) -> Self {
+        Self {
+            size: info.size,
+            crc64nvme: info.crc64nvme,
+            metadata: &info.metadata,
+        }
+    }
+}
+
+/// Compares what a HEAD showed with `expected`
+fn check_head(expected: &ExpectedObject, info: Seen<'_>, digests: Digests) -> HeadCheck {
     let mut metadata = Vec::new();
     let key = &expected.key;
     if info.size != expected.size {
@@ -232,18 +257,20 @@ fn check_head(expected: &ExpectedObject, info: &RemoteObjectInfo) -> HeadCheck {
         ));
     }
     let meta = |name: &str| info.metadata.get(name).map(String::as_str);
-    if meta("blake3") != Some(expected.blake3.as_str()) {
-        metadata.push(format!(
-            "{key}: blake3 {:?} != {}",
-            meta("blake3"),
-            expected.blake3
-        ));
+    let (blake3, whole_blake3) = match digests {
+        Digests::Blake3 => (
+            Some(expected.blake3.as_str()),
+            expected.whole_blake3.as_deref(),
+        ),
+        Digests::None => (None, None),
+    };
+    if meta("blake3") != blake3 {
+        metadata.push(format!("{key}: blake3 {:?} != {blake3:?}", meta("blake3")));
     }
-    if meta("whole-blake3") != expected.whole_blake3.as_deref() {
+    if meta("whole-blake3") != whole_blake3 {
         metadata.push(format!(
-            "{key}: whole-blake3 {:?} != {:?}",
-            meta("whole-blake3"),
-            expected.whole_blake3
+            "{key}: whole-blake3 {:?} != {whole_blake3:?}",
+            meta("whole-blake3")
         ));
     }
     let parts = expected.whole_parts.map(|parts| parts.to_string());
@@ -252,6 +279,10 @@ fn check_head(expected: &ExpectedObject, info: &RemoteObjectInfo) -> HeadCheck {
             "{key}: whole-parts {:?} != {parts:?}",
             meta("whole-parts")
         ));
+    }
+    // without BLAKE3 the CRC is the only content check, so it must be there
+    if digests == Digests::None && info.crc64nvme.is_none() {
+        metadata.push(format!("{key}: no CRC-64/NVME stored"));
     }
     let crc = info.crc64nvme.map(|crc| {
         if Some(crc) == Crc64Nvme::from_base64(&expected.crc64nvme).ok() {
@@ -292,6 +323,7 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
         .collect();
     let mut report = VerifyReport {
         prefix: prefix.clone(),
+        digests: args.digests,
         expected: expected.len(),
         listed: listed.len(),
         expected_bytes: manifest.total_bytes,
@@ -340,7 +372,7 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
                 .await
                 .wrap_err_with(|| format!("HEAD {key}"))?;
             Ok::<_, eyre::Report>(match info {
-                Some(info) => check_head(object, &info),
+                Some(info) => check_head(object, Seen::from(&info), args.digests),
                 None => HeadCheck {
                     metadata: vec![format!("{}: HEAD found nothing", object.key)],
                     crc: None,
@@ -414,4 +446,59 @@ pub async fn delete(args: &DeleteArgs) -> Result<DeleteReport> {
         deleted,
         remaining,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part() -> ExpectedObject {
+        ExpectedObject {
+            key: "big.part-0001".to_string(),
+            size: 4,
+            blake3: "b3".to_string(),
+            crc64nvme: Crc64Nvme::of(b"abcd").to_base64(),
+            whole_blake3: Some("whole".to_string()),
+            whole_parts: Some(3),
+        }
+    }
+
+    fn problems(crc: Option<Crc64Nvme>, metadata: &[(&str, &str)], digests: Digests) -> usize {
+        let metadata: BTreeMap<String, String> = metadata
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let seen = Seen {
+            size: 4,
+            crc64nvme: crc,
+            metadata: &metadata,
+        };
+        let check = check_head(&part(), seen, digests);
+        check.metadata.len() + usize::from(matches!(check.crc, Some(Err(_))))
+    }
+
+    #[test]
+    fn digests_decide_what_a_head_must_carry() {
+        let crc = Some(Crc64Nvme::of(b"abcd"));
+        let staged = [
+            ("blake3", "b3"),
+            ("whole-blake3", "whole"),
+            ("whole-parts", "3"),
+        ];
+        assert_eq!(problems(crc, &staged, Digests::Blake3), 0);
+        // a BLAKE3 run needs its metadata digests, a CRC alone is not enough
+        assert_eq!(problems(crc, &[("whole-parts", "3")], Digests::Blake3), 2);
+        // a no-BLAKE3 run must carry no BLAKE3, and its CRC must be there and right
+        assert_eq!(problems(crc, &[("whole-parts", "3")], Digests::None), 0);
+        assert_eq!(problems(None, &[("whole-parts", "3")], Digests::None), 1);
+        assert_eq!(
+            problems(
+                Some(Crc64Nvme::of(b"abce")),
+                &[("whole-parts", "3")],
+                Digests::None
+            ),
+            1
+        );
+        assert_eq!(problems(crc, &staged, Digests::None), 2);
+    }
 }

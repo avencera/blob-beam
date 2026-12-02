@@ -3,7 +3,9 @@
 //! A file over `--split-bytes` becomes `<name>.part-NNNN` objects of that size, each with its
 //! own `blake3` (hash-ahead, `ContentDigest::Metadata`), the file's `whole-blake3`
 //! (`WholeFileDigestMode::Metadata`) and `whole-parts` (static metadata); any other file is one
-//! object with `blake3`, as spark-pm's `put` writes them
+//! object with `blake3`, as spark-pm's `put` writes them. With `--digests none` there is no
+//! BLAKE3 at all (no hash-ahead, no `blake3` or `whole-blake3`): S3's full-object CRC-64/NVME is
+//! the only integrity check, which measures the transfer alone
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,12 +20,23 @@ use blob_beam::upload::{
     UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode, walk_tree,
 };
 use blob_beam::{Transport, TransportConfig};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use eyre::{Result, bail, ensure};
 use serde::Serialize;
 
 use crate::remote::S3Args;
 use crate::stats::StreamStats;
+
+/// Which digests a run attaches
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Digests {
+    /// `blake3` on every object, `whole-blake3` on split parts (spark-pm's staged format)
+    #[default]
+    Blake3,
+    /// No BLAKE3; S3's CRC-64/NVME only
+    None,
+}
 
 /// `upload` arguments
 #[derive(Args, Debug)]
@@ -57,7 +70,10 @@ pub struct UploadArgs {
     /// Multipart uploads open at once
     #[arg(long, default_value_t = 16)]
     pub max_open_uploads: usize,
-    /// Bytes hashed ahead of the upload queue for metadata digests
+    /// Digests to attach
+    #[arg(long, value_enum, default_value_t = Digests::Blake3)]
+    pub digests: Digests,
+    /// Bytes hashed ahead of the upload queue for metadata digests (0 with `--digests none`)
     #[arg(long, default_value = "4GiB")]
     pub hash_ahead: ByteSize,
     /// Where multipart journals go
@@ -82,6 +98,7 @@ pub struct Settings {
     small_streams: usize,
     max_open_uploads: usize,
     hash_ahead: u64,
+    digests: Digests,
     checksum: String,
     drop_page_cache: bool,
     max_retries: u32,
@@ -128,7 +145,10 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
     let prefix = args.s3.prefix()?;
     let resolver = args.s3.resolver()?;
     let bucket: BucketName = args.s3.bucket.parse()?;
-    let blake3 = ContentDigest::metadata("blake3")?;
+    let digest = match args.digests {
+        Digests::Blake3 => ContentDigest::metadata("blake3")?,
+        Digests::None => ContentDigest::None,
+    };
     let target = |key: String| -> Result<S3ObjectTarget> {
         Ok(S3ObjectTarget::new(
             resolver.s3_endpoint.clone(),
@@ -148,7 +168,7 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
                 target: target(base)?,
                 metadata: ObjectMetadata::new(),
                 overwrite: Overwrite::Always,
-                digest: blake3.clone(),
+                digest: digest.clone(),
             });
             continue;
         }
@@ -171,13 +191,15 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
                 target: target(format!("{base}.part-{index:04}"))?,
                 metadata: metadata.clone(),
                 overwrite: Overwrite::Always,
-                digest: blake3.clone(),
+                digest: digest.clone(),
             });
         }
-        plan.whole_files.push(WholeFileDigest {
-            jobs,
-            mode: WholeFileDigestMode::metadata("whole-blake3")?,
-        });
+        if args.digests == Digests::Blake3 {
+            plan.whole_files.push(WholeFileDigest {
+                jobs,
+                mode: WholeFileDigestMode::metadata("whole-blake3")?,
+            });
+        }
     }
     Ok((plan, files.len()))
 }
@@ -186,6 +208,10 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
 pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let (plan, files) = plan(args)?;
     let total_bytes: u64 = plan.jobs.iter().map(|job| job.source.len()).sum();
+    let hash_ahead = match args.digests {
+        Digests::Blake3 => args.hash_ahead.0,
+        Digests::None => 0,
+    };
     let config = UploadConfig {
         budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
         single_put_max: SinglePutMax::new(args.single_put_max.0)?,
@@ -199,7 +225,8 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         split_bytes: args.split_bytes.0,
         small_streams: args.small_streams,
         max_open_uploads: args.max_open_uploads,
-        hash_ahead: args.hash_ahead.0,
+        hash_ahead,
+        digests: args.digests,
         checksum: match config.checksum {
             Some(mode) => format!("{mode:?}"),
             None => "provider default".to_string(),
@@ -232,7 +259,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let options = BulkUploadOptions {
         max_open_uploads: args.max_open_uploads.try_into()?,
         small_streams: args.small_streams.try_into()?,
-        hash_ahead_bytes: args.hash_ahead.0,
+        hash_ahead_bytes: hash_ahead,
         progress_interval: None,
     };
 
