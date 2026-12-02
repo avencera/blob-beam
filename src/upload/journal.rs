@@ -35,7 +35,7 @@ use crate::upload::limits::{ChecksumMode, Overwrite, PartPlan, PayloadSigning, P
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
 use crate::upload::target::S3ObjectTarget;
 use crate::upload::{PreparedUpload, UploadJob};
-use crate::workfile::open_locked;
+use crate::workfile::{LockedFile, open_locked};
 
 /// The journal format version
 const JOURNAL_VERSION: u32 = 1;
@@ -482,7 +482,7 @@ fn read_record(path: &Path) -> Loaded {
 pub(crate) struct Journal {
     path: PathBuf,
     lock_path: PathBuf,
-    lock: Arc<File>,
+    lock: Arc<LockedFile>,
 }
 
 impl Journal {

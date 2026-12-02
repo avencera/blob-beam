@@ -27,6 +27,14 @@ All notable changes to blob-beam are listed here. The format follows
   for `IfChecksumDiffers`, which sends no condition. `BulkUploadReport::has_unsettled` and
   `WholeFileDigestReport::blake3` count skipped objects as settled.
 
+### Fixed
+
+- A download, or a resumed upload of the same file, no longer fails with "is locked by
+  another blob-beam download" (or "upload") right after an earlier one in the same process
+  gave up or finished, when another thread happened to spawn a child process meanwhile. The
+  child shared the lock until it started its program; working-file and upload-journal locks
+  are now released explicitly when blob-beam lets go of them.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

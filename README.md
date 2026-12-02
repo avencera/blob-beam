@@ -244,7 +244,8 @@ fn main() -> blob_beam::cli::Result<()> {
    non-blocking exclusive `flock` before the resume state is read or the file resized. A second
    download of the same destination, in this process or another, fails at once with "locked".
    The lock lasts until the file is renamed into place or the download gives up, and any write
-   still in flight lands first.
+   still in flight lands first. It is then released explicitly, so a child process the program
+   started meanwhile never keeps it.
 3. **Plan.** Ranges are used only when bytes from separate requests can be checked against each
    other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
    digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
@@ -442,7 +443,8 @@ length still finds its old upload), and readable only by its owner.
 
 - **Lock.** A `.lock` file beside the journal is locked for the whole run, so a second
   `put` of the same file to the same key fails at once with "locked by another blob-beam
-  upload".
+  upload". It is released explicitly when the run ends, so a child process the program
+  started meanwhile never keeps it.
 - **What it binds.** The journal records the destination, the source's identity (device,
   inode, size, `mtime`, `ctime`) and range, the part layout, the checksum mode, payload
   signing, `--blake3`, a hash of the user metadata, the overwrite condition, the write marker,
