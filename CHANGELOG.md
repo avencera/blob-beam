@@ -13,12 +13,13 @@ All notable changes to blob-beam are listed here. The format follows
 - A resumed download checked against a BLAKE3 no longer trusts the chunk hashes in its resume
   state. 0.3.0 merged the saved hashes of finished chunks without reading them, so a byte
   changed in `<dest>.blob-beam.part` between runs passed the check and was renamed onto the
-  destination. A resumed download now reads every finished chunk back from disk and hashes it
-  again before fetching the rest; a chunk that no longer matches its saved hash is fetched
-  again, and a chunk with no saved hash (a version 2 state) is judged by the file's BLAKE3,
-  which fails closed and removes the part file and its state. Fresh ranged downloads still
-  hash their chunks in memory with no extra read, and SHA-256 checks, which always read the
-  file back, are unchanged.
+  destination. A resumed BLAKE3 download whose chunks are subtrees of the file's tree now
+  reads every finished chunk back from disk and hashes it again before fetching the rest; a
+  chunk that no longer matches its saved hash is fetched again, and a chunk with no saved hash
+  (a version 2 state) is judged by the file's BLAKE3, which fails closed and removes the part
+  file and its state. Fresh downloads with such chunks still hash them in memory with no extra
+  read. Other digest-checked downloads (SHA-256, a whole-body response, or a joined file whose
+  parts are not whole chunks) read the whole file back, as before.
 
 ## [0.3.0] - 2026-12-02
 
