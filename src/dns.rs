@@ -22,12 +22,12 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 
 /// The shortest time an answer is used before the host is looked up again, whatever its TTL
@@ -43,6 +43,13 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How much longer a round of lookups waits for the rest once one has answered
 const LOOKUP_GRACE: Duration = Duration::from_millis(250);
+
+/// System lookups running at once at most: each takes a thread until `getaddrinfo` returns,
+/// even after its round has timed out
+const MAX_SYSTEM_LOOKUPS: usize = 64;
+
+static SYSTEM_LOOKUPS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_SYSTEM_LOOKUPS)));
 
 /// Hosts the pool keeps at most; past it, hosts unused for the retain time leave, then the
 /// least recently used, except hosts with a lookup running or connections waiting on one
@@ -76,7 +83,8 @@ pub trait HostLookup: Send + Sync {
 /// [`DnsPoolConfig::refresh`]
 ///
 /// The thread is not one of Tokio's blocking pool, whose threads a runtime waits for when it
-/// shuts down, so a stalled lookup behind a background refresh never holds up process exit
+/// shuts down, so a stalled lookup behind a background refresh never holds up process exit.
+/// At most 64 run at once across the process; a lookup past that waits for one to return
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemLookup;
 
@@ -84,10 +92,17 @@ impl HostLookup for SystemLookup {
     fn lookup(&self, host: &str) -> LookupFuture {
         let host = host.to_string();
         Box::pin(async move {
+            let slot = SYSTEM_LOOKUPS
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| io::Error::other("the system lookup limit closed"))?;
             let (send, answer) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("blob-beam-dns".to_string())
                 .spawn(move || {
+                    // held until getaddrinfo returns, not just until the round gives up
+                    let _slot = slot;
                     let addrs = (host.as_str(), 0)
                         .to_socket_addrs()
                         .map(Iterator::collect::<Vec<_>>);
@@ -279,7 +294,8 @@ impl AddrPool {
         if !hosts.contains_key(host) && hosts.len() >= MAX_HOSTS {
             let retain = self.inner.config.retain;
             hosts.retain(|_, addrs| !addrs.idle() || now.duration_since(addrs.last_used) <= retain);
-            if hosts.len() >= MAX_HOSTS
+            // busy hosts can push the map past the limit, so it may take several to get back
+            while hosts.len() >= MAX_HOSTS
                 && let Some(idle) = hosts
                     .iter()
                     .filter(|(_, addrs)| addrs.idle())
@@ -514,10 +530,10 @@ impl HostAddrs {
     }
 
     /// Up to [`ATTEMPT_ADDRS`] addresses of one family for the connection on `turn`, and
-    /// whether any is usable: the usable ones in ring order from the turn, one from the latest
-    /// answer when the rotation picked none (a usable one, else a cooling one: after a failover
-    /// the pool still holds addresses DNS no longer lists, which may be down), then cooling
-    /// ones in ring order as a last resort
+    /// whether any is usable: the usable ones in ring order from the turn, then the cooling
+    /// ones in ring order as a last resort, with the last slot going to an address from the
+    /// latest answer when none was picked (a usable one, else a cooling one: after a failover
+    /// the pool still holds addresses DNS no longer lists, which may be down)
     fn family(&self, v6: bool, turn: usize, now: Instant) -> (Vec<SocketAddr>, bool) {
         let (live, cooling): (Vec<&Entry>, Vec<&Entry>) = self
             .entries
@@ -525,6 +541,8 @@ impl HostAddrs {
             .filter(|entry| entry.addr.is_ipv6() == v6)
             .partition(|entry| entry.live(now));
         let mut picked = rotated(&live, turn);
+        picked.extend(rotated(&cooling, turn));
+        picked.truncate(ATTEMPT_ADDRS);
         let latest = |entry: &&Entry| entry.seen_in == self.answers;
         if !picked.iter().any(latest) {
             let usable: Vec<&Entry> = live.iter().copied().filter(latest).collect();
@@ -539,16 +557,6 @@ impl HostAddrs {
                 }
                 picked.push(fresh);
             }
-        }
-        let rest: Vec<&Entry> = cooling
-            .into_iter()
-            .filter(|entry| picked.iter().all(|other| other.addr != entry.addr))
-            .collect();
-        for entry in rotated(&rest, turn) {
-            if picked.len() == ATTEMPT_ADDRS {
-                break;
-            }
-            picked.push(entry);
         }
         let addrs = picked.into_iter().map(|entry| entry.addr).collect();
         (addrs, !live.is_empty())
@@ -734,6 +742,16 @@ mod tests {
         // with every address cooling, new connections still go round all of them
         for last in 1..=3 {
             addrs.penalize(v4(last), later + Duration::from_secs(30));
+        }
+        let mut cooling = heads(&mut addrs, later, 3);
+        cooling.sort();
+        assert_eq!(cooling, [v4(1), v4(2), v4(3)]);
+        // and when the latest answer lists only one of them, that one stays in every attempt
+        // without taking the lead every time
+        addrs.merge(&answer(&[v4(3)], None), later, &config(32));
+        addrs.penalize(v4(3), later + Duration::from_secs(30));
+        for _ in 0..3 {
+            assert!(addrs.pick(later).contains(&v4(3)));
         }
         let mut cooling = heads(&mut addrs, later, 3);
         cooling.sort();
@@ -982,6 +1000,22 @@ mod tests {
         kept.sort();
         assert_eq!(kept, ["host-0.example", "host-1.example", "new.example"]);
         drop(waiting);
+
+        // hosts busy all at once push the map past the limit; once they are idle, the next new
+        // host brings it back down, even with every host used within the retain time
+        let waiting: Vec<_> = (0..MAX_HOSTS + 4)
+            .map(|index| {
+                let host = format!("busy-{index}.example");
+                let mut hosts = pool.hosts();
+                pool.host_entry(&mut hosts, &host, Instant::now())
+                    .gate
+                    .clone()
+            })
+            .collect();
+        assert_eq!(pool.hosts().len(), MAX_HOSTS + 4);
+        drop(waiting);
+        pool.addrs_for("after.example".to_string()).await.unwrap();
+        assert_eq!(pool.hosts().len(), MAX_HOSTS);
     }
 
     /// Answers each lookup with the next of `sets`, after `delay`
