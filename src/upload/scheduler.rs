@@ -53,8 +53,10 @@
 //! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
 //! their buffer and read) acquire only `Transport`. The skip check of
 //! [`crate::upload::Overwrite::IfChecksumDiffers`] sends its `Head` before the session reads
-//! anything, then reads a multipart source's parts through `BufferPool` → `spawn_blocking`,
-//! each read holding one buffer and releasing it before the next is awaited. No holder of `Transport` waits on anything
+//! anything, then reads a multipart source's parts as its upload would, through `large_cap` →
+//! `BufferPool` → `spawn_blocking`: several at once, as the cores and the pool allow, each
+//! holding its buffer only until that part is checksummed and hashed, and none taking
+//! `large_requests` or `Transport`. No holder of `Transport` waits on anything
 //! else, a holder of `large_requests` waits only on `Transport`, no holder of `BufferPool`
 //! waits on `large_cap` or `hash_budget`, and changing the `large_requests` cap acquires
 //! nothing, so circular wait is impossible. `Transport` admits waiters in order, and each
@@ -660,7 +662,7 @@ pub(super) async fn run_single(
         }
         UploadMethod::Multipart { plan } => {
             on_private_queue(prepared.workers(), &signal, |open_seq, queue| {
-                run_multipart(init, plan, open_seq, queue, signal.clone())
+                run_multipart(init, plan, open_seq, queue, None, signal.clone())
             })
             .await
         }
@@ -881,6 +883,7 @@ pub(super) async fn run_plan(
             results: results.clone(),
             max_open: options.max_open_uploads.get(),
             pending_hash: pending_large_hash.clone(),
+            large_cap: lane.as_ref().and_then(|lane| lane.buffers.clone()),
         };
         top_tasks.spawn(async move {
             driver.run(large_rx).await;
@@ -1472,6 +1475,8 @@ struct LargeDriver {
     results: Arc<Mutex<Vec<Option<SessionOutput>>>>,
     max_open: usize,
     pending_hash: Arc<PendingHashLarge>,
+    /// The large lane's buffer cap, which a session's skip-check reads take like its parts
+    large_cap: Option<Arc<Semaphore>>,
 }
 
 impl LargeDriver {
@@ -1609,6 +1614,7 @@ impl LargeDriver {
                     plan,
                     open_seq,
                     queue.clone(),
+                    self.large_cap.clone(),
                     signal.clone(),
                 ))
             }

@@ -769,6 +769,7 @@ pub(super) async fn run_multipart(
     plan: PartPlan,
     open_seq: u64,
     queue: Arc<LargePartQueue>,
+    large_cap: Option<Arc<Semaphore>>,
     signal: Arc<FailureSignal>,
 ) -> Result<SessionRun> {
     let started = Instant::now();
@@ -904,7 +905,7 @@ pub(super) async fn run_multipart(
                     file_hashes: Vec::new(),
                 })
             }),
-            None => session.scan(&plan, &signal).await,
+            None => session.scan(&plan, large_cap.as_ref(), &signal).await,
         };
         match scan {
             Ok(None) => {
@@ -2918,10 +2919,15 @@ impl Session {
 
     /// Reads every part of `plan` once for the source's full-object CRC-64/NVME and, in the
     /// same pass, the BLAKE3 hashes the upload reports: parts are read as the upload reads them
-    /// (pool buffers, the planned [`ReadMode`]), as many at once as the memory budget and the
-    /// cores allow, and checksummed and hashed on the blocking pool. `None` once `signal` stops
-    /// the run
-    async fn scan(&self, plan: &PartPlan, signal: &FailureSignal) -> Result<Option<Scan>> {
+    /// (pool buffers within `large_cap`, the planned [`ReadMode`]), as many at once as the
+    /// memory budget and the cores allow, and checksummed and hashed on the blocking pool. `None`
+    /// once `signal` stops the run
+    async fn scan(
+        &self,
+        plan: &PartPlan,
+        large_cap: Option<&Arc<Semaphore>>,
+        signal: &FailureSignal,
+    ) -> Result<Option<Scan>> {
         self.comparing();
         let pool = &self.uploader.inner.pool;
         let buffers = pool.buffers_of(self.origin.buffer_len(plan.part_size()));
@@ -2942,7 +2948,9 @@ impl Session {
                 // SHA-256 of a signed payload is not
                 digests.checksummed = true;
                 digests.signed = false;
-                let chunk = self.read_with(spec.offset, spec.len, digests, None).await?;
+                let chunk = self
+                    .read_with(spec.offset, spec.len, digests, large_cap)
+                    .await?;
                 Ok::<_, eyre::Report>(Some(ScannedPart {
                     crc: chunk
                         .crc

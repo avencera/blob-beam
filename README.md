@@ -570,17 +570,20 @@ objects over a slow link. Each object takes one more request first, and the defa
    fails. The file has not been read yet, except by the hash a `--blake3-meta` digest
    (`ContentDigest::Metadata`) needs whatever the HEAD finds, which runs first.
 3. **Compare** otherwise. When a `--blake3-meta` hash ran first, it took the CRC-64/NVME in
-   the same pass, so nothing is read again. Otherwise (a `comparing` line on stderr) the file
-   is read once, the way the upload would read it (pool buffers, direct reads for multipart
-   parts where the filesystem allows), and checksummed with CRC-64/NVME on the blocking pool,
-   with the BLAKE3 report of `--blake3` (and a whole-file `WholeFileDigestMode::Report`)
-   hashed in the same pass. The file's identity is checked again afterwards.
+   the same pass, so nothing is read again, unless the range is in a whole-file
+   `WholeFileDigestMode::Report` group, whose file-relative hashes that pass does not keep.
+   Otherwise (a `comparing` line on stderr) the file is read once, the way the upload would
+   read it (pool buffers, direct reads for multipart parts where the filesystem allows), and
+   checksummed with CRC-64/NVME on the blocking pool, with the BLAKE3 report of `--blake3`
+   (and a whole-file `WholeFileDigestMode::Report`) hashed in the same pass. The file's
+   identity is checked again afterwards.
 4. **Skip** when the CRCs match: no `PutObject`, `CreateMultipartUpload` or `UploadPart`, and
    the outcome is `skipped` (`already stored` in text output) with the stored ETag, CRC and
    version ID, plus the BLAKE3 from that read. A whole-file BLAKE3 over split ranges stays
    exact when some ranges were skipped and others uploaded.
-5. **Upload** when they differ. A single `PutObject` sends the buffer it just compared, so the
-   file is still read once; a multipart upload reads its parts again.
+5. **Upload** when they differ. A single `PutObject` that compared its own read sends the
+   buffer it just compared, so the file is still read once; a multipart upload, or an upload
+   whose CRC came from the `--blake3-meta` hash, reads the file again to send it.
 
 The comparison works with `--checksum none` too: the CRC is computed only to compare, and the
 upload that follows sends none. Whether the next run can skip the object it writes depends on

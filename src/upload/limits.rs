@@ -190,7 +190,9 @@ pub enum Overwrite {
     /// stored object has beyond this upload's metadata are not compared. With a
     /// [`crate::upload::ContentDigest::Metadata`] digest, the source is hashed before the
     /// `HEAD` (the metadata needs it whatever the `HEAD` finds), and that pass takes the CRC
-    /// too, so the comparison reads nothing more.
+    /// too, so the comparison reads nothing more, unless a whole-file
+    /// [`crate::upload::WholeFileDigestMode::Report`] needs file-relative hashes it did not
+    /// keep.
     ///
     /// The check is independent of [`ChecksumMode`]: with [`ChecksumMode::None`] the CRC is
     /// computed only for the comparison, and an upload then sends none, so a later check of the
