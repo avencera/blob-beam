@@ -283,9 +283,10 @@ CloudFront staging"), from `code`:
    ```
 
    For the download plan, the same pool with `--deadline 40m --spend-cap 2.00` and
-   `--kill-after 30m -- env BENCH_PLAN=p4-download BENCH_BUDGET_SECS=1500`. It takes about
-   15 minutes of machine (about $0.80 at $3.21/h, plus boot and the idle limit) and about
-   $0.07 of requests, about $1.00 to $1.50 in all, with the spend cap well under the $3 limit.
+   `--kill-after 30m -- env BENCH_PLAN=p4-download BENCH_BUDGET_SECS=1500`. Its first run
+   took 19 minutes of machine (a 16-minute job plus boot and release, about $0.82 at the
+   $2.61/h Spot price) and about $0.17 of requests, about $1.00 in all
+   ([RESULTS-DOWNLOAD.md](RESULTS-DOWNLOAD.md#real-s3-at-100-gbps)).
 
    The job's log holds the results, but a pool machine may stop serving it once the job
    ends, and the idle limit releases the machine minutes later, taking the log with it. So
