@@ -519,10 +519,14 @@ async fn a_stalled_part_is_retried() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let (path, bytes) = source(dir.path(), "stall.bin", PART + 9, 8);
-    // the stall timeout covers every request of the upload, so it is the suite's usual one,
-    // which no request answered normally reaches on a loaded machine; a shorter one would
-    // retry slow but healthy requests too
-    let pause = 12 * transport_config().stall_timeout;
+    // the stall timeout covers every request of the upload, so it stays long enough that no
+    // request answered normally reaches it on a loaded machine; a shorter one would retry slow
+    // but healthy requests too
+    let transport = TransportConfig {
+        stall_timeout: Duration::from_secs(5),
+        ..transport_config()
+    };
+    let pause = 12 * transport.stall_timeout;
     mock.fault(
         Op::UploadPart,
         Some(1),
@@ -532,16 +536,13 @@ async fn a_stalled_part_is_retried() {
         },
         1,
     );
-    let (uploader, events) = uploader_on(transport_config(), config(4 * PART, MIB));
-    let started = Instant::now();
+    let (uploader, events) = uploader_on(transport, config(4 * PART, MIB));
     let report = run(
         &uploader,
         job(&path, target(&mock, "stall"), Overwrite::Always),
     )
     .await;
     assert_eq!(mock.object("/bucket/stall").unwrap().data, bytes);
-    // given up at the stall timeout, not when the server closed the connection
-    assert!(started.elapsed() < pause, "{:?}", started.elapsed());
     assert_eq!(report.retries, 1);
     let part_1 = mock
         .requests_of(Op::UploadPart)

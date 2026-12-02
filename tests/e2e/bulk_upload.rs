@@ -27,13 +27,10 @@ use crate::write::{REGION, credentials};
 /// Power-of-two part size that 5 MiB rounds up to for BLAKE3 reports
 const POW2_PART: u64 = 8 * MIB;
 
-/// `connections` requests with a stall timeout no deliberate hold reaches: these tests hold
-/// requests in the mock until others arrive, which can take seconds on a loaded machine, and a
-/// held request retried as a stall would change what the test observes
-fn held_transport(connections: usize) -> TransportConfig {
+/// The suite's transport with `connections` requests
+fn with_connections(connections: usize) -> TransportConfig {
     TransportConfig {
         connections: NonZeroUsize::new(connections).unwrap(),
-        stall_timeout: Duration::from_secs(120),
         ..transport_config()
     }
 }
@@ -46,7 +43,7 @@ fn make_uploader(
 ) -> (Uploader, Arc<Mutex<Vec<UploadEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let transport = held_transport(connections);
+    let transport = with_connections(connections);
     let cfg = config_in(StateDir::new(state).unwrap(), memory, single_put_max);
     let uploader = Uploader::with_transport(
         Transport::new(transport).unwrap(),
@@ -54,6 +51,16 @@ fn make_uploader(
         Arc::new(move |event| sink.lock().unwrap().push(event.clone())),
     );
     (uploader, events)
+}
+
+/// Waits until the `PutObject` `uploader` has on the wire gets its reply; a fatal reply stops
+/// the plan in the same step that takes the PUT off the wire, with nothing to wait for in
+/// between, so once this returns the stop is raised before any reply released afterwards can
+/// reach a session
+async fn put_replied(uploader: &Uploader) {
+    while uploader.counters().active_puts > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -300,26 +307,10 @@ async fn large_lane_runs_lpt_capped_by_max_open_uploads_and_oldest_session_first
             .all(|k| *k == "/bucket/s4"),
         "parts of s4 were interleaved with a younger session's: {part_keys:?}"
     );
-    // verify max_open_uploads = 2 was never exceeded: at every point in the request log,
-    // Creates minus Completes <= 2
-    let mut open_now = 0usize;
-    let mut max_open = 0usize;
-    for req in mock.requests() {
-        match req.op {
-            Some(Op::CreateMultipartUpload) => {
-                open_now += 1;
-                max_open = max_open.max(open_now);
-            }
-            Some(Op::CompleteMultipartUpload) => {
-                open_now -= 1;
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        max_open <= 2,
-        "max open uploads {max_open} exceeded cap of 2"
-    );
+    // max_open_uploads = 2 was never exceeded; the server's own count, since the request log
+    // records a held Create or Complete when it arrives, not when it takes effect
+    let peak = mock.peak_open_uploads();
+    assert!(peak <= 2, "max open uploads {peak} exceeded cap of 2");
     assert_eq!(mock.open_uploads(), 0);
 }
 
@@ -336,21 +327,24 @@ async fn keep_a_connection_for_small_puts(small_streams: usize) {
     let state = dir.path().join("state");
 
     // six parts, the first three to reach the store held there until a fourth arrives, and 32
-    // PUTs of 20 ms each. Parts reach the wire in whatever order their reads finish, so the
-    // holds go by arrival, not part number. With three parts held, a fourth goes only once the
-    // small lane is idle and has given its connection back, so the held parts keep theirs for
-    // as long as the PUTs take, however slow the machine is
+    // PUTs of 20 ms each, the first held until those three parts arrive. Parts reach the wire
+    // in whatever order their reads finish, so the holds go by arrival, not part number. With
+    // three parts held, a fourth goes only once the small lane is idle and has given its
+    // connection back, so the held parts keep theirs for as long as the PUTs take, however slow
+    // the machine is, and every PUT goes while they hold the rest
     let mut plan = UploadPlan::default();
     let (big_path, big_bytes) = source(dir.path(), "big.bin", 6 * PART, 400);
     plan.jobs
         .push(job(&big_path, target(&mock, "big"), Overwrite::Always));
+    let first_parts = Arc::new(Semaphore::new(0));
     let fourth_part = Arc::new(Semaphore::new(0));
     let first_parts_gate = Arc::new(Semaphore::new(0));
+    let first_put_gate = Arc::new(Semaphore::new(0));
     mock.fault(
         Op::UploadPart,
         None,
         Fault::WaitThen {
-            arrived: None,
+            arrived: Some(first_parts.clone()),
             gate: first_parts_gate.clone(),
             then: None,
         },
@@ -366,16 +360,24 @@ async fn keep_a_connection_for_small_puts(small_streams: usize) {
         },
         1,
     );
-    let driver = tokio::spawn(async move {
-        let _ = fourth_part.acquire().await;
-        first_parts_gate.add_permits(1);
-    });
+    let put_delay = || Fault::DelayResponse(Duration::from_millis(20));
     mock.fault(
         Op::PutObject,
         None,
-        Fault::DelayResponse(Duration::from_millis(20)),
-        32,
+        Fault::WaitThen {
+            arrived: None,
+            gate: first_put_gate.clone(),
+            then: Some(Box::new(put_delay())),
+        },
+        1,
     );
+    mock.fault(Op::PutObject, None, put_delay(), 31);
+    let driver = tokio::spawn(async move {
+        let _ = first_parts.acquire_many(3).await;
+        first_put_gate.add_permits(1);
+        let _ = fourth_part.acquire().await;
+        first_parts_gate.add_permits(1);
+    });
     let mut small_expected = Vec::new();
     for i in 0..32 {
         let name = format!("small-{i:02}.bin");
@@ -392,10 +394,11 @@ async fn keep_a_connection_for_small_puts(small_streams: usize) {
         small_streams: NonZeroUsize::new(small_streams).unwrap(),
         ..BulkUploadOptions::default()
     };
-    // a large lane never given the fourth connection back would leave the first parts held
+    // a small lane without its connection would leave the first PUT, and a large lane never
+    // given the fourth connection back the first parts, held
     let report = tokio::time::timeout(DEADLOCK_GUARD, uploader.upload_plan(&plan, options))
         .await
-        .expect("the fourth part never went once the small lane drained")
+        .expect("the first PUT or the fourth part never went")
         .unwrap();
     driver.await.unwrap();
     assert_eq!(mock.object("/bucket/big").unwrap().data, big_bytes);
@@ -789,9 +792,11 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
         growing: Vec::new(),
     };
 
+    let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     // release the 403 gate only once `keep` has stored part 1 AND part 3 is held on the wire,
     // then release parts 3 & 4 so in-flight requests drain cleanly
     let mock_state = mock.state.clone();
+    let watched = uploader.clone();
     let driver = tokio::spawn(async move {
         let _ = part3_arrived.acquire().await;
         let _ = fail_arrived.acquire().await;
@@ -808,12 +813,10 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
             tokio::task::yield_now().await;
         }
         fail_gate.add_permits(1);
-        // let the 403 reply trigger stop before releasing the held in-flight parts to drain
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // the 403 stops the plan before the held in-flight parts release to drain
+        put_replied(&watched).await;
         part3_gate.add_permits(2);
     });
-
-    let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let options = BulkUploadOptions {
         max_open_uploads: NonZeroUsize::new(1).unwrap(),
         small_streams: NonZeroUsize::new(1).unwrap(),
@@ -934,7 +937,9 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         growing: Vec::new(),
     };
 
+    let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let mock_state = mock.state.clone();
+    let watched = uploader.clone();
     let driver = tokio::spawn(async move {
         let _ = part2_arrived.acquire().await;
         let _ = fail_arrived.acquire().await;
@@ -951,11 +956,10 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
             tokio::task::yield_now().await;
         }
         fail_gate.add_permits(1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // the 403 stops the plan before the held in-flight parts release to drain
+        put_replied(&watched).await;
         part2_gate.add_permits(2);
     });
-
-    let (uploader, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
     let options = BulkUploadOptions {
         max_open_uploads: NonZeroUsize::new(2).unwrap(),
         small_streams: NonZeroUsize::new(1).unwrap(),
@@ -1447,7 +1451,21 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
         1,
     );
 
+    // use 8 MiB part size so the resumed run with WholeFileDigestMode::Report matches Binding
+    let (uploader1, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
+    let mut cfg1 = config_in(StateDir::new(&state).unwrap(), 4 * POW2_PART, MIB);
+    cfg1.budget = blob_beam::upload::UploadBudget::new(
+        4 * POW2_PART,
+        blob_beam::upload::PartSize::new(POW2_PART).unwrap(),
+    )
+    .unwrap();
+    let uploader1 = Uploader::with_transport(
+        uploader1.transport().clone(),
+        cfg1.clone(),
+        Arc::new(|_| {}),
+    );
     let mock_state = mock.state.clone();
+    let watched = uploader1.clone();
     let driver = tokio::spawn(async move {
         let _ = part2_arrived.acquire().await;
         let _ = fail_arrived.acquire().await;
@@ -1464,23 +1482,10 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
             tokio::task::yield_now().await;
         }
         fail_gate.add_permits(1);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // the 403 stops the plan before the held part releases
+        put_replied(&watched).await;
         part2_gate.add_permits(1);
     });
-
-    // use 8 MiB part size so the resumed run with WholeFileDigestMode::Report matches Binding
-    let (uploader1, _) = make_uploader(&state, 4, 4 * POW2_PART, MIB);
-    let mut cfg1 = config_in(StateDir::new(&state).unwrap(), 4 * POW2_PART, MIB);
-    cfg1.budget = blob_beam::upload::UploadBudget::new(
-        4 * POW2_PART,
-        blob_beam::upload::PartSize::new(POW2_PART).unwrap(),
-    )
-    .unwrap();
-    let uploader1 = Uploader::with_transport(
-        uploader1.transport().clone(),
-        cfg1.clone(),
-        Arc::new(|_| {}),
-    );
     let plan1 = UploadPlan {
         jobs: vec![
             UploadJob {
@@ -1532,7 +1537,7 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
     });
 
     let uploader2 = Uploader::with_transport(
-        Transport::new(held_transport(4)).unwrap(),
+        Transport::new(with_connections(4)).unwrap(),
         cfg1,
         Arc::new(|_| {}),
     );

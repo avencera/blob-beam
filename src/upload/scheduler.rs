@@ -1855,31 +1855,42 @@ fn build_whole_file_reports(
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+
     use super::*;
 
-    #[tokio::test]
-    async fn workers_pop_the_oldest_open_session_first_whatever_was_queued_first() {
+    /// The part `queue` hands a worker now; every pop here has a part or the close ready, so
+    /// one that would wait fails the test instead of hanging it
+    fn pop_now<T>(queue: &LargePartQueue<T>, signal: &FailureSignal) -> Option<T> {
+        queue
+            .pop(signal)
+            .now_or_never()
+            .expect("the pop would have waited")
+    }
+
+    #[test]
+    fn workers_pop_the_oldest_open_session_first_whatever_was_queued_first() {
         let queue: LargePartQueue<&str> = LargePartQueue::new();
         let signal = FailureSignal::new();
         let oldest = queue.register_session();
         let younger = queue.register_session();
         // the younger session queues first, as when the older one is slower to create
         queue.enqueue_parts(younger, vec!["younger-1", "younger-2"]);
-        assert_eq!(queue.pop(&signal).await, Some("younger-1"));
+        assert_eq!(pop_now(&queue, &signal), Some("younger-1"));
         queue.enqueue_parts(oldest, vec!["oldest-1", "oldest-2"]);
-        assert_eq!(queue.pop(&signal).await, Some("oldest-1"));
-        assert_eq!(queue.pop(&signal).await, Some("oldest-2"));
+        assert_eq!(pop_now(&queue, &signal), Some("oldest-1"));
+        assert_eq!(pop_now(&queue, &signal), Some("oldest-2"));
         // a session opened later never goes ahead of an older one with parts left
         let newest = queue.register_session();
         queue.enqueue_parts(newest, vec!["newest-1"]);
-        assert_eq!(queue.pop(&signal).await, Some("younger-2"));
-        assert_eq!(queue.pop(&signal).await, Some("newest-1"));
+        assert_eq!(pop_now(&queue, &signal), Some("younger-2"));
+        assert_eq!(pop_now(&queue, &signal), Some("newest-1"));
 
         // cancelled parts are never popped, and a closed queue ends its workers
         queue.enqueue_parts(oldest, vec!["cancelled"]);
         assert_eq!(queue.cancel_pending(oldest), 1);
         queue.close();
-        assert_eq!(queue.pop(&signal).await, None);
+        assert_eq!(pop_now(&queue, &signal), None);
     }
 
     #[test]

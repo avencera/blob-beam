@@ -395,9 +395,14 @@ async fn a_fifo_is_refused_without_blocking() {
     // SAFETY: mkfifo reads a valid NUL-terminated path
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     let (_progress, follow) = watch::channel(GrowingLen::Committed(0));
-    // no writer ever opens the FIFO, so a blocking open would never return
-    let error = tokio::task::spawn_blocking(move || GrowingFile::open(&fifo, follow).unwrap_err());
-    let error = tokio::time::timeout(DEADLOCK_GUARD, error)
+    // no writer ever opens the FIFO, so a blocking open would never return; it runs on its own
+    // thread, since the runtime waits for its blocking pool on shutdown and a stuck open there
+    // would hang the test instead of failing it
+    let (sender, opened) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(GrowingFile::open(&fifo, follow).unwrap_err());
+    });
+    let error = tokio::time::timeout(DEADLOCK_GUARD, opened)
         .await
         .expect("opening a FIFO did not block")
         .unwrap();

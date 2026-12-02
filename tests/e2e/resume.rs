@@ -128,6 +128,9 @@ async fn interrupt(
         while file.try_lock().is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // let go explicitly, as blob-beam does: a child process another test forks meanwhile
+        // would keep a lock only closing the file releases, and fail the next run's lock
+        file.unlock().unwrap();
     }
 }
 

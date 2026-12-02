@@ -32,11 +32,13 @@ pub fn data(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A small request budget and a short stall timeout
+/// A small request budget and a stall timeout no request reaches, so a test that holds requests
+/// in a mock, or a slow but healthy request on a loaded machine, is never retried as a stall;
+/// tests of stall handling set their own short timeout
 pub fn transport_config() -> TransportConfig {
     TransportConfig {
         connections: NonZeroUsize::new(8).unwrap(),
-        stall_timeout: Duration::from_secs(5),
+        stall_timeout: 2 * DEADLOCK_GUARD,
         http2: false,
     }
 }
