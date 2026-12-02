@@ -6,6 +6,16 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Prebuilt `blob-beam` binaries on each GitHub release, for x86_64 and arm64 Linux (glibc 2.28
+  or newer) and Apple silicon and Intel macOS, each archive with a `.sha256`.
+- `install.sh`, which installs a release binary in one line:
+  `curl -fsSL https://github.com/avencera/blob-beam/releases/latest/download/install.sh | bash`.
+  It picks the archive for the system, checks its SHA-256, and installs to `~/.local/bin`
+  (`--version`, `--install-dir`, or `BLOB_BEAM_VERSION` and `BLOB_BEAM_INSTALL_DIR`).
+- `cargo binstall blob-beam` installs the same binaries.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

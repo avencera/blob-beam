@@ -95,6 +95,17 @@ package *args:
     }"
     consumer all "{ path = \"$package\", features = [\"http2\"] }" "$fetcher"
 
+# the release archive for one target, as the Package workflow builds and checks it, in
+# dist/; Linux targets need zig and cargo-zigbuild
+dist target:
+    scripts/dist.sh {{target}} dist
+    scripts/check-dist.sh dist {{target}}
+
+# install.sh's checks: ShellCheck, and its tests against fake releases under sh and bash
+test-install:
+    shellcheck install.sh scripts/*.sh
+    scripts/test-install.sh
+
 # the docs.rs build, with every rustdoc warning an error
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
