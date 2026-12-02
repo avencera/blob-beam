@@ -59,9 +59,10 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
 - **Fresh prefixes**: each run's prefix is emptied before it starts, so no object an earlier
   attempt left can count as uploaded.
 - **Verification** after every run: one `ListObjectsV2` of the run's prefix must hold exactly
-  the manifest's keys and sizes, and `HeadObject` on every split part, every object over
-  64 MiB and every 40th other object must show the manifest's `whole-parts`, and on BLAKE3 runs
-  its `blake3` and `whole-blake3`. When S3 reports a CRC-64/NVME for an object, it must equal
+  the manifest's keys and sizes, and `HeadObject` on every object (the job passes
+  `--sample-every 1`; `verify` alone checks every split part, every object over 64 MiB and
+  every 40th other one) must show the manifest's `whole-parts`, and on BLAKE3 runs its
+  `blake3` and `whole-blake3`. When S3 reports a CRC-64/NVME for an object, it must equal
   the CRC of the bytes written; on the no-BLAKE3 run every sampled object must have one.
 
 ## Build
