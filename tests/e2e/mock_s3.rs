@@ -1,6 +1,7 @@
 //! An in-process S3 for upload tests: path-style `PutObject`, the multipart verbs,
-//! `ListMultipartUploads` and `HeadObject` over HTTP/1.1, with SigV4 and CRC-64/NVME checked from what arrives on the
-//! wire, in-memory objects, a request log and request-body fault hooks
+//! `ListMultipartUploads`, `HeadObject`, `GetObject` and `DeleteObject` over HTTP/1.1, with
+//! SigV4 and CRC-64/NVME checked from what arrives on the wire, in-memory objects, a request
+//! log and request-body fault hooks
 //!
 //! It enforces the header and element set pinned in `blob_beam::upload` (see its "Wire
 //! protocol" docs), refusing anything outside it with `400`: checksum headers only where AWS
@@ -38,6 +39,8 @@ pub enum Op {
     ListMultipartUploads,
     ListObjectsV2,
     HeadObject,
+    GetObject,
+    DeleteObject,
 }
 
 /// What to do to a matching request instead of serving it normally
@@ -406,6 +409,8 @@ fn op_of(method: &str, query: &HashMap<String, String>) -> Option<Op> {
         "GET" if has("uploadId") => Op::ListParts,
         "GET" if has("uploads") => Op::ListMultipartUploads,
         "GET" if query.get("list-type").map(String::as_str) == Some("2") => Op::ListObjectsV2,
+        "GET" => Op::GetObject,
+        "DELETE" => Op::DeleteObject,
         "HEAD" => Op::HeadObject,
         _ => return None,
     })
@@ -854,7 +859,9 @@ fn contract(
         | Op::AbortMultipartUpload
         | Op::ListMultipartUploads
         | Op::ListObjectsV2
-        | Op::HeadObject => {
+        | Op::HeadObject
+        | Op::GetObject
+        | Op::DeleteObject => {
             if conditional || metadata {
                 return bad("no conditions or metadata here");
             }
@@ -1087,6 +1094,17 @@ fn route(
             Some(_) => Reply::new(204, Bytes::new()),
             None => Reply::error(404, "NoSuchUpload", "no such upload"),
         },
+        Op::GetObject => match state.objects.get(path) {
+            None => Reply::error(404, "NoSuchKey", "The specified key does not exist."),
+            Some(object) => {
+                Reply::new(200, object.data.clone()).header("ETag", object.etag.clone())
+            }
+        },
+        // as on S3, a missing key is deleted too
+        Op::DeleteObject => {
+            state.objects.remove(path);
+            Reply::new(204, Bytes::new())
+        }
         Op::HeadObject => match state.objects.get(path) {
             None => Reply::new(404, Bytes::new()),
             Some(object) => {

@@ -28,14 +28,16 @@ pub enum AttemptError {
 }
 
 impl AttemptError {
-    pub(crate) fn transient(reason: impl Into<String>) -> Self {
+    /// A transient failure with no `Retry-After`
+    pub fn transient(reason: impl Into<String>) -> Self {
         Self::Transient {
             reason: reason.into(),
             retry_after: None,
         }
     }
 
-    pub(crate) fn fatal(report: impl Into<eyre::Report>) -> Self {
+    /// A failure retrying cannot fix
+    pub fn fatal(report: impl Into<eyre::Report>) -> Self {
         Self::Fatal(report.into())
     }
 
@@ -58,7 +60,7 @@ impl From<std::io::Error> for AttemptError {
 
 /// Why [`retry`] stopped without a value
 #[derive(Debug)]
-pub(crate) enum GaveUp {
+pub enum GaveUp {
     /// An attempt failed in a way retrying cannot fix
     Fatal(eyre::Report),
     /// Every attempt failed transiently; the last one's reason, with the attempt count
@@ -67,22 +69,28 @@ pub(crate) enum GaveUp {
 
 impl GaveUp {
     /// The error, whichever way the retries ended
-    pub(crate) fn into_report(self) -> eyre::Report {
+    pub fn into_report(self) -> eyre::Report {
         match self {
             Self::Fatal(report) | Self::Exhausted(report) => report,
         }
     }
 }
 
+impl From<GaveUp> for eyre::Report {
+    fn from(gave_up: GaveUp) -> Self {
+        gave_up.into_report()
+    }
+}
+
 /// A retry about to happen, for the caller's events and counters
 #[derive(Debug)]
-pub(crate) struct RetryNotice {
+pub struct RetryNotice {
     /// The retry number, 1-based
-    pub(crate) attempt: u32,
+    pub attempt: u32,
     /// The wait before it
-    pub(crate) delay: Duration,
+    pub delay: Duration,
     /// Why the last attempt failed
-    pub(crate) reason: String,
+    pub reason: String,
 }
 
 /// Runs `attempt` (given its 0-based index) until it succeeds, fails fatally, or fails
@@ -91,7 +99,29 @@ pub(crate) struct RetryNotice {
 /// The index lets an attempt tell a first try from a retry, which a write needs: a retried
 /// conditional write that meets its own earlier, unacknowledged result is ambiguous, not a
 /// conflict
-pub(crate) async fn retry<T, F, Fut>(
+///
+/// ```no_run
+/// use blob_beam::retry::{AttemptError, RetryPolicy, retry};
+/// use blob_beam::transport::{WriteBody, WriteMethod, WriteRequest};
+/// # async fn example(
+/// #     transport: &blob_beam::Transport,
+/// #     url: &blob_beam::RedactedUrl,
+/// #     auth: &blob_beam::source::Auth,
+/// # ) -> eyre::Result<()> {
+/// retry(&RetryPolicy::default(), |_| {}, |_| async {
+///     let request = WriteRequest::new(WriteMethod::Delete, url, auth, WriteBody::empty());
+///     let response = transport.send_write(request).await?;
+///     if response.status.is_success() {
+///         Ok(())
+///     } else {
+///         Err(response.into_error("DeleteObject"))
+///     }
+/// })
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn retry<T, F, Fut>(
     policy: &RetryPolicy,
     mut notify: impl FnMut(RetryNotice),
     mut attempt: F,

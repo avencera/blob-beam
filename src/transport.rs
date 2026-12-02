@@ -15,26 +15,147 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, eyre};
+use http::header::RETRY_AFTER;
 use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::client::{HttpClient, failure, status_error};
-use crate::retry::{AttemptError, is_retryable_status};
+use crate::client::{HttpClient, failure, read_status_error, status_error};
+use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::s3proto::{S3Error, S3Reply};
 use crate::sigv4::PayloadHash;
 use crate::source::{Auth, RemoteObject};
 use crate::types::{RedactedUrl, Sha256Hex};
 
-/// What one `HEAD` found
+/// An HTTP status that ended a request, with a message naming the redacted URL, any S3/GCS
+/// error code and the bucket's region when S3 sends it
+///
+/// A fatal status from a read, [`crate::upload::Uploader::head`],
+/// [`crate::upload::Uploader::delete_object`] or [`WriteResponse::into_error`] carries this
+/// inside its [`eyre::Report`], so `report.downcast_ref::<StatusError>()` gives the status
+/// without matching on its text
+#[derive(Clone, Debug)]
+pub struct StatusError {
+    status: StatusCode,
+    url: RedactedUrl,
+    message: String,
+    retry_after: Option<Duration>,
+}
+
+impl StatusError {
+    /// Builds the error for `status` from the response headers and an already filtered error
+    /// `detail`
+    pub(crate) fn new(
+        status: StatusCode,
+        url: &RedactedUrl,
+        headers: &HeaderMap,
+        detail: Option<String>,
+        context: &str,
+        now: SystemTime,
+    ) -> Self {
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        let retry_after =
+            header(RETRY_AFTER.as_str()).and_then(|value| parse_retry_after(value, now));
+        let mut message = format!("{context}: {url} returned {status}");
+        if let Some(detail) = detail {
+            message.push_str(&format!(" ({detail})"));
+        }
+        if let Some(region) = header("x-amz-bucket-region") {
+            message.push_str(&format!(
+                "; the bucket is in region {region}, pass --region {region}"
+            ));
+        }
+        Self {
+            status,
+            url: url.clone(),
+            message,
+            retry_after,
+        }
+    }
+
+    /// The status the server answered
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The URL the request went to, redacted
+    pub fn url(&self) -> &RedactedUrl {
+        &self.url
+    }
+}
+
+impl fmt::Display for StatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StatusError {}
+
+impl From<StatusError> for AttemptError {
+    /// `408`, `429` and `5xx` are transient (with any `Retry-After`), the rest fatal
+    fn from(error: StatusError) -> Self {
+        if is_retryable_status(error.status) {
+            Self::Transient {
+                reason: error.message,
+                retry_after: error.retry_after,
+            }
+        } else {
+            Self::Fatal(error.into())
+        }
+    }
+}
+
+/// What a read of one object found: the object, or one of the two statuses a caller often
+/// handles instead of failing on
+///
+/// Any other status, a transport failure and running out of retries are the `Err` of the call
+/// that returns this
 #[derive(Debug)]
-pub(crate) enum HeadReply {
-    /// A `2xx`, with its headers
-    Found(HeaderMap),
+pub enum ObjectReply<T> {
+    /// A `2xx`, with what it carried
+    Found(T),
     /// `404`
-    Missing,
-    /// `403`, which S3 also answers for a missing key when the caller may not `s3:ListBucket`,
-    /// so it does not show whether the object exists; the report says what the store answered
-    Forbidden(eyre::Report),
+    Missing(StatusError),
+    /// `403`: denied, or, when the caller may not `s3:ListBucket` (say, a grant scoped to a
+    /// prefix), S3's answer for a missing key, so it does not show whether the object exists
+    Forbidden(StatusError),
+}
+
+impl<T> ObjectReply<T> {
+    /// The found value, with `404` and `403` as errors
+    pub fn into_found(self) -> Result<T> {
+        match self {
+            Self::Found(value) => Ok(value),
+            Self::Missing(error) | Self::Forbidden(error) => Err(error.into()),
+        }
+    }
+
+    /// The found value, `None` for `404`, and `403` as an error
+    pub fn into_option(self) -> Result<Option<T>> {
+        match self {
+            Self::Found(value) => Ok(Some(value)),
+            Self::Missing(_) => Ok(None),
+            Self::Forbidden(error) => Err(error.into()),
+        }
+    }
+
+    /// Applies `f` to the found value
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> ObjectReply<U> {
+        match self {
+            Self::Found(value) => ObjectReply::Found(f(value)),
+            Self::Missing(error) => ObjectReply::Missing(error),
+            Self::Forbidden(error) => ObjectReply::Forbidden(error),
+        }
+    }
+
+    /// Applies the fallible `f` to the found value
+    pub fn try_map<U>(self, f: impl FnOnce(T) -> Result<U>) -> Result<ObjectReply<U>> {
+        Ok(match self {
+            Self::Found(value) => ObjectReply::Found(f(value)?),
+            Self::Missing(error) => ObjectReply::Missing(error),
+            Self::Forbidden(error) => ObjectReply::Forbidden(error),
+        })
+    }
 }
 
 /// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
@@ -109,21 +230,31 @@ impl Transport {
             .map_err(|_| eyre!("request budget closed"))
     }
 
-    /// One `GET` of a small whole body (a listing, a manifest) under a budget permit; anything
-    /// but `200` is classified as the read path does
+    /// One `GET` of a small whole body (a listing, a manifest) under a budget permit: the body
+    /// on `200`, [`ObjectReply::Missing`] for `404`, [`ObjectReply::Forbidden`] for `403`, and
+    /// any other status classified as the read path does
     pub(crate) async fn get_bytes(
         &self,
         object: &RemoteObject,
         headers: &HeaderMap,
         limit: usize,
-    ) -> Result<Bytes, AttemptError> {
+    ) -> Result<ObjectReply<Bytes>, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         let client = self.client();
         let response = client.send(Method::GET, object, headers).await?;
-        if response.status() != StatusCode::OK {
-            return Err(status_error(client, response, "GET").await);
+        match response.status() {
+            StatusCode::OK => client
+                .read_body(response, limit)
+                .await
+                .map(ObjectReply::Found),
+            StatusCode::NOT_FOUND => Ok(ObjectReply::Missing(
+                read_status_error(client, response, "GET").await,
+            )),
+            StatusCode::FORBIDDEN => Ok(ObjectReply::Forbidden(
+                read_status_error(client, response, "GET").await,
+            )),
+            _ => Err(status_error(client, response, "GET").await),
         }
-        client.read_body(response, limit).await
     }
 
     /// One `GET` of a small S3 body under a budget permit: the body on `200`, and the S3 error
@@ -168,24 +299,27 @@ impl Transport {
         }
     }
 
-    /// One `HEAD` under a budget permit: the headers for any `2xx`, [`HeadReply::Missing`] for
-    /// `404`, [`HeadReply::Forbidden`] for `403`, and any other status classified as the read
-    /// path does
+    /// One `HEAD` under a budget permit: the headers for any `2xx`, [`ObjectReply::Missing`]
+    /// for `404`, [`ObjectReply::Forbidden`] for `403`, and any other status classified as the
+    /// read path does
     pub(crate) async fn head(
         &self,
         object: &RemoteObject,
         headers: &HeaderMap,
-    ) -> Result<HeadReply, AttemptError> {
+    ) -> Result<ObjectReply<HeaderMap>, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         let client = self.client();
         let response = client.send(Method::HEAD, object, headers).await?;
         match response.status() {
-            StatusCode::NOT_FOUND => Ok(HeadReply::Missing),
-            StatusCode::FORBIDDEN => Ok(HeadReply::Forbidden(
-                // a 403 is never transient, so this is the fatal report the read path gives
-                status_error(client, response, "HEAD").await.into_report(1),
+            StatusCode::NOT_FOUND => Ok(ObjectReply::Missing(
+                read_status_error(client, response, "HEAD").await,
             )),
-            status if status.is_success() => Ok(HeadReply::Found(response.inner.headers().clone())),
+            StatusCode::FORBIDDEN => Ok(ObjectReply::Forbidden(
+                read_status_error(client, response, "HEAD").await,
+            )),
+            status if status.is_success() => {
+                Ok(ObjectReply::Found(response.inner.headers().clone()))
+            }
             _ => Err(status_error(client, response, "HEAD").await),
         }
     }

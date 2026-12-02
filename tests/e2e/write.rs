@@ -311,6 +311,8 @@ async fn multipart_upload_round_trips_with_a_full_object_crc() {
         let body = fetcher
             .fetch_bytes(&RemoteObject::new(url, auth.clone()), 1 << 20)
             .await
+            .unwrap()
+            .into_found()
             .unwrap();
         let S3Reply::Success(page) = parse_list_parts(&body).unwrap() else {
             panic!("expected a page");

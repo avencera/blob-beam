@@ -6,6 +6,27 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `ObjectReply` (`Found`, `Missing` for `404`, `Forbidden` for `403`) and `StatusError`, the
+  status, redacted URL and message of a failed request. A fatal status from a read,
+  `Uploader::head`, `Uploader::delete_object` or `WriteResponse::into_error` now ends in an
+  `eyre::Report` holding a `StatusError`, so `downcast_ref::<StatusError>()` gives the status
+  without matching on the message.
+- `Uploader::delete_object`: a `DeleteObject` with transient failures retried. A
+  `404 NoSuchKey` counts as deleted.
+- `blob_beam::retry::retry` is public, along with `GaveUp` (which converts into
+  `eyre::Report`), `RetryNotice`, `AttemptError::transient` and `AttemptError::fatal`, so
+  callers can retry their own `Transport::send_write` requests.
+
+### Changed
+
+- `Fetcher::fetch_bytes` returns `ObjectReply<Bytes>` and `Uploader::head` returns
+  `ObjectReply<RemoteObjectInfo>`, so a `404` and a `403` (which S3 also sends for a missing key
+  under a prefix-scoped `s3:ListBucket` grant) are typed instead of errors whose text the
+  caller had to match. Neither is retried. `ObjectReply::into_found` restores the old
+  `fetch_bytes` behavior, and `ObjectReply::into_option` the old `head` behavior.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
