@@ -16,7 +16,8 @@
 #   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
 #                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
 #                      N connections, M MiB parts and 2*N*M MiB of buffers (at most half the
-#                      machine's memory); bb-nob3-cN-pM the same without BLAKE3
+#                      machine's memory); bb-nob3-cN-pM the same without BLAKE3; a -hG suffix
+#                      sets the BLAKE3 hash-ahead budget to G GiB (default 4)
 #   BENCH_SCALE BENCH_SMALL_FILES BENCH_SPLIT_BYTES  a smaller tree (dry runs)
 #   BENCH_DRY_RUN=1    any directory as SCRATCH and BENCH_S3_ENDPOINT (a local MinIO) allowed
 #   BENCH_S3_ENDPOINT  path-style endpoint, dry runs only
@@ -184,13 +185,14 @@ sampler=$!
 
 fetch() {
 	local name=$1 sha256=$2 dest=$bindir/$1
-	# credentials go to curl on stdin, never on its command line
+	# credentials go to curl on stdin, never on its command line; no tracing past here
+	{ set +x; } 2>/dev/null
 	{
 		printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"
 		if [[ -n ${AWS_SESSION_TOKEN:-} ]]; then
 			printf 'header = "x-amz-security-token: %s"\n' "$AWS_SESSION_TOKEN"
 		fi
-	} | curl --fail --silent --show-error --retry 5 --config - \
+	} | curl -q --fail --silent --show-error --retry 5 --config - \
 		--aws-sigv4 "aws:amz:${region}:s3" --output "$dest.part" "$bin_base/$name"
 	echo "$sha256  $dest.part" | sha256sum --check --quiet
 	mv "$dest.part" "$dest"
@@ -251,13 +253,16 @@ while IFS= read -r file; do
 	size=$(stat -c %s "$file")
 	read_bytes=$((read_bytes + (size < 4294967296 ? size : 4294967296)))
 done < <(find "$tree" -type f -size +1G)
-# a bare `wait` would also wait for the sampler
-((${#pids[@]} > 0)) && wait "${pids[@]}"
+# each reader's own status (a bare `wait` would also wait for the sampler)
+for pid in "${pids[@]}"; do
+	wait "$pid" || { echo "disk probe: a reader failed" >&2; read_bytes=0; }
+done
 elapsed_ns=$(($(date +%s%N) - start))
 echo "{\"files\":${#pids[@]},\"bytes\":$read_bytes,\"secs\":$(awk "BEGIN { print $elapsed_ns / 1e9 }")}" |
 	tee "$results/disk-read.json"
 
 failed=()
+verified=()
 for label in $runs; do
 	remaining=$((budget - SECONDS))
 	if ((remaining < 300)); then
@@ -270,30 +275,30 @@ for label in $runs; do
 	drop_cache
 	log "run $label: start"
 	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
-	case $label in
-	bb-nob3-c*-p*) digests=none ;;
-	bb-c*-p*) digests=blake3 ;;
-	*)
+	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?$ ]]; then
 		echo "unknown run $label" >&2
 		exit 2
-		;;
-	esac
-	conns=${label##*-c}
-	conns=${conns%%-*}
-	part=${label##*-p}
+	fi
+	digests=blake3
+	[[ -n ${BASH_REMATCH[1]} ]] && digests=none
+	conns=${BASH_REMATCH[2]}
+	part=${BASH_REMATCH[3]}
+	hash_ahead=${BASH_REMATCH[5]:-4}
 	# buffers of two parts per connection, but never more than half the machine's memory
 	memory=$((2 * conns * part))
 	((memory > mem_mib / 2)) && memory=$((mem_mib / 2))
 	cmd=("$bb" upload --dir "$tree" --prefix "${root}$label/" --label "$label"
 		--connections "$conns" --part-size "${part}MiB" --memory "${memory}MiB"
-		--digests "$digests" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
+		--digests "$digests" --hash-ahead "${hash_ahead}GiB" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
 		--out "$results/$label.upload.json")
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
 		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: uploaded"
+		# every object, so each one's CRC-64/NVME is checked against the bytes written
 		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
-			--digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
+			--sample-every 1 --digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
+			verified+=("$label")
 			log "run $label: verified $(head -c 400 "$results/$label.verify.json")"
 		else
 			log "run $label: VERIFY FAILED $(head -c 2000 "$results/$label.verify.json" 2>/dev/null)"
@@ -312,7 +317,8 @@ done
 # throughput is the manifest's bytes over the uploader's wall time; netsample's TCP byte
 # counts are for the network analysis only
 total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)
-for label in $runs; do
+# only runs that uploaded and verified get a throughput
+for label in "${verified[@]}"; do
 	wall=$(grep -o '"wall_secs":[0-9.]*' "$results/$label.net.json" 2>/dev/null | cut -d: -f2 || true)
 	if [[ -n $wall ]]; then
 		log "summary $label: ${wall}s, $(awk "BEGIN { printf \"%.3f GiB/s\", $total_bytes / 1073741824 / $wall }")"
