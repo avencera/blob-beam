@@ -498,7 +498,7 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    lane stays capped so the small lane always keeps reserved buffer headroom (at least its
    largest single PUT, up to the sum of its top `small_streams` PUTs capped at 25% of memory);
    that reserve returns to the large lane once the small lane finishes. Connections are split
-   the same way: while a `PutObject` is in flight, large parts may hold at most
+   the same way: while a `PutObject` is in flight or queued, large parts may hold at most
    `connections - min(small_streams, connections / 4)` requests, so the small lane always has
    its share of connections (none is reserved below 4 connections); once the small lane is idle
    the large lane may use all of them again. Every resource acquisition follows the strict

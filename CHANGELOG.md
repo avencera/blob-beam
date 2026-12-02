@@ -41,7 +41,7 @@ All notable changes to blob-beam are listed here. The format follows
 
 - `drop_page_cache` drops an upload's range once when the upload ends instead of once per
   acknowledged part, and only for uploads read through the page cache.
-- While the small lane has a `PutObject` in flight, large parts hold at most
+- While the small lane has a `PutObject` in flight or queued, large parts hold at most
   `connections - min(small_streams, connections / 4)` requests, so small files keep their
   share of connections; the large lane gets them back once the small lane is idle.
 - Part buffers are page-aligned, are charged to the memory budget in whole 4 KiB pages, and

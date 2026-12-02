@@ -39,9 +39,10 @@
 //!   finishes);
 //! - and there are at least four connections, large-lane parts also take a slot in a
 //!   `large_requests` cap ([`crate::transport::LaneCap`]) before their request permit. While
-//!   the small lane has a PUT in flight the cap is `connections - min(small_streams,
-//!   connections / 4)`, so the large lane can never hold or queue for the small lane's share,
-//!   and it is `connections` again whenever the small lane is idle. Lowering it takes nothing
+//!   the small lane has a PUT in flight or queued (from before the first part, when PUTs are
+//!   ready at the start) the cap is `connections - min(small_streams, connections / 4)`, so
+//!   the large lane can never hold or queue for the small lane's share, and it is
+//!   `connections` again whenever the small lane is idle. Lowering it takes nothing
 //!   from a part already sent; the large lane just starts no new part until it is under it.
 //!
 //! Every acquisition follows the strict acyclic order:
@@ -818,6 +819,15 @@ pub(super) async fn run_plan(
     for job in ready_large {
         let _ = large_tx.send(job);
     }
+    // the small lane's share of requests, taken before any large worker starts when PUTs are
+    // already queued, so the first parts cannot fill every connection ahead of them; the small
+    // driver gives it back as soon as it finds nothing to do
+    let small_share = lane.as_ref().and_then(|lane| {
+        let cap = lane.requests.clone()?;
+        let mut share = SmallRequests::new(cap, connections, small_requests);
+        share.hold(!ready_small.is_empty());
+        Some(share)
+    });
     for job in ready_small {
         let _ = small_tx.send(job);
     }
@@ -882,10 +892,6 @@ pub(super) async fn run_plan(
         let results = results.clone();
         let small_streams = options.small_streams.get();
         let release_cap = lane.as_ref().and_then(|lane| lane.buffers.clone());
-        let requests = lane.as_ref().and_then(|lane| {
-            let cap = lane.requests.clone()?;
-            Some(SmallRequests::new(cap, connections, small_requests))
-        });
         top_tasks.spawn(async move {
             run_small_driver(
                 uploader,
@@ -894,7 +900,7 @@ pub(super) async fn run_plan(
                 activity,
                 results,
                 small_streams,
-                requests,
+                small_share,
             )
             .await;
             // once the small lane finishes, return its reserved buffer units to the large lane
@@ -969,7 +975,8 @@ struct LaneSizing {
 }
 
 /// The small lane's hold on the large lane's request cap: while the small lane has a PUT in
-/// flight the large lane may hold `connections - reserved` requests, and all of them otherwise
+/// flight or queued the large lane may hold `connections - reserved` requests, and all of them
+/// otherwise
 struct SmallRequests {
     cap: Arc<LaneCap>,
     connections: usize,
@@ -1014,9 +1021,10 @@ impl Drop for SmallRequests {
 ///   small PUTs of memory. The large lane stays capped at `memory - small_reserve` until the
 ///   small lane finishes.
 /// - **Requests:** reserves `min(small_streams, connections / 4)` of the transport's requests
-///   for the small lane while it has a PUT in flight, so its PUTs never queue behind every
-///   large part; the large lane keeps at least three quarters of the connections, and all of
-///   them whenever the small lane is idle. With fewer than four connections nothing is
+///   for the small lane while it has a PUT in flight or queued (from before the first large
+///   part when PUTs are ready at the start), so its PUTs never queue behind every large part;
+///   the large lane keeps at least three quarters of the connections, and all of them whenever
+///   the small lane is idle. With fewer than four connections nothing is
 ///   reserved.
 fn compute_lane_sizing(
     uploader: &Uploader,
