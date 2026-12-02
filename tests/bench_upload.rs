@@ -24,8 +24,9 @@ use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::types::Blake3Hex;
 use blob_beam::upload::{
     BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, Provider,
-    S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
-    UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode,
+    ReadMode, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent,
+    UploadJob, UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest,
+    WholeFileDigestMode,
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -1675,6 +1676,9 @@ struct ReadPathRun {
     latency_ms: u64,
     small_streams: usize,
     blake3_metadata: bool,
+    read_mode: ReadMode,
+    /// Objects the uploader read directly
+    direct_objects: usize,
     objects: usize,
     total_bytes: u64,
     elapsed_secs: f64,
@@ -1702,7 +1706,8 @@ struct ReadPathRun {
 ///
 /// Knobs (defaults): `BLOB_BEAM_READ_BENCH_TREE` (`~/.cache/blob-beam-read-bench`, reused
 /// across runs), `_LABEL`, `_CONNECTIONS` (96), `_PART_MIB` (64), `_CONN_MBPS` (400),
-/// `_LATENCY_MS` (10), `_SMALL_STREAMS` (64), `_DIGEST` (`none` or `metadata`)
+/// `_LATENCY_MS` (10), `_SMALL_STREAMS` (64), `_DIGEST` (`none` or `metadata`), `_READ`
+/// (`direct` or `buffered`)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "local read-path benchmark; run with `just bench-read-path`"]
 async fn bench_read_path() {
@@ -1731,6 +1736,11 @@ async fn bench_read_path() {
         "none" => false,
         "metadata" => true,
         other => panic!("BLOB_BEAM_READ_BENCH_DIGEST is `none` or `metadata`, not `{other}`"),
+    };
+    let read_mode = match env_or("BLOB_BEAM_READ_BENCH_READ", "direct".to_string()).as_str() {
+        "direct" => ReadMode::Direct,
+        "buffered" => ReadMode::Buffered,
+        other => panic!("BLOB_BEAM_READ_BENCH_READ is `direct` or `buffered`, not `{other}`"),
     };
     let part_size = part_mib * MIB;
 
@@ -1761,6 +1771,7 @@ async fn bench_read_path() {
         )
         .unwrap(),
         single_put_max: SinglePutMax::new(part_size).unwrap(),
+        read_mode,
         ..UploadConfig::new(StateDir::new(state.path()).unwrap())
     };
     let uploader = Uploader::with_transport(transport, cfg, blob_beam::upload::silent());
@@ -1876,6 +1887,12 @@ async fn bench_read_path() {
         latency_ms,
         small_streams,
         blake3_metadata: metadata,
+        read_mode,
+        direct_objects: report
+            .objects
+            .iter()
+            .filter(|object| object.read_mode == Some(ReadMode::Direct))
+            .count(),
         objects: tree.objects.len(),
         total_bytes: tree.total_bytes,
         elapsed_secs: elapsed,
