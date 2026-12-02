@@ -13,6 +13,11 @@ use blob_beam::types::RedactedUrl;
 
 pub const CHUNK: u64 = 64 * 1024;
 
+/// How long a test waits before calling a run deadlocked: far longer than any healthy run takes
+/// on a heavily loaded machine, so only a run that never ends reaches it; at ten runnable
+/// threads per core, healthy plans have taken over a minute
+pub const DEADLOCK_GUARD: Duration = Duration::from_secs(300);
+
 /// Deterministic pseudo-random bytes
 pub fn data(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed
@@ -28,11 +33,13 @@ pub fn data(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A small request budget and a short stall timeout
+/// A small request budget and a stall timeout no request reaches, so a test that holds requests
+/// in a mock, or a slow but healthy request on a loaded machine, is never retried as a stall;
+/// tests of stall handling set their own short timeout
 pub fn transport_config() -> TransportConfig {
     TransportConfig {
         connections: NonZeroUsize::new(8).unwrap(),
-        stall_timeout: Duration::from_secs(5),
+        stall_timeout: 2 * DEADLOCK_GUARD,
         http2: false,
     }
 }

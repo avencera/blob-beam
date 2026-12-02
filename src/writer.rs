@@ -4,7 +4,6 @@
 //! blocking pool, so disk I/O never stalls a network read; a shared semaphore bounds the buffers
 //! in flight across every file
 
-use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -16,7 +15,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::cache::drop_page_cache;
-use crate::workfile::open_locked;
+use crate::workfile::{LockedFile, open_locked};
 
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
 const MAX_IN_FLIGHT: u32 = 1 << 16;
@@ -24,7 +23,7 @@ const MAX_IN_FLIGHT: u32 = 1 << 16;
 /// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
 pub(crate) struct PartFile {
-    file: Arc<File>,
+    file: Arc<LockedFile>,
     write_permits: Arc<Semaphore>,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,

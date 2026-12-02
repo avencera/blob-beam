@@ -7,7 +7,6 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::{Semaphore, watch};
 
@@ -20,7 +19,7 @@ use blob_beam::upload::{
 use crate::crc64::crc64nvme;
 use crate::mock_s3::{Fault, MockS3, Op};
 use crate::stream_upload::{eventually, part_number};
-use crate::support::{data, transport_config};
+use crate::support::{DEADLOCK_GUARD, data, transport_config};
 use crate::upload::{
     MIB, PART, assert_no_upload_id, config, job, source, target, uploaded, uploader_on,
 };
@@ -215,7 +214,7 @@ async fn committed_parts_are_sent_before_the_final_length() {
     // two parts' worth committed; the rest and Final only once part 1 reached the store
     let first = usize::try_from(2 * PART + 1).unwrap();
     producer.append(&bytes[..first]);
-    tokio::time::timeout(Duration::from_secs(10), part_1_arrived.acquire())
+    tokio::time::timeout(DEADLOCK_GUARD, part_1_arrived.acquire())
         .await
         .expect("part 1 was sent before the final length")
         .unwrap()
@@ -396,9 +395,14 @@ async fn a_fifo_is_refused_without_blocking() {
     // SAFETY: mkfifo reads a valid NUL-terminated path
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
     let (_progress, follow) = watch::channel(GrowingLen::Committed(0));
-    // no writer ever opens the FIFO, so a blocking open would never return
-    let error = tokio::task::spawn_blocking(move || GrowingFile::open(&fifo, follow).unwrap_err());
-    let error = tokio::time::timeout(Duration::from_secs(10), error)
+    // no writer ever opens the FIFO, so a blocking open would never return; it runs on its own
+    // thread, since the runtime waits for its blocking pool on shutdown and a stuck open there
+    // would hang the test instead of failing it
+    let (sender, opened) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(GrowingFile::open(&fifo, follow).unwrap_err());
+    });
+    let error = tokio::time::timeout(DEADLOCK_GUARD, opened)
         .await
         .expect("opening a FIFO did not block")
         .unwrap();

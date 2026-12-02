@@ -519,19 +519,23 @@ async fn a_stalled_part_is_retried() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let (path, bytes) = source(dir.path(), "stall.bin", PART + 9, 8);
+    // the stall timeout covers every request of the upload, so it stays long enough that no
+    // request answered normally reaches it on a loaded machine; at about thirteen runnable
+    // threads per core, 5 s also retried slow but healthy requests
+    let transport = TransportConfig {
+        stall_timeout: Duration::from_secs(20),
+        ..transport_config()
+    };
+    let pause = 12 * transport.stall_timeout;
     mock.fault(
         Op::UploadPart,
         Some(1),
         Fault::StallBody {
             after: 256 * 1024,
-            pause: Duration::from_secs(4),
+            pause,
         },
         1,
     );
-    let transport = TransportConfig {
-        stall_timeout: Duration::from_millis(700),
-        ..transport_config()
-    };
     let (uploader, events) = uploader_on(transport, config(4 * PART, MIB));
     let report = run(
         &uploader,
@@ -540,6 +544,12 @@ async fn a_stalled_part_is_retried() {
     .await;
     assert_eq!(mock.object("/bucket/stall").unwrap().data, bytes);
     assert_eq!(report.retries, 1);
+    let part_1 = mock
+        .requests_of(Op::UploadPart)
+        .into_iter()
+        .filter(|request| request.target.contains("partNumber=1&"))
+        .count();
+    assert_eq!(part_1, 2, "the stalled part was sent again once");
     let events = joined(&events);
     assert!(events.contains("stalled"), "{events}");
 }

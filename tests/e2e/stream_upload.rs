@@ -19,7 +19,7 @@ use blob_beam::upload::{
 
 use crate::crc64::crc64nvme;
 use crate::mock_s3::{Fault, MockS3, Op};
-use crate::support::{data, transport_config};
+use crate::support::{DEADLOCK_GUARD, data, transport_config};
 use crate::upload::{
     Events, MIB, PART, assert_no_upload_id, config, target, uploaded, uploader_on,
 };
@@ -47,9 +47,9 @@ pub fn writer_job(mock: &MockS3, key: &str, overwrite: Overwrite) -> WriterJob {
     }
 }
 
-/// Waits until `done` holds, checking every few milliseconds, for at most 10 s
+/// Waits until `done` holds, checking every few milliseconds, for at most [`DEADLOCK_GUARD`]
 pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + DEADLOCK_GUARD;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -212,7 +212,7 @@ async fn a_fast_writer_waits_for_parts_on_the_wire_within_the_budget() {
     });
     // both buffers are on the wire, held by the mock: part 1, then part 2 once part 3's first
     // byte came
-    let held = tokio::time::timeout(Duration::from_secs(10), arrived.acquire_many(2))
+    let held = tokio::time::timeout(DEADLOCK_GUARD, arrived.acquire_many(2))
         .await
         .unwrap_or_else(|_| {
             panic!(

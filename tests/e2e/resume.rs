@@ -4,6 +4,7 @@
 //! ETag changed, cleanup after a lost Create reply, and the BLAKE3 report
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use blob_beam::upload::{
@@ -11,9 +12,10 @@ use blob_beam::upload::{
     UploadConfig, UploadJob, UploadMethod, UploadOutcome, UploadSource, Uploader,
 };
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::mock_s3::{Fault, MockS3, Op};
-use crate::support::transport_config;
+use crate::support::{DEADLOCK_GUARD, transport_config};
 use crate::upload::{
     Events, MIB, PART, assert_no_upload_id, config_in, job, joined, run, source, target, uploaded,
     uploader_on,
@@ -128,6 +130,9 @@ async fn interrupt(
         while file.try_lock().is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // let go explicitly, as blob-beam does: a child process another test forks meanwhile
+        // would keep a lock only closing the file releases, and fail the next run's lock
+        file.unlock().unwrap();
     }
 }
 
@@ -385,11 +390,18 @@ async fn a_second_run_of_the_same_upload_is_refused_while_the_first_holds_the_lo
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let setup = Setup::new();
     let (path, bytes) = source(&setup.files, "l.bin", PART + 5, 77);
+    // the first run's parts are held until the second is refused, so it holds the lock
+    // throughout however slowly either run goes
+    let parts_gate = Arc::new(Semaphore::new(0));
     for part in 1..=2 {
         mock.fault(
             Op::UploadPart,
             Some(part),
-            Fault::DelayResponse(Duration::from_millis(400)),
+            Fault::WaitThen {
+                arrived: None,
+                gate: parts_gate.clone(),
+                then: None,
+            },
             1,
         );
     }
@@ -407,9 +419,12 @@ async fn a_second_run_of_the_same_upload_is_refused_while_the_first_holds_the_lo
     let second = uploader
         .prepare(job(&path, target(&mock, "l"), Overwrite::Always))
         .unwrap();
-    let started = std::time::Instant::now();
-    let err = uploader.upload(&second).await.unwrap_err();
-    assert!(started.elapsed() < Duration::from_millis(300));
+    // refused at once: a second run waiting for the lock would wait on parts held until it ends
+    let err = tokio::time::timeout(DEADLOCK_GUARD, uploader.upload(&second))
+        .await
+        .expect("the second run waited for the lock")
+        .unwrap_err();
+    parts_gate.add_permits(1);
     assert!(
         format!("{err:#}").contains("is locked by another blob-beam upload"),
         "{err:#}"

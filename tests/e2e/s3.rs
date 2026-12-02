@@ -14,7 +14,7 @@ use blob_beam::source::{Addressing, ObjectSource, S3Auth, S3Endpoint, SourceReso
 use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 
 use crate::server::{Logged, Reply, TestServer};
-use crate::support::{CHUNK, config, data, fetcher, fetcher_on, transport_config};
+use crate::support::{CHUNK, DEADLOCK_GUARD, config, data, fetcher, fetcher_on, transport_config};
 
 fn credentials() -> AwsCredentials {
     AwsCredentials {
@@ -216,7 +216,7 @@ async fn listing_that_cycles_through_tokens_fails_and_max_files_stops_early() {
     let resolver = resolver(&server, false);
     let target: S3PrefixUrl = "s3://bucket/data/".parse().unwrap();
     let err = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        DEADLOCK_GUARD,
         list_objects(&fetcher, &resolver, &target, &SyncFilter::default()),
     )
     .await

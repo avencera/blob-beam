@@ -79,11 +79,14 @@ pub enum Fault {
     },
 }
 
-/// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`)
+/// A fault for the next `remaining` requests of `op` (and `part`, for `UploadPart`, and `path`
+/// when set)
 #[derive(Clone, Debug)]
 pub struct FaultRule {
     pub op: Op,
     pub part: Option<u16>,
+    /// The request path (`/bucket/key`) it applies to, or any
+    pub path: Option<String>,
     pub fault: Fault,
     pub remaining: usize,
 }
@@ -137,6 +140,8 @@ pub struct S3State {
     /// Objects by request path (`/bucket/key`, percent-encoded as sent)
     pub objects: HashMap<String, StoredObject>,
     pub uploads: HashMap<String, OpenUpload>,
+    /// The most multipart uploads open at once so far
+    pub peak_uploads: usize,
     pub requests: Vec<S3Request>,
     pub faults: Vec<FaultRule>,
     /// The smallest part `CompleteMultipartUpload` accepts before the last (5 MiB on AWS)
@@ -179,6 +184,7 @@ impl MockS3 {
             region: region.to_string(),
             objects: HashMap::new(),
             uploads: HashMap::new(),
+            peak_uploads: 0,
             requests: Vec::new(),
             faults: Vec::new(),
             min_part_size: 5 << 20,
@@ -213,6 +219,18 @@ impl MockS3 {
         self.state.lock().unwrap().faults.push(FaultRule {
             op,
             part,
+            path: None,
+            fault,
+            remaining,
+        });
+    }
+
+    /// A fault for the next `remaining` requests of `op` on one object path (`/bucket/key`)
+    pub fn fault_at(&self, op: Op, path: &str, fault: Fault, remaining: usize) {
+        self.state.lock().unwrap().faults.push(FaultRule {
+            op,
+            part: None,
+            path: Some(path.to_string()),
             fault,
             remaining,
         });
@@ -254,6 +272,11 @@ impl MockS3 {
         self.state.lock().unwrap().uploads.len()
     }
 
+    /// The most multipart uploads open at once so far
+    pub fn peak_open_uploads(&self) -> usize {
+        self.state.lock().unwrap().peak_uploads
+    }
+
     /// The IDs of open multipart uploads of `path`, oldest first
     pub fn uploads_of(&self, path: &str) -> Vec<String> {
         let state = self.state.lock().unwrap();
@@ -284,6 +307,7 @@ impl MockS3 {
                 initiated,
             },
         );
+        state.peak_uploads = state.peak_uploads.max(state.uploads.len());
         id
     }
 
@@ -433,7 +457,10 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<S3State>>) -> std::io::Result
         state.inflight += 1;
         state.max_inflight = state.max_inflight.max(state.inflight);
         let rule = state.faults.iter_mut().find(|rule| {
-            rule.remaining > 0 && Some(rule.op) == op && rule.part.is_none_or(|p| Some(p) == part)
+            rule.remaining > 0
+                && Some(rule.op) == op
+                && rule.part.is_none_or(|p| Some(p) == part)
+                && rule.path.as_ref().is_none_or(|p| *p == path)
         });
         rule.map(|rule| {
             rule.remaining -= 1;
@@ -973,6 +1000,7 @@ fn route(
                 initiated: SystemTime::now(),
             };
             state.uploads.insert(id.clone(), upload);
+            state.peak_uploads = state.peak_uploads.max(state.uploads.len());
             let (bucket, key) = bucket_and_key(path);
             Reply::xml(
                 200,
