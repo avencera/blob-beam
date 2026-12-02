@@ -25,6 +25,7 @@ under the run. A file over 24 GiB becomes `<name>.part-NNNN` objects of 24 GiB w
 | `bb-nob3-c48-p64` | the same without BLAKE3 (`ContentDigest::None`, no hash-ahead): S3's full-object CRC-64/NVME is the only check, so this is the transfer alone and the gap to `bb-c48-p64` is the cost of the BLAKE3 metadata |
 | `bb-cN-pM` | BLAKE3 metadata, N connections, M MiB parts and 8 x N x M MiB of buffers |
 | `-hG` suffix | a G GiB BLAKE3 hash-ahead budget instead of 4 GiB |
+| `-keep` suffix | the same run without blob-beam's page-cache drop (`posix_fadvise(DONTNEED)` on each acknowledged part), to measure what the drop costs |
 | `-perf` suffix | the same run with a system-wide `perf record -e cpu-clock -a -g` of 12 s from its 4th second; the job writes flat, per-binary and call-graph reports and installs `linux-tools` when `perf` is missing |
 
 Eight parts of buffer per connection is enough that reads never wait on the budget (two

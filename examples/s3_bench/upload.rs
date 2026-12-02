@@ -77,6 +77,10 @@ pub struct UploadArgs {
     /// Bytes hashed ahead of the upload queue for metadata digests (0 with `--digests none`)
     #[arg(long, default_value = "4GiB")]
     pub hash_ahead: ByteSize,
+    /// Leave read bytes in the page cache instead of dropping each acknowledged part with
+    /// `posix_fadvise(DONTNEED)`, to measure what the drop costs
+    #[arg(long)]
+    pub keep_page_cache: bool,
     /// Where multipart journals go
     #[arg(long)]
     pub state_dir: PathBuf,
@@ -216,6 +220,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let config = UploadConfig {
         budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
         single_put_max: SinglePutMax::new(args.single_put_max.0)?,
+        drop_page_cache: !args.keep_page_cache,
         ..UploadConfig::new(StateDir::new(&args.state_dir)?)
     };
     let settings = Settings {
