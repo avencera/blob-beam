@@ -306,9 +306,9 @@ profile() {
 		-g none >"$results/$label.perf-flat.txt" 2>/dev/null || true
 	as_root perf report -i "$data" --no-children --sort comm,dso --stdio -g none \
 		>"$results/$label.perf-dso.txt" 2>/dev/null || true
-	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 2 \
+	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 0.5 \
 		-g caller,0.5,callee,function,percent --max-stack 24 2>/dev/null |
-		head -n 1500 >"$results/$label.perf-graph.txt" || true
+		head -n 6000 >"$results/$label.perf-graph.txt" || true
 	as_root rm -f "$data"
 }
 
