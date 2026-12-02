@@ -1,0 +1,352 @@
+//! `upload`: one directory in spark-pm's staged format through one `Uploader::upload_plan`
+//!
+//! A file over `--split-bytes` becomes `<name>.part-NNNN` objects of that size, each with its
+//! own `blake3` (hash-ahead, `ContentDigest::Metadata`), the file's `whole-blake3`
+//! (`WholeFileDigestMode::Metadata`) and `whole-parts` (static metadata); any other file is one
+//! object with `blake3`, as spark-pm's `put` writes them. With `--digests none` there is no
+//! BLAKE3 at all (no hash-ahead, no `blake3` or `whole-blake3`): S3's full-object CRC-64/NVME is
+//! the only integrity check, which measures the transfer alone
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use blob_beam::source::BucketName;
+use blob_beam::types::ByteSize;
+use blob_beam::upload::{
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
+    S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
+    UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode, walk_tree,
+};
+use blob_beam::{Transport, TransportConfig};
+use clap::{Args, ValueEnum};
+use eyre::{Result, bail, ensure};
+use serde::Serialize;
+
+use crate::remote::S3Args;
+use crate::stats::StreamStats;
+use crate::tree::MAX_SPLIT_OBJECTS;
+
+/// Which digests a run attaches
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Digests {
+    /// `blake3` on every object, `whole-blake3` on split parts (spark-pm's staged format)
+    #[default]
+    Blake3,
+    /// No BLAKE3; S3's CRC-64/NVME only
+    None,
+}
+
+/// `upload` arguments
+#[derive(Args, Debug)]
+pub struct UploadArgs {
+    /// The tree to upload
+    #[arg(long)]
+    pub dir: PathBuf,
+    #[command(flatten)]
+    pub s3: S3Args,
+    /// Name of this run in the results
+    #[arg(long)]
+    pub label: String,
+    /// Requests in flight (the transport's connection budget)
+    #[arg(long, default_value_t = 48)]
+    pub connections: usize,
+    /// Multipart part size
+    #[arg(long, default_value = "64MiB")]
+    pub part_size: ByteSize,
+    /// Memory for part buffers
+    #[arg(long, default_value = "6GiB")]
+    pub memory: ByteSize,
+    /// Files up to this size go as one PUT
+    #[arg(long, default_value = "64MiB")]
+    pub single_put_max: ByteSize,
+    /// spark-pm's split threshold and split object size
+    #[arg(long, default_value = "24GiB")]
+    pub split_bytes: ByteSize,
+    /// Concurrent single PUTs in the small lane
+    #[arg(long, default_value_t = 64)]
+    pub small_streams: usize,
+    /// Multipart uploads open at once
+    #[arg(long, default_value_t = 16)]
+    pub max_open_uploads: usize,
+    /// Digests to attach
+    #[arg(long, value_enum, default_value_t = Digests::Blake3)]
+    pub digests: Digests,
+    /// Bytes hashed ahead of the upload queue for metadata digests (0 with `--digests none`)
+    #[arg(long, default_value = "4GiB")]
+    pub hash_ahead: ByteSize,
+    /// Leave read bytes in the page cache instead of dropping each acknowledged part with
+    /// `posix_fadvise(DONTNEED)`, to measure what the drop costs
+    #[arg(long)]
+    pub keep_page_cache: bool,
+    /// Where multipart journals go
+    #[arg(long)]
+    pub state_dir: PathBuf,
+    /// Where the JSON result goes
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Counter sampling period in milliseconds
+    #[arg(long, default_value_t = 250)]
+    pub sample_ms: u64,
+}
+
+/// The settings a run used
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    connections: usize,
+    part_size: u64,
+    memory: u64,
+    single_put_max: u64,
+    split_bytes: u64,
+    small_streams: usize,
+    max_open_uploads: usize,
+    hash_ahead: u64,
+    digests: Digests,
+    checksum: String,
+    drop_page_cache: bool,
+    max_retries: u32,
+}
+
+/// One counter sample: milliseconds since start, active `UploadPart`s, active `PutObject`s,
+/// bytes confirmed, bytes buffered
+type Sample = (u64, usize, usize, u64, u64);
+
+/// What one run did
+#[derive(Debug, Serialize)]
+pub struct UploadResult {
+    label: String,
+    tool: &'static str,
+    version: &'static str,
+    settings: Settings,
+    prefix: String,
+    files: usize,
+    objects: usize,
+    total_bytes: u64,
+    wall_secs: f64,
+    gb_per_sec: f64,
+    gib_per_sec: f64,
+    objects_per_sec: f64,
+    peak_active_parts: usize,
+    peak_active_puts: usize,
+    peak_buffered_bytes: u64,
+    /// Request retries the reports count
+    retries: u64,
+    /// Retry events seen
+    retry_events: u64,
+    /// Retry events for `503` or `SlowDown`
+    slowdown_503: u64,
+    /// `UploadPart` plus `PutObject` requests on the wire, every sample
+    active_streams: StreamStats,
+    /// `[ms, active parts, active puts, bytes confirmed, bytes buffered]`
+    timeline: Vec<Sample>,
+}
+
+/// Builds the staged-format plan for `dir`
+fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
+    let split = args.split_bytes.0;
+    ensure!(split > 0, "--split-bytes must be positive");
+    let prefix = args.s3.prefix()?;
+    let resolver = args.s3.resolver()?;
+    let bucket: BucketName = args.s3.bucket.parse()?;
+    let digest = match args.digests {
+        Digests::Blake3 => ContentDigest::metadata("blake3")?,
+        Digests::None => ContentDigest::None,
+    };
+    let target = |key: String| -> Result<S3ObjectTarget> {
+        Ok(S3ObjectTarget::new(
+            resolver.s3_endpoint.clone(),
+            bucket.clone(),
+            key.parse()?,
+            resolver.s3_auth.clone(),
+        ))
+    };
+    let files = walk_tree(&args.dir)?;
+    let mut plan = UploadPlan::default();
+    for file in &files {
+        let size = std::fs::metadata(&file.path)?.len();
+        let base = format!("{}{}", prefix.as_str(), file.rel_path);
+        if size <= split {
+            plan.jobs.push(UploadJob {
+                source: UploadSource::deferred(&file.path)?,
+                target: target(base)?,
+                metadata: ObjectMetadata::new(),
+                overwrite: Overwrite::Always,
+                digest: digest.clone(),
+            });
+            continue;
+        }
+        let count = size.div_ceil(split);
+        if count > MAX_SPLIT_OBJECTS {
+            bail!("{} would need {count} split objects", file.path.display());
+        }
+        let mut metadata = ObjectMetadata::new();
+        metadata.insert("whole-parts", &count.to_string())?;
+        let mut jobs = Vec::new();
+        for index in 0..count {
+            let offset = index * split;
+            let range = LocalRange {
+                offset,
+                len: split.min(size - offset),
+            };
+            jobs.push(plan.jobs.len());
+            plan.jobs.push(UploadJob {
+                source: UploadSource::deferred_range(&file.path, range)?,
+                target: target(format!("{base}.part-{index:04}"))?,
+                metadata: metadata.clone(),
+                overwrite: Overwrite::Always,
+                digest: digest.clone(),
+            });
+        }
+        if args.digests == Digests::Blake3 {
+            plan.whole_files.push(WholeFileDigest {
+                jobs,
+                mode: WholeFileDigestMode::metadata("whole-blake3")?,
+            });
+        }
+    }
+    Ok((plan, files.len()))
+}
+
+/// Runs the upload and writes its result
+pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
+    let (plan, files) = plan(args)?;
+    let total_bytes: u64 = plan.jobs.iter().map(|job| job.source.len()).sum();
+    let hash_ahead = match args.digests {
+        Digests::Blake3 => args.hash_ahead.0,
+        Digests::None => 0,
+    };
+    let config = UploadConfig {
+        budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
+        single_put_max: SinglePutMax::new(args.single_put_max.0)?,
+        drop_page_cache: !args.keep_page_cache,
+        ..UploadConfig::new(StateDir::new(&args.state_dir)?)
+    };
+    let settings = Settings {
+        connections: args.connections,
+        part_size: args.part_size.0,
+        memory: args.memory.0,
+        single_put_max: args.single_put_max.0,
+        split_bytes: args.split_bytes.0,
+        small_streams: args.small_streams,
+        max_open_uploads: args.max_open_uploads,
+        hash_ahead,
+        digests: args.digests,
+        checksum: match config.checksum {
+            Some(mode) => format!("{mode:?}"),
+            None => "provider default".to_string(),
+        },
+        drop_page_cache: config.drop_page_cache,
+        max_retries: config.retry.max_retries,
+    };
+    let retry_events = Arc::new(AtomicU64::new(0));
+    let slowdowns = Arc::new(AtomicU64::new(0));
+    let events = {
+        let (retry_events, slowdowns) = (retry_events.clone(), slowdowns.clone());
+        Arc::new(move |event: &UploadEvent| {
+            if let UploadEvent::Retrying { reason, .. } = event {
+                retry_events.fetch_add(1, Ordering::Relaxed);
+                // the reason names the object, whose key may hold "503"
+                if reason.contains("returned 503") || reason.contains("SlowDown") {
+                    slowdowns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if !matches!(event, UploadEvent::Progress { .. }) {
+                eprintln!("upload: {event}");
+            }
+        })
+    };
+    let transport = Transport::new(TransportConfig {
+        connections: args.connections.try_into()?,
+        ..TransportConfig::default()
+    })?;
+    let uploader = Uploader::with_transport(transport, config, events);
+    let options = BulkUploadOptions {
+        max_open_uploads: args.max_open_uploads.try_into()?,
+        small_streams: args.small_streams.try_into()?,
+        hash_ahead_bytes: hash_ahead,
+        progress_interval: None,
+    };
+
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let uploader = uploader.clone();
+        let stop = stop.clone();
+        let period = Duration::from_millis(args.sample_ms.max(10));
+        let label = args.label.clone();
+        tokio::spawn(async move {
+            let mut samples: Vec<Sample> = Vec::new();
+            let mut tick = tokio::time::interval(period);
+            let mut last_beat = (Instant::now(), 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                tick.tick().await;
+                let c = uploader.counters();
+                samples.push((
+                    started.elapsed().as_millis() as u64,
+                    c.active_parts,
+                    c.active_puts,
+                    c.bytes_confirmed,
+                    c.buffered_bytes,
+                ));
+                if last_beat.0.elapsed() >= Duration::from_secs(5) {
+                    let rate = (c.bytes_confirmed - last_beat.1) as f64
+                        / 1e9
+                        / last_beat.0.elapsed().as_secs_f64();
+                    eprintln!(
+                        "upload {label}: {:.0}s {:.1} GiB confirmed, {rate:.2} GB/s, {} parts + {} puts active, {:.1} GiB buffered",
+                        started.elapsed().as_secs_f64(),
+                        c.bytes_confirmed as f64 / (1u64 << 30) as f64,
+                        c.active_parts,
+                        c.active_puts,
+                        c.buffered_bytes as f64 / (1u64 << 30) as f64,
+                    );
+                    last_beat = (Instant::now(), c.bytes_confirmed);
+                }
+            }
+            samples
+        })
+    };
+    let outcome = uploader.upload_plan(&plan, options).await;
+    let wall_secs = started.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    // a tick that raced the end of the upload would add an idle sample after it
+    let end_ms = (wall_secs * 1000.0) as u64;
+    let timeline: Vec<Sample> = sampler
+        .await?
+        .into_iter()
+        .filter(|sample| sample.0 <= end_ms)
+        .collect();
+    let report = outcome?;
+    if report.has_unsettled() {
+        bail!("{}: some objects ended in Conflict or Unknown", args.label);
+    }
+    let counters = uploader.counters();
+    let active: Vec<usize> = timeline.iter().map(|s| s.1 + s.2).collect();
+    let objects = report.objects.len();
+    let result = UploadResult {
+        label: args.label.clone(),
+        tool: "blob-beam",
+        version: env!("CARGO_PKG_VERSION"),
+        settings,
+        prefix: args.s3.prefix.clone(),
+        files,
+        objects,
+        total_bytes,
+        wall_secs,
+        gb_per_sec: total_bytes as f64 / 1e9 / wall_secs,
+        gib_per_sec: total_bytes as f64 / (1u64 << 30) as f64 / wall_secs,
+        objects_per_sec: objects as f64 / wall_secs,
+        peak_active_parts: report.peak_active_parts,
+        peak_active_puts: report.peak_active_puts,
+        peak_buffered_bytes: counters.peak_buffered_bytes,
+        retries: report.objects.iter().map(|o| o.retries).sum(),
+        retry_events: retry_events.load(Ordering::Relaxed),
+        slowdown_503: slowdowns.load(Ordering::Relaxed),
+        active_streams: StreamStats::of(&active),
+        timeline,
+    };
+    std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
+    Ok(result)
+}

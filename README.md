@@ -887,6 +887,11 @@ byte-for-byte via per-part BLAKE3 and CRC-64/NVME, prints end-to-end GB/s, objec
 active-stream decile timeline for both schedules, and writes Markdown/JSON reports to
 `_scratch/p3a-bench/` (override with `BLOB_BEAM_BENCH_OUT`).
 
+`bench/` holds the real-S3 benchmark: the `s3-bench` example (`examples/s3_bench/`) writes a
+release-shaped 155 GiB tree and uploads it with and without spark-pm's BLAKE3 staged format,
+on an AWS Spot machine with an NVMe instance store. `bench/README.md` says how to build, dry-run and run it,
+and `bench/RESULTS-P4.md` has the numbers.
+
 Changes are listed in `CHANGELOG.md`. Pushing a `vX.Y.Z` tag publishes that version to
 crates.io and as a GitHub release; `.github/workflows/package.yml` has the steps.
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
