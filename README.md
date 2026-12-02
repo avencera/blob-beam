@@ -22,10 +22,32 @@ Unix (Linux and macOS).
 
 ## Install
 
+Prebuilt binaries cover Linux on x86_64 and arm64 (glibc 2.28 or newer) and macOS on Apple
+silicon and Intel:
+
+```sh
+curl -fsSL https://github.com/avencera/blob-beam/releases/latest/download/install.sh | bash
+```
+
+The script checks the archive's SHA-256 and installs `blob-beam` to `~/.local/bin`. Options
+go after `bash -s --`, such as `--version X.Y.Z` or `--install-dir /usr/local/bin`, or in
+`BLOB_BEAM_VERSION` and `BLOB_BEAM_INSTALL_DIR`.
+
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installs the same binaries:
+
+```sh
+cargo binstall blob-beam
+```
+
+Or build from source, on any Unix including musl systems such as Alpine:
+
 ```sh
 cargo install blob-beam                     # the blob-beam binary
 cargo install blob-beam --features http2    # only if you need --http2
 ```
+
+The prebuilt binaries have the default features, so `--http2` needs a source build with
+`http2`.
 
 | Feature | Default | What it adds |
 |---|---|---|

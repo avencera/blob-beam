@@ -15,8 +15,18 @@ exclude = [
     "/justfile",
     "/bench/",
     "/_scratch/",
+    "/install.sh",
+    "/scripts/",
     "/tests/fixtures/sigv4-put-vector.py",
 ]
+
+# `cargo binstall blob-beam` downloads the GitHub release archive scripts/dist.sh builds.
+# Linux ships only glibc (gnu) archives: cargo-binstall tries gnu before musl on a glibc
+# system, and on a musl one finds no archive and falls back to building from source
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [package.metadata.docs.rs]
 all-features = true
