@@ -43,7 +43,8 @@ pub enum WholeFileDigestMode {
     /// every range offset in the group to be a multiple of that part size; refused at prepare
     /// otherwise
     Report,
-    /// Hash the whole file in the plan's hash-ahead stage (mmap + rayon) before any range in
+    /// Hash the whole file in the plan's hash-ahead stage (parallel positional chunk reads,
+    /// sharing them with each range's own BLAKE3) before any range in
     /// the group starts uploading, attach the 64-hex BLAKE3 as `x-amz-meta-<key>` on every
     /// object in the group, and also return it in [`BulkUploadReport::whole_files`]
     Metadata {
@@ -94,8 +95,10 @@ pub struct BulkUploadOptions {
     /// Concurrent single-PUT uploads in the small lane (default 64)
     pub small_streams: NonZeroUsize,
     /// Byte budget for hashing upcoming [`crate::upload::ContentDigest::Metadata`] and
-    /// [`WholeFileDigestMode::Metadata`] work ahead of the upload queue (default 4 GiB); `0`
-    /// hashes one unit at a time on demand
+    /// [`WholeFileDigestMode::Metadata`] work ahead of the upload queue (default 4 GiB): the
+    /// next unit starts hashing once at most this many hashed bytes are still waiting to
+    /// upload, so up to this plus one unit wait at once; `0` hashes one unit at a time on
+    /// demand
     pub hash_ahead_bytes: u64,
     /// When set, emit [`crate::upload::UploadEvent::Progress`] at this cadence while the plan
     /// runs

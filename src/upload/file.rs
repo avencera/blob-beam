@@ -14,17 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::drop_page_cache;
 use crate::types::Blake3Hex;
+use crate::upload::digest::ChunkedHash;
 
 /// The largest single `pread`; big parts are read in slices so one read never pins the kernel
 /// for a whole 5 GiB part
 const READ_SLICE: usize = 8 << 20;
-
-/// Chunk size for positional `pread` + rayon BLAKE3 hashing: large enough to feed every core
-/// while avoiding `mmap`'s `SIGBUS` hazard if a source file is truncated mid-hash
-const HASH_CHUNK: usize = 16 << 20;
-
-/// Threshold above which [`blake3::Hasher::update_rayon`] beats single-threaded `update`
-const RAYON_THRESHOLD: usize = 128 << 10;
 
 /// A byte range of a local file as asked for, before it is checked against the file
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,12 +242,13 @@ impl UploadSource {
         }
     }
 
-    /// Hashes one or more file-relative `(offset, len)` ranges of this source's open file with
-    /// BLAKE3 using bounded positional reads and rayon, checking `stopped` between chunks and
-    /// verifying the file did not change afterwards; returns `Ok(None)` if `stopped` fires
+    /// The BLAKE3 of each file-relative range of this source's file, hashed in parallel
+    /// chunks ([`ChunkedHash::UPLOAD`]) through the descriptor checked against the recorded
+    /// identity, and checked again afterwards; returns `Ok(None)` once `stopped` is set, which
+    /// is checked before every chunk
     pub(crate) fn blake3_file_ranges(
         &self,
-        ranges: &[(u64, u64)],
+        ranges: &[LocalRange],
         stopped: Option<&AtomicBool>,
     ) -> Result<Option<Vec<Blake3Hex>>> {
         let is_stopped = || stopped.is_some_and(|flag| flag.load(Ordering::Acquire));
@@ -262,85 +257,29 @@ impl UploadSource {
         }
         let active = self.activate()?;
         let file = active.open_file()?;
-        let mut hashers: Vec<blake3::Hasher> =
-            (0..ranges.len()).map(|_| blake3::Hasher::new()).collect();
-        let bounds: Vec<(u64, u64)> = ranges
-            .iter()
-            .map(|&(offset, len)| (offset, offset.saturating_add(len)))
-            .collect();
-
-        // merge overlapping or adjacent non-empty ranges so whole-file + split ranges are read
-        // from disk in a single sequential pass without reading gaps
-        let mut intervals: Vec<(u64, u64)> = bounds
-            .iter()
-            .copied()
-            .filter(|(start, end)| end > start)
-            .collect();
-        intervals.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
-        for (start, end) in intervals {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-
-        let max_interval = merged
-            .iter()
-            .map(|(start, end)| end - start)
-            .max()
-            .unwrap_or(0);
-        if max_interval > 0 {
-            let buf_len =
-                usize::try_from(max_interval.min(HASH_CHUNK as u64)).expect("at most HASH_CHUNK");
-            let mut buf = vec![0u8; buf_len];
-            for (interval_start, interval_end) in merged {
-                let mut pos = interval_start;
-                while pos < interval_end {
-                    if is_stopped() {
-                        return Ok(None);
-                    }
-                    let take = usize::try_from((interval_end - pos).min(buf.len() as u64))
-                        .expect("fits hash chunk buffer");
-                    read_file_exact_at(file, &active.path, &mut buf[..take], pos)?;
-                    let chunk_end = pos + take as u64;
-                    for (hasher, &(r_start, r_end)) in hashers.iter_mut().zip(&bounds) {
-                        if r_end <= pos || r_start >= chunk_end {
-                            continue;
-                        }
-                        let ov_start = pos.max(r_start);
-                        let ov_end = chunk_end.min(r_end);
-                        let slice = &buf[(ov_start - pos) as usize..(ov_end - pos) as usize];
-                        if slice.len() >= RAYON_THRESHOLD {
-                            hasher.update_rayon(slice);
-                        } else {
-                            hasher.update(slice);
-                        }
-                    }
-                    pos = chunk_end;
-                }
-            }
-        }
-
+        let Some(hashes) = ChunkedHash::UPLOAD.hash_ranges(
+            ranges,
+            |buf, at| read_file_exact_at(file, &active.path, buf, at),
+            is_stopped,
+        )?
+        else {
+            return Ok(None);
+        };
         if is_stopped() {
             return Ok(None);
         }
         active.check_unchanged()?;
-        let results = hashers
-            .into_iter()
-            .map(|hasher| Blake3Hex::from_bytes(*hasher.finalize().as_bytes()))
-            .collect();
-        Ok(Some(results))
+        Ok(Some(hashes))
     }
 
-    /// Hashes this source's own range `[offset, offset + len)` with BLAKE3 using bounded
-    /// positional reads and rayon; returns `Ok(None)` if `stopped` fires
+    /// The BLAKE3 of this source's own range, as [`UploadSource::blake3_file_ranges`] hashes it
     pub(crate) fn blake3_range(&self, stopped: Option<&AtomicBool>) -> Result<Option<Blake3Hex>> {
+        let range = LocalRange {
+            offset: self.offset,
+            len: self.len,
+        };
         Ok(self
-            .blake3_file_ranges(&[(self.offset, self.len)], stopped)?
+            .blake3_file_ranges(&[range], stopped)?
             .map(|hashes| hashes[0]))
     }
 }
@@ -389,4 +328,51 @@ pub(crate) fn read_file_exact_at(
         at += slice.len() as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Hash throughput of the file at `BLOB_BEAM_HASH_BENCH_FILE`, whole and as a split group
+    /// (the whole file plus three ranges, two hashes per byte), from disk and from page cache;
+    /// run with `just bench-hash <file>`
+    #[test]
+    #[ignore = "local hash benchmark; run with `just bench-hash <file>`"]
+    fn bench_hash_throughput() {
+        let path =
+            std::env::var_os("BLOB_BEAM_HASH_BENCH_FILE").expect("BLOB_BEAM_HASH_BENCH_FILE");
+        let source = UploadSource::open(&path).unwrap();
+        let len = source.len();
+        let split = len.div_ceil(3).next_multiple_of(16 << 20);
+        let mut group = vec![LocalRange { offset: 0, len }];
+        let mut offset = 0;
+        while offset < len {
+            let range_len = split.min(len - offset);
+            group.push(LocalRange {
+                offset,
+                len: range_len,
+            });
+            offset += range_len;
+        }
+        let gib = len as f64 / f64::from(1u32 << 30);
+        for (shape, ranges) in [("whole", &group[..1]), ("group", &group[..])] {
+            for cache in ["disk", "cached"] {
+                if cache == "disk" {
+                    source.drop_cache(0, len);
+                }
+                let started = Instant::now();
+                let hashes = source.blake3_file_ranges(ranges, None).unwrap().unwrap();
+                let secs = started.elapsed().as_secs_f64();
+                let first = hashes[0];
+                println!(
+                    "{shape:>5} {cache:>6}: {gib:.2} GiB in {secs:.2}s = {:.2} GiB/s, {} hashes, whole {first}",
+                    gib / secs,
+                    hashes.len()
+                );
+            }
+        }
+    }
 }

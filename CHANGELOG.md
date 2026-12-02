@@ -21,8 +21,19 @@ All notable changes to blob-beam are listed here. The format follows
   (`UploadPlan::growing`).
 - `UploadCounters::buffered_bytes` and `peak_buffered_bytes`.
 
+### Fixed
+
+- A plan with metadata digests no longer hangs when hashed split ranges wait for an open slot
+  held back for a larger job whose hash waits for the budget those ranges hold.
+
 ### Changed
 
+- Metadata digests (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`) hash each
+  range in 4 MiB chunks on 32 parallel readers instead of one serial read loop, and a split
+  range shares the whole file's reads.
+- A plan's hash stage starts the next unit once the hashed bytes waiting to upload are at most
+  `hash_ahead_bytes`, whatever the unit's size, so hashing a file larger than the budget
+  overlaps the previous file's upload instead of waiting for it to finish.
 - `UploadReport::source` is an `Option<PathBuf>`, `None` for a stream.
 - `UploadPlan` has a `growing` field; build plans with `..UploadPlan::default()` or set it.
 

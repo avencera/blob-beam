@@ -30,6 +30,10 @@ check: fmt clippy test lib-deps
 bench-upload:
     cargo test --release --test bench_upload -- --ignored --nocapture
 
+# BLAKE3 hash-ahead throughput of one local file, from disk and from page cache
+bench-hash file:
+    BLOB_BEAM_HASH_BENCH_FILE={{file}} cargo test --release --lib -- --ignored --nocapture bench_hash_throughput
+
 # build the crate as crates.io receives it, then build it as a dependency with each
 # feature set, the way a downstream crate would
 package *args:
