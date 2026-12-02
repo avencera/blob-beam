@@ -97,7 +97,7 @@ use tokio::task::JoinSet;
 use crate::s3proto::UploadId;
 use crate::transport::LaneCap;
 use crate::types::Blake3Hex;
-use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::digest::{HashRange, PartHash, PartTree, RangeDigest};
 use crate::upload::file::LocalRange;
 use crate::upload::growing::PreparedGrowing;
 use crate::upload::limits::MAX_PARTS;
@@ -510,7 +510,7 @@ struct ReadyJob {
     index: usize,
     prepared: PreparedUpload,
     metadata: ObjectMetadata,
-    precomputed_blake3: Option<Blake3Hex>,
+    hashed_ahead: Option<RangeDigest>,
     whole_tree: Option<PartTree>,
     hash_alloc: Option<HashAllocation>,
 }
@@ -627,25 +627,27 @@ pub(super) async fn run_single(
     // a caller that drops this future stops the hash on the blocking pool
     let _stop = StopOnDrop(signal.clone());
     let mut metadata = prepared.job.metadata.clone();
-    let mut precomputed_blake3 = None;
+    let mut hashed_ahead = None;
     if let Some(key) = prepared.job.digest.metadata_key() {
         let source = prepared.job.source.clone();
         let hash_signal = signal.clone();
+        // a skip check compares this pass's CRC, so the source is not read again for it
+        let crc = prepared.job.overwrite.skips_matching();
         let digest = tokio::task::spawn_blocking(move || {
-            source.blake3_range(Some(hash_signal.stopped_flag()))
+            source.digest_range(crc, Some(hash_signal.stopped_flag()))
         })
         .await
         .map_err(|err| eyre!("the hash task failed: {err}"))??
         .ok_or_else(|| eyre!("the hash task was interrupted"))?;
-        metadata.insert(key.as_str(), &digest.to_string())?;
-        precomputed_blake3 = Some(digest);
+        metadata.insert(key.as_str(), &digest.blake3.to_string())?;
+        hashed_ahead = Some(digest);
     }
 
     let init = SessionInit {
         uploader: uploader.clone(),
         prepared: prepared.clone(),
         metadata,
-        precomputed_blake3,
+        hashed_ahead,
         whole_tree: None,
         activity: None,
         hash_alloc: None,
@@ -1181,7 +1183,7 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob
             index,
             prepared: job.clone(),
             metadata: job.job().metadata.clone(),
-            precomputed_blake3: None,
+            hashed_ahead: None,
             whole_tree,
             hash_alloc: None,
         };
@@ -1261,8 +1263,10 @@ async fn run_hash_ahead(
                 let alloc = HashAllocation::new(budget.clone(), bytes);
                 let source = prepared.job().source.clone();
                 let sig = signal.clone();
+                // a skip check compares this pass's CRC, so the source is not read again for it
+                let crc = prepared.job().overwrite.skips_matching();
                 let hashed = tokio::task::spawn_blocking(move || {
-                    source.blake3_range(Some(sig.stopped_flag()))
+                    source.digest_range(crc, Some(sig.stopped_flag()))
                 })
                 .await
                 .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
@@ -1286,7 +1290,7 @@ async fn run_hash_ahead(
                     return;
                 }
                 let mut metadata = prepared.job().metadata.clone();
-                if let Err(err) = metadata.insert(key.as_str(), &digest.to_string()) {
+                if let Err(err) = metadata.insert(key.as_str(), &digest.blake3.to_string()) {
                     signal.trigger(err);
                     return;
                 }
@@ -1295,7 +1299,7 @@ async fn run_hash_ahead(
                     index,
                     prepared: *prepared,
                     metadata,
-                    precomputed_blake3: Some(digest),
+                    hashed_ahead: Some(digest),
                     whole_tree,
                     hash_alloc: Some(alloc),
                 };
@@ -1314,19 +1318,27 @@ async fn run_hash_ahead(
                 // guard the whole allocation until it is split across the group's ReadyJobs
                 let group_guard = HashAllocation::new(budget.clone(), bytes);
                 let first_source = jobs[0].1.job().source.clone();
-                let mut ranges: Vec<LocalRange> = Vec::with_capacity(1 + jobs.len());
-                ranges.push(LocalRange {
-                    offset: 0,
-                    len: bytes,
+                let mut ranges: Vec<HashRange> = Vec::with_capacity(1 + jobs.len());
+                ranges.push(HashRange {
+                    range: LocalRange {
+                        offset: 0,
+                        len: bytes,
+                    },
+                    crc: false,
                 });
                 let mut per_job_slot: Vec<Option<usize>> = Vec::with_capacity(jobs.len());
                 for (_, prepared) in &jobs {
                     if prepared.job().digest.metadata_key().is_some() {
                         per_job_slot.push(Some(ranges.len()));
                         let source = &prepared.job().source;
-                        ranges.push(LocalRange {
-                            offset: source.offset(),
-                            len: source.len(),
+                        ranges.push(HashRange {
+                            range: LocalRange {
+                                offset: source.offset(),
+                                len: source.len(),
+                            },
+                            // a skip check compares this pass's CRC, so the range is not read
+                            // again for it
+                            crc: prepared.job().overwrite.skips_matching(),
                         });
                     } else {
                         per_job_slot.push(None);
@@ -1334,7 +1346,7 @@ async fn run_hash_ahead(
                 }
                 let sig = signal.clone();
                 let hashed = tokio::task::spawn_blocking(move || {
-                    first_source.blake3_file_ranges(&ranges, Some(sig.stopped_flag()))
+                    first_source.digest_file_ranges(&ranges, Some(sig.stopped_flag()))
                 })
                 .await
                 .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
@@ -1357,7 +1369,7 @@ async fn run_hash_ahead(
                 if signal.is_stopped() {
                     return;
                 }
-                let whole_digest = hashes[0];
+                let whole_digest = hashes[0].blake3;
                 group_precomputed.lock().expect("group hashes lock")[group_index] =
                     Some(whole_digest);
 
@@ -1374,7 +1386,8 @@ async fn run_hash_ahead(
                     let obj_digest = slot.map(|pos| hashes[pos]);
                     if let (Some(obj_key), Some(digest)) =
                         (prepared.job().digest.metadata_key(), obj_digest)
-                        && let Err(err) = metadata.insert(obj_key.as_str(), &digest.to_string())
+                        && let Err(err) =
+                            metadata.insert(obj_key.as_str(), &digest.blake3.to_string())
                     {
                         signal.trigger(err);
                         return;
@@ -1387,7 +1400,7 @@ async fn run_hash_ahead(
                             index,
                             prepared,
                             metadata,
-                            precomputed_blake3: obj_digest,
+                            hashed_ahead: obj_digest,
                             whole_tree: None,
                             hash_alloc: Some(HashAllocation::new(budget.clone(), job_bytes)),
                         },
@@ -1586,7 +1599,7 @@ impl LargeDriver {
                     uploader: self.uploader.clone(),
                     prepared: ready.prepared,
                     metadata: ready.metadata,
-                    precomputed_blake3: ready.precomputed_blake3,
+                    hashed_ahead: ready.hashed_ahead,
                     whole_tree: ready.whole_tree,
                     activity: Some(self.activity.clone()),
                     hash_alloc: ready.hash_alloc,
@@ -1745,7 +1758,7 @@ fn spawn_small_job(
         uploader,
         prepared: ready.prepared,
         metadata: ready.metadata,
-        precomputed_blake3: ready.precomputed_blake3,
+        hashed_ahead: ready.hashed_ahead,
         whole_tree: ready.whole_tree,
         activity: Some(activity),
         hash_alloc: ready.hash_alloc,

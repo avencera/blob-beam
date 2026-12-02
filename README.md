@@ -121,7 +121,7 @@ match report.outcome {
 `Overwrite::IfChecksumDiffers` replaces the object unless it already holds the source's bytes,
 in which case nothing is sent and the outcome is `UploadOutcome::Skipped` (see
 [Skipping objects already stored](#skipping-objects-already-stored)). `Overwrite::Always`, the
-usual choice, sends no `HeadObject` at all.
+usual choice, sends no `HeadObject` before the upload (only resume recovery may send one).
 
 `Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
 type, version ID, user metadata), or `None`. `Uploader::list_uploads` and
@@ -557,21 +557,24 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
 library) re-runs an upload without sending bytes the bucket already has, with no journal or
 `x-amz-meta-*` digest needed: a retry from another machine, or an idempotent re-sync of large
 objects over a slow link. Each object takes one more request first, and the default
-(`Overwrite::Always`) sends none.
+(`Overwrite::Always`) adds none.
 
 1. **HEAD.** Before any `PutObject` or `CreateMultipartUpload`, one `HeadObject` with
-   `x-amz-checksum-mode: ENABLED`, under the same connection budget as every other request.
+   `x-amz-checksum-mode: ENABLED`, under the same connection budget as every other request and
+   retried like any other on a transient failure.
 2. **Upload at once** when the key is missing (`404`, or a `403` for a caller without
    `s3:ListBucket`, which hides whether it exists), the stored size differs, the store returns
    no full-object CRC-64/NVME (R2, MinIO and other stores that keep none, or an object written
    without one), the object lacks one of the upload's metadata entries (`--meta` and
    `--blake3-meta` digests; entries only the stored object has are not compared), or the HEAD
-   fails. The file has not been read yet.
-3. **Compare** otherwise (a `comparing` line on stderr): the file is read once, the way the
-   upload would read it (pool buffers, direct reads for multipart parts where the filesystem
-   allows), and checksummed with CRC-64/NVME on the blocking pool, with the BLAKE3 report of
-   `--blake3` (and a whole-file `WholeFileDigestMode::Report`) hashed in the same pass. The
-   file's identity is checked again afterwards.
+   fails. The file has not been read yet, except by the hash a `--blake3-meta` digest
+   (`ContentDigest::Metadata`) needs whatever the HEAD finds, which runs first.
+3. **Compare** otherwise. When a `--blake3-meta` hash ran first, it took the CRC-64/NVME in
+   the same pass, so nothing is read again. Otherwise (a `comparing` line on stderr) the file
+   is read once, the way the upload would read it (pool buffers, direct reads for multipart
+   parts where the filesystem allows), and checksummed with CRC-64/NVME on the blocking pool,
+   with the BLAKE3 report of `--blake3` (and a whole-file `WholeFileDigestMode::Report`)
+   hashed in the same pass. The file's identity is checked again afterwards.
 4. **Skip** when the CRCs match: no `PutObject`, `CreateMultipartUpload` or `UploadPart`, and
    the outcome is `skipped` (`already stored` in text output) with the stored ETag, CRC and
    version ID, plus the BLAKE3 from that read. A whole-file BLAKE3 over split ranges stays
@@ -579,8 +582,10 @@ objects over a slow link. Each object takes one more request first, and the defa
 5. **Upload** when they differ. A single `PutObject` sends the buffer it just compared, so the
    file is still read once; a multipart upload reads its parts again.
 
-The comparison works with `--checksum none` too (the CRC is computed only to compare, and the
-upload that follows sends none, so the object it writes always uploads the next time).
+The comparison works with `--checksum none` too: the CRC is computed only to compare, and the
+upload that follows sends none. Whether the next run can skip the object it writes depends on
+the store: S3 adds a full-object CRC-64/NVME of its own to an object uploaded without a
+checksum, and stores that keep none make the next run upload again.
 `--skip-existing checksum` conflicts with `--if-absent` and `--if-match`, and `put -` refuses
 it, since a stream's bytes are not known before they are sent. No condition rides on the
 upload, so a write landing between the HEAD and the upload is replaced, as without the flag.

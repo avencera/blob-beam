@@ -13,7 +13,8 @@
 //!
 //! [`ChunkedHash`] uses the same trees to hash byte ranges of a file before upload: each range
 //! is cut into power-of-two chunks from its own start, the chunks are read and hashed on
-//! several threads at once, and each range's chunk values are merged into its BLAKE3
+//! several threads at once, and each range's chunk values are merged into its BLAKE3 (and, when
+//! asked, its chunk CRC-64/NVMEs into the range's CRC)
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,6 +28,7 @@ use blake3::hazmat::{
 use eyre::{Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::checksum::Crc64Nvme;
 use crate::types::Blake3Hex;
 use crate::upload::file::LocalRange;
 use crate::upload::metadata::MetadataName;
@@ -237,6 +239,28 @@ pub(crate) struct ChunkedHash {
     readers: NonZeroUsize,
 }
 
+/// A byte range [`ChunkedHash::hash_ranges`] hashes, and whether it also takes the range's
+/// CRC-64/NVME in the same pass
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashRange {
+    pub(crate) range: LocalRange,
+    pub(crate) crc: bool,
+}
+
+/// What [`ChunkedHash::hash_ranges`] gives for one [`HashRange`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RangeDigest {
+    pub(crate) blake3: Blake3Hex,
+    /// Set exactly when [`HashRange::crc`] asked for it
+    pub(crate) crc: Option<Crc64Nvme>,
+}
+
+/// One chunk's BLAKE3 subtree hash and, when its range asked, its CRC-64/NVME
+type ChunkValue = (PartHash, Option<Crc64Nvme>);
+
+/// A [`ChunkValue`] with its range index and chunk number in that range
+type ChunkDigest = (usize, u64, ChunkValue);
+
 /// One positional read and the range chunks hashed from it
 struct ChunkRead {
     start: u64,
@@ -253,7 +277,7 @@ struct ChunkTarget {
 
 /// One reader's chunk hashes, or why it stopped early
 enum ReaderRun {
-    Done(Vec<(usize, u64, PartHash)>),
+    Done(Vec<ChunkDigest>),
     Stopped,
 }
 
@@ -268,24 +292,25 @@ impl ChunkedHash {
         readers: NonZeroUsize::new(32).expect("non-zero"),
     };
 
-    /// The BLAKE3 of each range of one input, in order; `read` fills a buffer from a file
-    /// offset and fails if the input is shorter. Returns `Ok(None)` once `stopped` says so,
-    /// checked before every chunk
+    /// The BLAKE3 of each range of one input, in order, with the CRC-64/NVME of each range that
+    /// asks for it; `read` fills a buffer from a file offset and fails if the input is shorter.
+    /// Returns `Ok(None)` once `stopped` says so, checked before every chunk
     pub(crate) fn hash_ranges<R, S>(
         &self,
-        ranges: &[LocalRange],
+        ranges: &[HashRange],
         read: R,
         stopped: S,
-    ) -> Result<Option<Vec<Blake3Hex>>>
+    ) -> Result<Option<Vec<RangeDigest>>>
     where
         R: Fn(&mut [u8], u64) -> Result<()> + Sync,
         S: Fn() -> bool + Sync,
     {
-        let trees = ranges
+        let local: Vec<LocalRange> = ranges.iter().map(|hashed| hashed.range).collect();
+        let trees = local
             .iter()
             .map(|range| PartTree::new(range.len, self.chunk))
             .collect::<Result<Vec<_>>>()?;
-        let reads = self.plan_reads(ranges, &trees);
+        let reads = self.plan_reads(&local, &trees);
         let buf_len = reads.iter().map(|read| read.len).max().unwrap_or(0);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
@@ -305,9 +330,10 @@ impl ChunkedHash {
                     return Err(error);
                 }
                 for target in &chunk.targets {
-                    let hash =
-                        trees[target.range].hash_part_rayon(target.part, &bytes[..target.len]);
-                    hashes.push((target.range, target.part, hash));
+                    let bytes = &bytes[..target.len];
+                    let hash = trees[target.range].hash_part_rayon(target.part, bytes);
+                    let crc = ranges[target.range].crc.then(|| Crc64Nvme::of(bytes));
+                    hashes.push((target.range, target.part, (hash, crc)));
                 }
             }
         };
@@ -337,7 +363,7 @@ impl ChunkedHash {
             })
         };
 
-        let mut parts: Vec<Vec<Option<PartHash>>> = trees
+        let mut parts: Vec<Vec<Option<ChunkValue>>> = trees
             .iter()
             .map(|tree| vec![None; usize::try_from(tree.parts()).expect("part count fits usize")])
             .collect();
@@ -345,9 +371,9 @@ impl ChunkedHash {
         for run in runs {
             match run? {
                 ReaderRun::Done(hashes) => {
-                    for (range, part, hash) in hashes {
+                    for (range, part, value) in hashes {
                         parts[range][usize::try_from(part).expect("part index fits usize")] =
-                            Some(hash);
+                            Some(value);
                     }
                 }
                 ReaderRun::Stopped => stopped_early = true,
@@ -358,13 +384,34 @@ impl ChunkedHash {
         }
         trees
             .iter()
+            .zip(&local)
             .zip(parts)
-            .map(|(tree, hashes)| {
-                let hashes = hashes
+            .map(|((tree, range), chunks)| {
+                let chunks = chunks
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
                     .expect("every chunk of every range was read");
-                tree.finish(&hashes)
+                let hashes: Vec<PartHash> = chunks.iter().map(|&(hash, _)| hash).collect();
+                // chunks are cut from the range's start, so each is `chunk` bytes but the last
+                let crc = chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(part, &(_, crc))| {
+                        let from = part as u64 * self.chunk;
+                        crc.map(|crc| (crc, (range.len - from).min(self.chunk)))
+                    })
+                    .try_fold(None, |whole: Option<Crc64Nvme>, chunk| {
+                        let (crc, len) = chunk?;
+                        Some(Some(match whole {
+                            None => crc,
+                            Some(before) => before.combine(crc, len),
+                        }))
+                    })
+                    .flatten();
+                Ok(RangeDigest {
+                    blake3: tree.finish(&hashes)?,
+                    crc,
+                })
             })
             .collect::<Result<Vec<_>>>()
             .map(Some)
@@ -484,11 +531,23 @@ mod tests {
         }
     }
 
+    /// Every other range of `ranges` (the first, third, ...) also asks for its CRC
+    fn hash_ranges(ranges: &[LocalRange]) -> Vec<HashRange> {
+        ranges
+            .iter()
+            .enumerate()
+            .map(|(index, &range)| HashRange {
+                range,
+                crc: index % 2 == 0,
+            })
+            .collect()
+    }
+
     /// Hashes `ranges` of `data` read from memory, failing a read past the end like a shrunk
     /// file
-    fn hash_in_memory(hash: ChunkedHash, data: &[u8], ranges: &[LocalRange]) -> Vec<Blake3Hex> {
+    fn hash_in_memory(hash: ChunkedHash, data: &[u8], ranges: &[LocalRange]) -> Vec<RangeDigest> {
         hash.hash_ranges(
-            ranges,
+            &hash_ranges(ranges),
             |buf, at| {
                 let at = usize::try_from(at).unwrap();
                 let Some(bytes) = data.get(at..at + buf.len()) else {
@@ -503,14 +562,16 @@ mod tests {
         .unwrap()
     }
 
-    fn expected(data: &[u8], ranges: &[LocalRange]) -> Vec<Blake3Hex> {
-        ranges
+    fn expected(data: &[u8], ranges: &[LocalRange]) -> Vec<RangeDigest> {
+        hash_ranges(ranges)
             .iter()
-            .map(|r| {
-                let start = r.offset as usize;
-                Blake3Hex::from_bytes(
-                    *blake3::hash(&data[start..start + r.len as usize]).as_bytes(),
-                )
+            .map(|hashed| {
+                let start = hashed.range.offset as usize;
+                let bytes = &data[start..start + hashed.range.len as usize];
+                RangeDigest {
+                    blake3: Blake3Hex::from_bytes(*blake3::hash(bytes).as_bytes()),
+                    crc: hashed.crc.then(|| Crc64Nvme::of(bytes)),
+                }
             })
             .collect()
     }
@@ -604,7 +665,7 @@ mod tests {
         let data = bytes(8 * 1024);
         let hash = chunked(1024, 4);
         let short = hash.hash_ranges(
-            &[range(0, 9 * 1024)],
+            &hash_ranges(&[range(0, 9 * 1024)]),
             |buf, at| {
                 let at = usize::try_from(at).unwrap();
                 let Some(bytes) = data.get(at..at + buf.len()) else {
@@ -621,7 +682,7 @@ mod tests {
         let reads = AtomicUsize::new(0);
         let stopped = hash
             .hash_ranges(
-                &[range(0, 8 * 1024)],
+                &hash_ranges(&[range(0, 8 * 1024)]),
                 |buf, _| {
                     reads.fetch_add(1, Ordering::Relaxed);
                     buf.fill(0);

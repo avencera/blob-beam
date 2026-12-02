@@ -187,13 +187,17 @@ pub enum Overwrite {
     /// `s3:ListBucket`), another size, no full-object CRC-64/NVME (a store that keeps none, or an
     /// object written without one), other metadata, or a failed `HEAD` uploads at once without
     /// reading the source first; a CRC that differs uploads after that one read. Entries the
-    /// stored object has beyond this upload's metadata are not compared.
+    /// stored object has beyond this upload's metadata are not compared. With a
+    /// [`crate::upload::ContentDigest::Metadata`] digest, the source is hashed before the
+    /// `HEAD` (the metadata needs it whatever the `HEAD` finds), and that pass takes the CRC
+    /// too, so the comparison reads nothing more.
     ///
     /// The check is independent of [`ChecksumMode`]: with [`ChecksumMode::None`] the CRC is
     /// computed only for the comparison, and an upload then sends none, so a later check of the
-    /// object it writes always uploads. No condition is sent, so a write landing between the
-    /// `HEAD` and the upload is replaced as with [`Overwrite::Always`], and a journaled
-    /// multipart upload of either mode resumes under the other.
+    /// object it writes finds a CRC only if the store adds its own (S3 does). No condition is
+    /// sent, so a write landing between the `HEAD` and the upload is replaced as with
+    /// [`Overwrite::Always`], and a journaled multipart upload of either mode resumes under the
+    /// other.
     ///
     /// CRC-64/NVME catches accidental differences and partial writes; it is not a cryptographic
     /// hash, so it does not protect against someone with write access to the bucket who stores

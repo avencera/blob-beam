@@ -2,7 +2,8 @@
 //! upload without a comparison read when the stored object is missing, hidden by a `403`,
 //! another size, without a full-object CRC-64/NVME or without this upload's metadata, a skip
 //! with exact BLAKE3 reports (whole-file groups of skipped and uploaded ranges included) when
-//! the CRCs match, the new bytes when they differ, and streams refused
+//! the CRCs match, no comparison read when a metadata digest's hash took the CRC, the new bytes
+//! when they differ, and streams refused
 
 use blob_beam::checksum::Crc64Nvme;
 use blob_beam::upload::{
@@ -161,6 +162,27 @@ async fn a_missing_or_hidden_object_uploads_without_a_comparison_read() {
     assert_eq!(mock.requests_of(Op::HeadObject).len(), 3);
     assert_eq!(comparisons(&events), 0);
     assert!(joined(&events).is_empty(), "{}", joined(&events));
+
+    // a HEAD that fails once is retried, and the report counts the retry
+    mock.fault(
+        Op::HeadObject,
+        None,
+        Fault::Reply {
+            status: 503,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        1,
+    );
+    let report = run(
+        &uploader,
+        skip_job(&small, &mock, "hidden", ContentDigest::None),
+    )
+    .await;
+    skipped(&report);
+    assert_eq!(report.retries, 1);
+    assert_eq!(mock.requests_of(Op::HeadObject).len(), 5);
+    assert_eq!(mock.requests_of(Op::PutObject).len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -376,11 +398,12 @@ async fn the_stored_object_must_carry_this_uploads_metadata() {
     );
     assert_eq!(comparisons(&events), 0);
 
-    // now it carries it: skipped, reporting the hash-ahead BLAKE3
+    // now it carries it: skipped, reporting the hash-ahead BLAKE3, whose pass also took the CRC
     let report = run(&uploader, skip_job(&path, &mock, "m", digest.clone())).await;
     skipped(&report);
     assert_eq!(report.blake3.unwrap().to_string(), digest_hex);
     assert_eq!(mock.requests_of(Op::PutObject).len(), 1);
+    assert_eq!(comparisons(&events), 0);
 
     // other user metadata is uploaded; metadata only the stored object has is not compared
     let mut metadata = ObjectMetadata::new();
@@ -395,7 +418,91 @@ async fn the_stored_object_must_carry_this_uploads_metadata() {
     skipped(&run(&uploader, without_run).await);
     skipped(&run(&uploader, with_run).await);
     assert_eq!(mock.requests_of(Op::PutObject).len(), 2);
-    assert_eq!(comparisons(&events), 3);
+    assert_eq!(comparisons(&events), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_digest_compares_the_crc_its_hash_took() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (large, large_bytes) = source(dir.path(), "large.bin", 2 * PART + 7, 15);
+    let (uploader, events) = uploader();
+    let digest = ContentDigest::metadata("blake3").unwrap();
+    let crc = Crc64Nvme::from_u64(crc64nvme(&large_bytes));
+
+    // a multipart upload, then a rerun skipped on the CRC its metadata hash took
+    uploaded(&run(&uploader, skip_job(&large, &mock, "large", digest.clone())).await);
+    let mark = mock.mark();
+    let report = run(&uploader, skip_job(&large, &mock, "large", digest.clone())).await;
+    assert_eq!(skipped(&report).1, crc);
+    assert_eq!(report.blake3.unwrap().to_string(), hex(&large_bytes));
+    let ops: Vec<Op> = mock.requests()[mark..]
+        .iter()
+        .filter_map(|r| r.op)
+        .collect();
+    assert_eq!(ops, [Op::HeadObject]);
+
+    // the stored object keeps the digest but not the bytes: the upload replaces it
+    mock.state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut("/bucket/large")
+        .unwrap()
+        .crc64nvme = Some(crc.value() ^ 1);
+    uploaded(&run(&uploader, skip_job(&large, &mock, "large", digest.clone())).await);
+    assert_eq!(mock.requests_of(Op::CreateMultipartUpload).len(), 2);
+    assert_eq!(
+        mock.object("/bucket/large").unwrap().crc64nvme,
+        Some(crc.value())
+    );
+
+    // a split file with object and whole-file digests: each range's CRC comes from the one
+    // hash pass over the file
+    let ranges = [
+        LocalRange {
+            offset: 0,
+            len: 2 * PART,
+        },
+        LocalRange {
+            offset: 2 * PART,
+            len: 100,
+        },
+    ];
+    let (split, whole) = source(dir.path(), "split.bin", 2 * PART + 100, 16);
+    let mut plan = UploadPlan::default();
+    for (i, range) in ranges.iter().enumerate() {
+        plan.jobs.push(UploadJob {
+            source: UploadSource::open_range(&split, *range).unwrap(),
+            ..skip_job(&split, &mock, &format!("split.{i}"), digest.clone())
+        });
+    }
+    plan.whole_files.push(WholeFileDigest {
+        jobs: vec![0, 1],
+        mode: WholeFileDigestMode::metadata("whole-blake3").unwrap(),
+    });
+    let report = uploader
+        .upload_plan(&plan, BulkUploadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.already_stored(), 0);
+    let mark = mock.mark();
+    let report = uploader
+        .upload_plan(&plan, BulkUploadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.already_stored(), 2);
+    for (object, range) in report.objects.iter().zip(&ranges) {
+        let bytes = &whole[range.offset as usize..][..range.len as usize];
+        assert_eq!(skipped(object).1, Crc64Nvme::from_u64(crc64nvme(bytes)));
+        assert_eq!(object.blake3.unwrap().to_string(), hex(bytes));
+    }
+    assert_eq!(
+        mock.requests().len() - mark,
+        2,
+        "two HEADs and nothing else"
+    );
+    assert_eq!(comparisons(&events), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

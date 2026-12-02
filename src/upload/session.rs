@@ -33,7 +33,7 @@ use crate::transport::{
     HeadReply, LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
 };
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
-use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::digest::{PartHash, PartTree, RangeDigest};
 use crate::upload::file::{ActiveFile, ReadMode};
 use crate::upload::growing::GrowingOrigin;
 use crate::upload::journal::{
@@ -578,7 +578,7 @@ pub(super) struct SessionInit {
     pub(super) uploader: Uploader,
     pub(super) prepared: PreparedUpload,
     pub(super) metadata: ObjectMetadata,
-    pub(super) precomputed_blake3: Option<Blake3Hex>,
+    pub(super) hashed_ahead: Option<RangeDigest>,
     pub(super) whole_tree: Option<PartTree>,
     pub(super) activity: Option<Arc<PlanActivity>>,
     pub(super) hash_alloc: Option<HashAllocation>,
@@ -591,7 +591,7 @@ struct SessionParts {
     origin: Origin,
     shape: Option<Shape>,
     metadata: ObjectMetadata,
-    precomputed_blake3: Option<Blake3Hex>,
+    hashed_ahead: Option<RangeDigest>,
     whole_tree: Option<PartTree>,
     activity: Option<Arc<PlanActivity>>,
     hash_alloc: Option<HashAllocation>,
@@ -617,7 +617,7 @@ impl SessionParts {
             origin: Origin::File(file),
             shape: Some(shape),
             metadata: init.metadata,
-            precomputed_blake3: init.precomputed_blake3,
+            hashed_ahead: init.hashed_ahead,
             whole_tree: init.whole_tree,
             activity: init.activity,
             hash_alloc: init.hash_alloc,
@@ -636,8 +636,9 @@ pub(super) struct Session {
     shape: OnceLock<Shape>,
     /// Effective user metadata (job metadata plus any computed `Metadata` BLAKE3 entries)
     metadata: ObjectMetadata,
-    /// Precomputed object BLAKE3 when `ContentDigest::Metadata` ran ahead
-    precomputed_blake3: Option<Blake3Hex>,
+    /// The object's BLAKE3 when `ContentDigest::Metadata` hashed it ahead, with its
+    /// CRC-64/NVME when that pass also took it for a skip check
+    hashed_ahead: Option<RangeDigest>,
     /// File-level BLAKE3 tree when this object is in a `WholeFileDigestMode::Report` group
     whole_tree: Option<PartTree>,
     activity: Option<Arc<PlanActivity>>,
@@ -894,7 +895,18 @@ pub(super) async fn run_multipart(
         return Ok(SessionRun::Interrupted);
     }
     if let Some(stored) = session.stored().await {
-        match session.scan(&plan, &signal).await {
+        let scan = match session.crc_ahead() {
+            Some(crc) => session.origin.check_unchanged().map(|()| {
+                Some(Scan {
+                    crc,
+                    // the report takes the BLAKE3 hashed ahead
+                    blake3: None,
+                    file_hashes: Vec::new(),
+                })
+            }),
+            None => session.scan(&plan, &signal).await,
+        };
+        match scan {
             Ok(None) => {
                 session.settle_journal(false).await;
                 return Ok(SessionRun::Interrupted);
@@ -1118,7 +1130,7 @@ impl Session {
             origin: parts.origin,
             shape,
             metadata: parts.metadata,
-            precomputed_blake3: parts.precomputed_blake3,
+            hashed_ahead: parts.hashed_ahead,
             whole_tree: parts.whole_tree,
             activity: parts.activity,
             hash_alloc: parts.hash_alloc,
@@ -1171,7 +1183,7 @@ impl Session {
         let shape = self.shape();
         let holds_source = outcome.holds_source();
         let blake3 = multipart_blake3
-            .or(self.precomputed_blake3)
+            .or(self.hashed_ahead.map(|digest| digest.blake3))
             .or_else(|| *self.whole_blake3.lock().expect("blake3 lock"))
             .filter(|_| holds_source);
         UploadReport {
@@ -1422,7 +1434,21 @@ impl Session {
             },
             None => WholeHashing::None,
         };
-        let stored = self.stored().await;
+        let stored = match (self.stored().await, self.crc_ahead()) {
+            (Some(stored), Some(crc)) => {
+                self.origin.check_unchanged()?;
+                if crc == stored.crc {
+                    return Ok(Some(stored.skipped()));
+                }
+                // the CRC hashed ahead differs: upload as if nothing were stored
+                None
+            }
+            (Some(stored), None) => {
+                self.comparing();
+                Some(stored)
+            }
+            (None, _) => None,
+        };
         if signal.is_stopped() {
             return Ok(None);
         }
@@ -2836,7 +2862,11 @@ impl Session {
         if !self.spec.overwrite.skips_matching() {
             return None;
         }
-        let headers = match self.uploader.head_reply(&self.urls).await {
+        let headers = match self
+            .uploader
+            .head_reply(&self.urls, self.retry_notice("HeadObject"))
+            .await
+        {
             Ok(HeadReply::Found(headers)) => headers,
             Ok(HeadReply::Missing | HeadReply::Forbidden(_)) => return None,
             Err(err) => {
@@ -2862,15 +2892,28 @@ impl Session {
         if info.size != self.shape().len || !self.metadata.is_carried_by(&info.metadata) {
             return None;
         }
-        self.emit(UploadEvent::Comparing {
-            target: self.urls.object.clone(),
-            bytes: info.size,
-        });
         Some(Stored {
             etag: info.etag,
             crc,
             version_id: info.version_id,
         })
+    }
+
+    /// The source's CRC-64/NVME from the pass that hashed it ahead for its metadata, when that
+    /// pass took one and the report needs no file-relative hashes it did not keep
+    fn crc_ahead(&self) -> Option<Crc64Nvme> {
+        if self.whole_tree.is_some() {
+            return None;
+        }
+        self.hashed_ahead.and_then(|digest| digest.crc)
+    }
+
+    /// Says the source is read once more to compare it with the stored object
+    fn comparing(&self) {
+        self.emit(UploadEvent::Comparing {
+            target: self.urls.object.clone(),
+            bytes: self.shape().len,
+        });
     }
 
     /// Reads every part of `plan` once for the source's full-object CRC-64/NVME and, in the
@@ -2879,6 +2922,7 @@ impl Session {
     /// cores allow, and checksummed and hashed on the blocking pool. `None` once `signal` stops
     /// the run
     async fn scan(&self, plan: &PartPlan, signal: &FailureSignal) -> Result<Option<Scan>> {
+        self.comparing();
         let pool = &self.uploader.inner.pool;
         let buffers = pool.buffers_of(self.origin.buffer_len(plan.part_size()));
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);

@@ -145,7 +145,7 @@ use eyre::{Result, bail};
 use serde::Serialize;
 
 use crate::checksum::Crc64Nvme;
-use crate::retry::{GaveUp, RetryPolicy, retry};
+use crate::retry::{GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::s3proto::{ETag, UploadId, VersionId};
 use crate::transport::{HeadReply, Transport, TransportConfig};
 use crate::types::{Blake3Hex, RedactedUrl};
@@ -477,7 +477,8 @@ pub enum UploadEvent {
     },
     /// [`Overwrite::IfChecksumDiffers`] found an object of the source's size with a
     /// full-object CRC-64/NVME and this upload's metadata, so the source is read once to
-    /// compare its CRC before anything is sent
+    /// compare its CRC before anything is sent. Not sent when the pass that hashed the source
+    /// ahead for a [`ContentDigest::Metadata`] digest already took its CRC
     Comparing {
         /// The object
         target: RedactedUrl,
@@ -958,34 +959,37 @@ impl Uploader {
     }
 
     async fn head_at(&self, urls: &ObjectUrls) -> Result<Option<RemoteObjectInfo>> {
-        match self.head_reply(urls).await? {
+        let notice = |notice: RetryNotice| {
+            self.emit(UploadEvent::Retrying {
+                target: urls.object.clone(),
+                attempt: notice.attempt,
+                delay: notice.delay,
+                reason: format!("HeadObject: {}", notice.reason),
+            });
+        };
+        match self.head_reply(urls, notice).await? {
             HeadReply::Found(headers) => RemoteObjectInfo::from_headers(&headers).map(Some),
             HeadReply::Missing => Ok(None),
             HeadReply::Forbidden(error) => Err(error),
         }
     }
 
-    /// One checksum-mode `HeadObject` of `urls`, with retries, under the shared transport's
-    /// request budget
-    async fn head_reply(&self, urls: &ObjectUrls) -> Result<HeadReply> {
+    /// One checksum-mode `HeadObject` of `urls`, with retries told to `notice`, under the
+    /// shared transport's request budget
+    async fn head_reply(
+        &self,
+        urls: &ObjectUrls,
+        notice: impl FnMut(RetryNotice),
+    ) -> Result<HeadReply> {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-checksum-mode",
             http::HeaderValue::from_static("ENABLED"),
         );
         let object = urls.remote();
-        retry(
-            &self.inner.config.retry,
-            |notice| {
-                self.emit(UploadEvent::Retrying {
-                    target: urls.object.clone(),
-                    attempt: notice.attempt,
-                    delay: notice.delay,
-                    reason: format!("HeadObject: {}", notice.reason),
-                });
-            },
-            |_| self.inner.transport.head(&object, &headers),
-        )
+        retry(&self.inner.config.retry, notice, |_| {
+            self.inner.transport.head(&object, &headers)
+        })
         .await
         .map_err(GaveUp::into_report)
     }

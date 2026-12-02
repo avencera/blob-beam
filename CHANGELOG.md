@@ -14,9 +14,10 @@ All notable changes to blob-beam are listed here. The format follows
   BLAKE3 report hashed in the same pass) decides whether to skip it. A skipped object is
   `UploadOutcome::Skipped` with exact `UploadReport::blake3` and whole-file BLAKE3 reports,
   also for split files mixing skipped and uploaded ranges. A missing object, another size or
-  a store that keeps no CRC-64/NVME uploads without reading the file first. CRC-64/NVME
-  guards against accidental mismatches and partial writes, not against someone with write
-  access to the bucket. Streams and growing files refuse the mode.
+  a store that keeps no CRC-64/NVME uploads without a comparison read, and the hash of a
+  `ContentDigest::Metadata` digest takes the CRC in the same pass, so a skip reads the file
+  once. CRC-64/NVME guards against accidental mismatches and partial writes, not against
+  someone with write access to the bucket. Streams and growing files refuse the mode.
 - `UploadOutcome::holds_source`, `BulkUploadReport::already_stored` and
   `UploadEvent::Comparing`.
 
