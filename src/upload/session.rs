@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::checksum::{CRC64NVME_HEADER, Crc64Nvme};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, retry_until};
@@ -27,10 +27,10 @@ use crate::s3proto::{
     parse_initiate_multipart_upload, parse_list_parts,
 };
 use crate::source::Auth;
-use crate::transport::{SendProgress, WriteBody, WriteMethod, WriteResponse};
+use crate::transport::{LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse};
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
 use crate::upload::digest::{PartHash, PartTree};
-use crate::upload::file::UploadSource;
+use crate::upload::file::{ActiveFile, ReadMode};
 use crate::upload::growing::GrowingOrigin;
 use crate::upload::journal::{
     Binding, CreateWindow, FullParts, Journal, Loaded, PartRecord, Record, Stage,
@@ -40,7 +40,7 @@ use crate::upload::listing::{AbortOutcome, S3BucketTarget, without_upload_id};
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
 use crate::upload::pool::PoolBuffer;
 use crate::upload::scheduler::{
-    FailureSignal, HashAllocation, LargePartQueue, PartResult, PartTask, PlanActivity,
+    FailureSignal, HashAllocation, LargeLane, LargePartQueue, PartResult, PartTask, PlanActivity,
     SessionOutput,
 };
 use crate::upload::target::{ObjectUrls, S3ObjectTarget};
@@ -131,7 +131,7 @@ impl ObjectSpec {
 #[derive(Clone)]
 pub(super) enum Origin {
     /// A range of a closed file, journaled so a later run resumes it
-    File(UploadSource),
+    File(ActiveFile),
     /// A file another task is still appending to; never journaled
     Growing(GrowingOrigin),
     /// Bytes an [`crate::upload::UploadWriter`] handed over in part buffers; once a part is sent
@@ -142,7 +142,7 @@ pub(super) enum Origin {
 impl Origin {
     fn path(&self) -> Option<&Path> {
         match self {
-            Self::File(source) => Some(source.path()),
+            Self::File(file) => Some(file.source().path()),
             Self::Growing(growing) => Some(growing.path()),
             Self::Stream => None,
         }
@@ -151,26 +151,45 @@ impl Origin {
     /// Where the object starts in its file
     fn offset(&self) -> u64 {
         match self {
-            Self::File(source) => source.offset(),
+            Self::File(file) => file.source().offset(),
             Self::Growing(_) | Self::Stream => 0,
         }
     }
 
-    /// Fills `buf` from object offset `offset`, blocking
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+    /// The buffer a read of `len` bytes needs (more than `len` for a direct read's tail)
+    fn buffer_len(&self, len: u64) -> u64 {
         match self {
-            Self::File(source) => source.read_exact_at(buf, offset),
-            Self::Growing(growing) => growing.read_exact_at(buf, offset),
+            Self::File(file) => file.buffer_len(len),
+            Self::Growing(_) | Self::Stream => len,
+        }
+    }
+
+    /// Reads `len` bytes at object offset `offset` into `buffer`, which is
+    /// [`Origin::buffer_len`] long, blocking
+    fn read_into(&self, buffer: &mut PoolBuffer, offset: u64, len: u64) -> Result<()> {
+        match self {
+            Self::File(file) => file.read_into(buffer, offset, len),
+            Self::Growing(growing) => growing.read_into(buffer, offset, len),
             Self::Stream => {
                 bail!("a streamed part is gone once sent, so it cannot be read again")
             }
         }
     }
 
-    fn drop_cache(&self, offset: u64, len: u64) {
+    /// How the bytes are read: `None` for a stream, which is not read at all
+    fn read_mode(&self) -> Option<ReadMode> {
         match self {
-            Self::File(source) => source.drop_cache(offset, len),
-            Self::Growing(growing) => growing.drop_cache(offset, len),
+            Self::File(file) => Some(file.mode()),
+            Self::Growing(_) => Some(ReadMode::Buffered),
+            Self::Stream => None,
+        }
+    }
+
+    /// Drops whatever buffered reads left in the page cache, once the upload is over; blocking
+    fn drop_cache(&self) {
+        match self {
+            Self::File(file) => file.drop_cache(),
+            Self::Growing(growing) => growing.drop_cache(),
             Self::Stream => {}
         }
     }
@@ -178,7 +197,7 @@ impl Origin {
     /// Fails if the bytes on disk may no longer be the ones sent
     fn check_unchanged(&self) -> Result<()> {
         match self {
-            Self::File(source) => source.check_unchanged(),
+            Self::File(file) => file.source().check_unchanged(),
             Self::Growing(growing) => growing.check_unchanged(),
             Self::Stream => Ok(()),
         }
@@ -242,7 +261,8 @@ struct ChunkDigests {
 impl ChunkDigests {
     /// Checksums and hashes `buffer`, blocking
     fn chunk(self, buffer: PoolBuffer) -> Chunk {
-        let bytes = buffer.as_ref();
+        let frozen = buffer.freeze();
+        let bytes = &frozen[..];
         let crc = self.checksummed.then(|| Crc64Nvme::of(bytes));
         let sha256 = self.signed.then(|| Sha256Hex::digest(bytes));
         let blake3 = self.hashing.hash(bytes);
@@ -278,7 +298,7 @@ impl ChunkDigests {
             }
         };
         Chunk {
-            bytes: buffer.freeze(),
+            bytes: frozen,
             crc,
             sha256,
             blake3,
@@ -441,9 +461,10 @@ struct MultipartCtx<'a> {
 
 /// Which wire counter tracks this write request
 #[derive(Clone, Copy)]
-enum TrackKind {
+enum TrackKind<'a> {
     Control,
-    Part,
+    /// A part, holding a slot in the large lane's request cap when its plan has one
+    Part(Option<&'a Arc<LaneCap>>),
     Put,
 }
 
@@ -539,21 +560,21 @@ struct SessionParts {
 }
 
 impl SessionParts {
-    /// A closed-file session from `init`, reading through the activated `source`
+    /// A closed-file session from `init`, reading through the activated `file`
     fn file(
         init: SessionInit,
-        source: UploadSource,
+        file: ActiveFile,
         marker: WriteMarker,
         ledger: Option<Ledger>,
     ) -> Self {
         let shape = Shape {
-            len: source.len(),
+            len: file.source().len(),
             method: init.prepared.method,
         };
         Self {
             spec: ObjectSpec::of(&init.prepared),
             uploader: init.uploader,
-            origin: Origin::File(source),
+            origin: Origin::File(file),
             shape: Some(shape),
             metadata: init.metadata,
             precomputed_blake3: init.precomputed_blake3,
@@ -683,7 +704,7 @@ pub(super) async fn run_single_put(
         .prepared
         .job
         .source
-        .activate()
+        .activate_reads(init.prepared.reads)
         .wrap_err(context.clone())?;
     let session = Session::new(SessionParts::file(init, source, WriteMarker::new(), None))
         .wrap_err(context.clone())?;
@@ -725,7 +746,7 @@ pub(super) async fn run_multipart(
         .prepared
         .job
         .source
-        .activate()
+        .activate_reads(init.prepared.reads)
         .wrap_err(context.clone())?;
     let journal = Journal::open(&init.uploader.inner.config.state_dir, &init.prepared.job)
         .wrap_err(context.clone())?;
@@ -1001,6 +1022,24 @@ impl<'a> Inflight<'a> {
     }
 }
 
+impl Drop for Session {
+    /// Drops what buffered reads left in the page cache once the upload is over, on the
+    /// blocking pool: once per upload rather than once per part, since many workers dropping
+    /// parts of one file contend on that file's page-cache lock
+    fn drop(&mut self) {
+        if !self.uploader.inner.config.drop_page_cache
+            || self.origin.read_mode() != Some(ReadMode::Buffered)
+        {
+            return;
+        }
+        let origin = self.origin.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || origin.drop_cache())),
+            Err(_) => origin.drop_cache(),
+        }
+    }
+}
+
 impl Session {
     fn new(parts: SessionParts) -> Result<Self> {
         let stats = Stats::default();
@@ -1080,6 +1119,7 @@ impl Session {
             size: shape.len,
             outcome,
             method: shape.method,
+            read_mode: self.origin.read_mode(),
             checksum: self.spec.checksum,
             sent_bytes: self.stats.sent.load(Ordering::Relaxed),
             confirmed_bytes: self.stats.confirmed.load(Ordering::Relaxed),
@@ -1186,16 +1226,17 @@ impl Session {
         url: &RedactedUrl,
         headers: HeaderMap,
         body: WriteBody,
-        track: TrackKind,
+        track: TrackKind<'_>,
         signal: &FailureSignal,
-    ) -> Result<Option<(WriteResponse, OwnedSemaphorePermit)>, AttemptError> {
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
         let mut request = crate::transport::WriteRequest::new(method, url, &self.urls.auth, body);
         request.headers = headers;
-        let (active, plan_active) = match track {
-            TrackKind::Control => (None, None),
-            TrackKind::Part => {
+        let (lane, active, plan_active) = match track {
+            TrackKind::Control => (None, None, None),
+            TrackKind::Part(lane) => {
                 request.progress = Some(self.progress.clone());
                 (
+                    lane,
                     Some(&self.uploader.inner.active_parts),
                     self.activity.as_deref().map(PlanActivity::parts_pair),
                 )
@@ -1203,6 +1244,7 @@ impl Session {
             TrackKind::Put => {
                 request.progress = Some(self.progress.clone());
                 (
+                    None,
                     Some(&self.uploader.inner.active_puts),
                     self.activity.as_deref().map(PlanActivity::puts_pair),
                 )
@@ -1211,7 +1253,7 @@ impl Session {
         self.uploader
             .inner
             .transport
-            .send_write_tracked(request, active, plan_active, Some(signal.stop_pair()))
+            .send_write_tracked(request, lane, active, plan_active, Some(signal.stop_pair()))
             .await
     }
 
@@ -1243,12 +1285,12 @@ impl Session {
             .uploader
             .inner
             .pool
-            .acquire_capped(len, large_cap)
+            .acquire_capped(self.origin.buffer_len(len), large_cap)
             .await?;
         let origin = self.origin.clone();
         let digests = self.chunk_digests(hashing, whole_hashing);
         tokio::task::spawn_blocking(move || -> Result<_> {
-            origin.read_exact_at(buffer.as_mut_slice(), offset)?;
+            origin.read_into(&mut buffer, offset, len)?;
             Ok(digests.chunk(buffer))
         })
         .await
@@ -1273,9 +1315,8 @@ impl Session {
         }
     }
 
-    /// Counts acknowledged bytes, releases their hash-ahead budget and lets the page cache drop
-    /// them
-    fn acknowledged(&self, offset: u64, len: u64) {
+    /// Counts acknowledged bytes and releases their hash-ahead budget
+    fn acknowledged(&self, len: u64) {
         self.stats.confirmed.fetch_add(len, Ordering::Relaxed);
         self.uploader
             .inner
@@ -1283,9 +1324,6 @@ impl Session {
             .fetch_add(len, Ordering::Relaxed);
         if let Some(alloc) = &self.hash_alloc {
             alloc.release_part(len);
-        }
-        if self.uploader.inner.config.drop_page_cache {
-            self.origin.drop_cache(offset, len);
         }
     }
 
@@ -1402,7 +1440,7 @@ impl Session {
             }
         };
         if matches!(outcome, UploadOutcome::Uploaded { .. }) {
-            self.acknowledged(0, len);
+            self.acknowledged(len);
         }
         Ok(Some(outcome))
     }
@@ -2044,12 +2082,13 @@ impl Session {
         })
     }
 
-    /// Executes one part read + checksum/hash + `UploadPart` on a global large-lane worker
+    /// Executes one part read + checksum/hash + `UploadPart` on a global large-lane worker,
+    /// within the caps of `lane` when the plan has a small lane too
     pub(super) async fn execute_part(
         &self,
         upload: &UploadId,
         spec: PartSpec,
-        large_cap: Option<&Arc<Semaphore>>,
+        lane: Option<&LargeLane>,
         signal: &FailureSignal,
     ) -> PartResult {
         if signal.is_stopped() {
@@ -2061,25 +2100,26 @@ impl Session {
                 spec.len,
                 spec.hashing,
                 spec.whole_hashing,
-                large_cap,
+                lane.and_then(|lane| lane.buffers.as_ref()),
             )
             .await
         {
             Ok(chunk) => chunk,
             Err(err) => return PartResult::Failed(err),
         };
-        self.send_part(upload, spec.number, spec.offset, chunk, signal)
+        let requests = lane.and_then(|lane| lane.requests.as_ref());
+        self.send_part(upload, spec.number, chunk, requests, signal)
             .await
     }
 
-    /// Sends `chunk` as part `number` (at object offset `offset`) with its retries, and
+    /// Sends `chunk` as part `number` with its retries, and
     /// acknowledges it once the store has it
     async fn send_part(
         &self,
         upload: &UploadId,
         number: PartNumber,
-        offset: u64,
         chunk: Chunk,
+        requests: Option<&Arc<LaneCap>>,
         signal: &FailureSignal,
     ) -> PartResult {
         if signal.is_stopped() {
@@ -2111,7 +2151,7 @@ impl Session {
                             url,
                             headers,
                             body,
-                            TrackKind::Part,
+                            TrackKind::Part(requests),
                             signal,
                         )
                         .await?
@@ -2133,7 +2173,7 @@ impl Session {
             Ok(Some(etag)) => etag,
             Err(gave_up) => return PartResult::Failed(gave_up.into_report()),
         };
-        self.acknowledged(offset, len);
+        self.acknowledged(len);
         PartResult::Ack(PartAck {
             number,
             etag,
@@ -2780,7 +2820,7 @@ fn classify_complete(
 /// waiting on the same transport budget observe the stop before admission
 fn finish_write<T>(
     signal: &FailureSignal,
-    permit: OwnedSemaphorePermit,
+    permit: RequestSlot,
     result: Result<T, AttemptError>,
 ) -> Result<Option<T>, AttemptError> {
     if matches!(result, Err(AttemptError::Fatal(_))) {

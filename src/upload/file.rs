@@ -1,9 +1,29 @@
 //! The local bytes an upload sends: one open file, a range checked against that file's size,
 //! and the file's identity, so a file changed during the upload is caught before it is
 //! committed
+//!
+//! # Direct reads
+//!
+//! A multipart upload reads its parts around the page cache when it can ([`ReadMode::Direct`]):
+//! `O_DIRECT` on Linux, `F_NOCACHE` on macOS. Many workers reading parts of one large file
+//! through the page cache contend on that file's page-cache lock, inserting pages and then
+//! dropping them again; a direct read lands in the part buffer with neither, and without the
+//! copy out of the cache. `RWF_DONTCACHE` (Linux 6.14) still inserts and removes every page
+//! under that lock, so it saves only the separate drop.
+//!
+//! [`UploadSource::part_reads`] decides when the upload is prepared. On Linux it asks `statx`
+//! for the file's direct-I/O alignment (`STATX_DIOALIGN`, Linux 6.1): a file system that
+//! reports none (tmpfs, most network and FUSE file systems, an older kernel) is read buffered,
+//! as is a range offset or part size that is not a multiple of the alignment. Every direct
+//! read then starts on an aligned offset, and the tail of a range that ends off the alignment
+//! reads up to the next multiple of it into the (larger) buffer, keeping only the range's
+//! bytes; past the end of the file the read is short, and anything shorter than the range is
+//! the file having shrunk, as for a buffered read.
 
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,10 +35,44 @@ use serde::{Deserialize, Serialize};
 use crate::cache::drop_page_cache;
 use crate::types::Blake3Hex;
 use crate::upload::digest::ChunkedHash;
+use crate::upload::pool::PoolBuffer;
 
 /// The largest single `pread`; big parts are read in slices so one read never pins the kernel
 /// for a whole 5 GiB part
 const READ_SLICE: usize = 8 << 20;
+
+/// How an upload reads its file; [`crate::upload::UploadConfig::read_mode`] asks for one, and
+/// each prepared upload settles on what its file allows (see the [module docs](self))
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadMode {
+    /// Around the page cache: `O_DIRECT` into aligned buffers on Linux, `F_NOCACHE` on macOS
+    #[default]
+    Direct,
+    /// Through the page cache
+    Buffered,
+}
+
+/// The file-offset alignment of a direct read; a power of two no larger than [`READ_SLICE`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectAlign(u64);
+
+/// How a prepared upload reads its parts, settled when it was prepared
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartReads {
+    /// Direct reads at file offsets and of lengths that are multiples of the alignment
+    Direct(DirectAlign),
+    Buffered,
+}
+
+impl PartReads {
+    pub(crate) fn mode(self) -> ReadMode {
+        match self {
+            Self::Direct(_) => ReadMode::Direct,
+            Self::Buffered => ReadMode::Buffered,
+        }
+    }
+}
 
 /// A byte range of a local file as asked for, before it is checked against the file
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,20 +280,42 @@ impl UploadSource {
         }
     }
 
-    /// Fills `buf` from `offset` within the range, blocking; a short file is an error, since it
-    /// means the file shrank
-    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let file = self.open_file()?;
-        read_file_exact_at(file, &self.path, buf, self.offset + offset)
+    /// How parts of `part_size` bytes of this range can be read when `wanted` asks for
+    /// [`ReadMode::Direct`]: directly where the file system reports a direct-I/O alignment that
+    /// the range offset, the part size and the pool's buffers all meet, and buffered otherwise
+    pub(crate) fn part_reads(&self, wanted: ReadMode, part_size: u64) -> PartReads {
+        if wanted == ReadMode::Buffered {
+            return PartReads::Buffered;
+        }
+        match direct_align(&self.path) {
+            Some(align)
+                if self.offset.is_multiple_of(align.0) && part_size.is_multiple_of(align.0) =>
+            {
+                PartReads::Direct(align)
+            }
+            _ => PartReads::Buffered,
+        }
     }
 
-    /// Drops `[offset, offset + len)` of the range from the page cache, once it is acknowledged
-    pub(crate) fn drop_cache(&self, offset: u64, len: u64) {
-        if len > 0
-            && let Some(file) = &self.file
-        {
-            drop_page_cache(file, self.offset + offset, len);
-        }
+    /// Activates this source (see [`UploadSource::activate`]) to be read as `reads` says; a
+    /// direct read goes through a second descriptor on the same file, checked against the
+    /// recorded identity like the first
+    pub(crate) fn activate_reads(&self, reads: PartReads) -> Result<ActiveFile> {
+        let source = self.activate()?;
+        let reads = match reads {
+            PartReads::Buffered => ActiveReads::Buffered,
+            PartReads::Direct(align) => {
+                let file = open_direct(source.open_file()?, &source.path).wrap_err_with(|| {
+                    format!("opening {} for direct reads", source.path.display())
+                })?;
+                check_file_unchanged(&file, &source.path, source.identity)?;
+                ActiveReads::Direct {
+                    file: Arc::new(file),
+                    align,
+                }
+            }
+        };
+        Ok(ActiveFile { source, reads })
     }
 
     /// The BLAKE3 of each file-relative range of this source's file, hashed in parallel
@@ -282,6 +358,197 @@ impl UploadSource {
             .blake3_file_ranges(&[range], stopped)?
             .map(|hashes| hashes[0]))
     }
+}
+
+/// An activated source with the descriptor its parts are read through
+#[derive(Clone)]
+pub(crate) struct ActiveFile {
+    source: UploadSource,
+    reads: ActiveReads,
+}
+
+#[derive(Clone)]
+enum ActiveReads {
+    /// Through the source's own descriptor
+    Buffered,
+    /// Through a descriptor opened for direct reads
+    Direct { file: Arc<File>, align: DirectAlign },
+}
+
+impl ActiveFile {
+    pub(crate) fn source(&self) -> &UploadSource {
+        &self.source
+    }
+
+    pub(crate) fn mode(&self) -> ReadMode {
+        match self.reads {
+            ActiveReads::Buffered => ReadMode::Buffered,
+            ActiveReads::Direct { .. } => ReadMode::Direct,
+        }
+    }
+
+    /// The buffer a read of `len` bytes needs: `len`, or for a direct read `len` rounded up to
+    /// the alignment, so an unaligned tail reads whole blocks
+    pub(crate) fn buffer_len(&self, len: u64) -> u64 {
+        match self.reads {
+            ActiveReads::Buffered => len,
+            ActiveReads::Direct { align, .. } => len.next_multiple_of(align.0),
+        }
+    }
+
+    /// Reads `len` bytes at `offset` within the range into `buffer`, which is
+    /// [`ActiveFile::buffer_len`] long, and leaves it `len` long; blocking. A file that ends
+    /// first is an error, since it means the file shrank
+    pub(crate) fn read_into(&self, buffer: &mut PoolBuffer, offset: u64, len: u64) -> Result<()> {
+        let path = &self.source.path;
+        let at = self.source.offset + offset;
+        let (file, direct) = match &self.reads {
+            ActiveReads::Buffered => (self.source.open_file()?, false),
+            ActiveReads::Direct { file, align } => {
+                if !at.is_multiple_of(align.0) || !(buffer.len() as u64).is_multiple_of(align.0) {
+                    bail!(
+                        "a direct read of {} at offset {at} into {} bytes is not aligned to {}",
+                        path.display(),
+                        buffer.len(),
+                        align.0
+                    );
+                }
+                (file.as_ref(), true)
+            }
+        };
+        buffer.fill(|spare| {
+            pread_full(file, spare, at, direct)
+                .map_err(|err| eyre!("reading {}: {err}", path.display()))
+        })?;
+        if (buffer.len() as u64) < len {
+            bail!(
+                "{} shrank during the upload; nothing was committed",
+                path.display()
+            );
+        }
+        buffer.truncate(usize::try_from(len).map_err(|_| eyre!("read too large"))?);
+        Ok(())
+    }
+
+    /// Drops the whole range from the page cache when it was read buffered; a direct read
+    /// never filled it
+    pub(crate) fn drop_cache(&self) {
+        if matches!(self.reads, ActiveReads::Buffered)
+            && self.source.len > 0
+            && let Some(file) = &self.source.file
+        {
+            drop_page_cache(file, self.source.offset, self.source.len);
+        }
+    }
+}
+
+/// Reads into `buf` from file offset `at` until it is full or the file ends, returning the
+/// bytes read; a direct read's offset and length are aligned, and a short direct read is the
+/// end of the file (the next offset would not be aligned)
+fn pread_full(
+    file: &File,
+    buf: &mut [MaybeUninit<u8>],
+    at: u64,
+    direct: bool,
+) -> io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let want = (buf.len() - done).min(READ_SLICE);
+        let offset = libc::off_t::try_from(at + done as u64)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let slice = &mut buf[done..done + want];
+        // SAFETY: `slice` is `want` bytes that pread may write, and `file` keeps the descriptor
+        // open for the call
+        let read =
+            unsafe { libc::pread(file.as_raw_fd(), slice.as_mut_ptr().cast(), want, offset) };
+        let Ok(read) = usize::try_from(read) else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        };
+        done += read;
+        if read == 0 || (direct && read < want) {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// The direct-I/O alignment `statx` reports for `path`, if the file allows direct reads into
+/// pool buffers at all
+#[cfg(target_os = "linux")]
+fn direct_align(path: &Path) -> Option<DirectAlign> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    use crate::upload::pool::BUFFER_ALIGN;
+
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stx = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: `path` is NUL-terminated and `stx` is a writable statx buffer
+    let status = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_DIOALIGN,
+            stx.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: statx succeeded, and the zeroed buffer is a valid statx either way
+    let stx = unsafe { stx.assume_init() };
+    let memory = usize::try_from(stx.stx_dio_mem_align).ok()?;
+    let offset = u64::from(stx.stx_dio_offset_align);
+    let usable = stx.stx_mask & libc::STATX_DIOALIGN != 0
+        && memory > 0
+        && memory <= BUFFER_ALIGN
+        && offset.is_power_of_two()
+        && offset <= READ_SLICE as u64;
+    usable.then_some(DirectAlign(offset))
+}
+
+/// `F_NOCACHE` has no alignment to meet
+#[cfg(target_os = "macos")]
+fn direct_align(_path: &Path) -> Option<DirectAlign> {
+    Some(DirectAlign(1))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn direct_align(_path: &Path) -> Option<DirectAlign> {
+    None
+}
+
+/// A second descriptor on the file `file` has open, for direct reads: `/proc/self/fd` reopens
+/// that same file with `O_DIRECT` (whatever its path names now)
+#[cfg(target_os = "linux")]
+fn open_direct(file: &File, _path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// The path opened again with `F_NOCACHE` set; the caller checks it is still the same file
+#[cfg(target_os = "macos")]
+fn open_direct(_file: &File, path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    // SAFETY: the descriptor is owned by `file`, and F_NOCACHE only sets a flag on it
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_direct(_file: &File, _path: &Path) -> io::Result<File> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn check_file_unchanged(file: &File, path: &Path, expected: FileIdentity) -> Result<()> {
@@ -335,6 +602,102 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::upload::pool::BufferPool;
+
+    const MIB: u64 = 1 << 20;
+
+    fn write_file(path: &Path, len: u64) -> Vec<u8> {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    /// Reads `len` bytes at `offset` of `file`'s range as a part would be read
+    async fn read(pool: &BufferPool, file: &ActiveFile, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let mut buffer = pool.acquire_capped(file.buffer_len(len), None).await?;
+        file.read_into(&mut buffer, offset, len)?;
+        Ok(buffer.freeze().to_vec())
+    }
+
+    #[tokio::test]
+    async fn direct_reads_return_an_unaligned_tail_and_fail_once_the_file_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let len = 3 * MIB + 12_345;
+        let bytes = write_file(&path, len);
+        let source = UploadSource::open(&path).unwrap();
+        let reads = source.part_reads(ReadMode::Direct, MIB);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(
+                matches!(reads, PartReads::Direct(_)),
+                "{} should take direct reads (it is not tmpfs)",
+                dir.path().display()
+            );
+        }
+        assert_eq!(
+            source.part_reads(ReadMode::Buffered, MIB),
+            PartReads::Buffered
+        );
+        let file = source.activate_reads(reads).unwrap();
+        assert_eq!(file.mode(), reads.mode());
+        let pool = BufferPool::new(8 * MIB);
+
+        // a whole part, then the tail, which reads whole blocks into a larger buffer
+        let at = |offset: u64, len: u64| &bytes[offset as usize..(offset + len) as usize];
+        assert_eq!(read(&pool, &file, MIB, MIB).await.unwrap(), at(MIB, MIB));
+        if cfg!(target_os = "linux") {
+            assert!(file.buffer_len(12_345) > 12_345);
+        }
+        assert_eq!(
+            read(&pool, &file, 3 * MIB, 12_345).await.unwrap(),
+            at(3 * MIB, 12_345)
+        );
+
+        // once the file shrinks, the tail is an error rather than fewer bytes
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(3 * MIB + 100)
+            .unwrap();
+        let err = read(&pool, &file, 3 * MIB, 12_345).await.unwrap_err();
+        assert!(err.to_string().contains("shrank"), "{err:#}");
+    }
+
+    #[test]
+    fn a_range_off_the_alignment_reads_buffered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        write_file(&path, 4 * MIB);
+        let range = |offset, len| UploadSource::open_range(&path, LocalRange { offset, len });
+        let aligned = range(MIB, 2 * MIB).unwrap();
+        let unaligned = range(1, 2 * MIB).unwrap();
+        let direct = |source: &UploadSource, part_size| {
+            matches!(
+                source.part_reads(ReadMode::Direct, part_size),
+                PartReads::Direct(_)
+            )
+        };
+        let linux_or_mac = cfg!(any(target_os = "linux", target_os = "macos"));
+        assert_eq!(direct(&aligned, MIB), linux_or_mac);
+        // F_NOCACHE has no alignment, O_DIRECT does
+        let offsets_matter = cfg!(target_os = "linux");
+        assert_eq!(direct(&unaligned, MIB), linux_or_mac && !offsets_matter);
+        assert_eq!(direct(&aligned, MIB + 1), linux_or_mac && !offsets_matter);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmpfs_reads_buffered() {
+        let dir = tempfile::tempdir_in("/dev/shm").expect("a tmpfs at /dev/shm");
+        let path = dir.path().join("a.bin");
+        write_file(&path, 2 * MIB);
+        let source = UploadSource::open(&path).unwrap();
+        assert_eq!(
+            source.part_reads(ReadMode::Direct, MIB),
+            PartReads::Buffered
+        );
+    }
 
     /// Hash throughput of the file at `BLOB_BEAM_HASH_BENCH_FILE`, whole and as a split group
     /// (the whole file plus three ranges, two hashes per byte), from disk and from page cache;
@@ -361,7 +724,7 @@ mod tests {
         for (shape, ranges) in [("whole", &group[..1]), ("group", &group[..])] {
             for cache in ["disk", "cached"] {
                 if cache == "disk" {
-                    source.drop_cache(0, len);
+                    drop_page_cache(source.open_file().unwrap(), 0, 0);
                 }
                 let started = Instant::now();
                 let hashes = source.blake3_file_ranges(ranges, None).unwrap().unwrap();

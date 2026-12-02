@@ -242,6 +242,73 @@ async fn large_lane_runs_lpt_capped_by_max_open_uploads_and_oldest_session_first
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_puts_keep_their_share_of_connections_while_parts_hold_the_rest() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+
+    // six parts that each hold their connection for two seconds, and 32 PUTs of 20 ms each
+    let mut plan = UploadPlan::default();
+    let (big_path, big_bytes) = source(dir.path(), "big.bin", 6 * PART, 400);
+    plan.jobs
+        .push(job(&big_path, target(&mock, "big"), Overwrite::Always));
+    for part in 1..=6 {
+        mock.fault(
+            Op::UploadPart,
+            Some(part),
+            Fault::DelayResponse(Duration::from_secs(2)),
+            1,
+        );
+    }
+    mock.fault(
+        Op::PutObject,
+        None,
+        Fault::DelayResponse(Duration::from_millis(20)),
+        32,
+    );
+    let mut small_expected = Vec::new();
+    for i in 0..32 {
+        let name = format!("small-{i:02}.bin");
+        let (path, bytes) = source(dir.path(), &name, 4096 + i, 410 + i);
+        small_expected.push((format!("/bucket/{name}"), bytes));
+        plan.jobs
+            .push(job(&path, target(&mock, &name), Overwrite::Always));
+    }
+
+    // four connections: while the small lane has a PUT in flight it keeps min(8, 4 / 4) = 1 of
+    // them, so parts hold at most three
+    let (uploader, _) = make_uploader(&state, 4, 8 * PART, MIB);
+    let options = BulkUploadOptions {
+        small_streams: NonZeroUsize::new(8).unwrap(),
+        ..BulkUploadOptions::default()
+    };
+    let report = uploader.upload_plan(&plan, options).await.unwrap();
+    assert_eq!(mock.object("/bucket/big").unwrap().data, big_bytes);
+    for (path, bytes) in &small_expected {
+        assert_eq!(mock.object(path).unwrap().data, *bytes);
+    }
+    // once the small lane drained, parts had all four
+    assert_eq!(report.peak_active_parts, 4);
+
+    // the PUTs kept a connection while the first three parts held the rest, so all of them
+    // went out before those parts were answered; sharing one queue, the PUTs after the first
+    // few would wait behind every queued part
+    let requests = mock.requests();
+    let last_put = requests
+        .iter()
+        .rposition(|request| request.op == Some(Op::PutObject))
+        .unwrap();
+    let parts_before = requests[..last_put]
+        .iter()
+        .filter(|request| request.op == Some(Op::UploadPart))
+        .count();
+    assert!(
+        parts_before <= 3,
+        "{parts_before} parts went before the last PUT"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn small_lane_makes_progress_with_buffer_reservation_and_tracks_activity() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();

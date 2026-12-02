@@ -2,8 +2,20 @@
 //!
 //! A buffer is lent with its share of the budget and only comes back when the last [`Bytes`]
 //! made from it drops, so a request body still held by the connection can never be overwritten
-//! by the next part's read
+//! by the next part's read.
+//!
+//! Every buffer starts on a [`BUFFER_ALIGN`] boundary, so a direct read can land in it. A
+//! buffer's bytes stay uninitialized until a read or a writer fills them: a fresh buffer is
+//! first touched by the thread that reads into it, never zeroed on the async runtime first.
+//!
+//! Buffers do not ask for transparent huge pages: with THP `defrag=madvise`, the kernel's
+//! default, each `MADV_HUGEPAGE` fault runs direct compaction, and on a host with fragmented
+//! memory that cost a third of all CPU samples, mostly in failed compactions whose page
+//! migrations flooded every core with TLB shootdowns
 
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +25,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The budget's unit; permits are counted in KiB so a 5 GiB part fits a `u32` permit count
 const UNIT: u64 = 1024;
+
+/// The alignment of every buffer's start, which bounds the memory alignment a direct read may
+/// ask for
+pub(crate) const BUFFER_ALIGN: usize = 4096;
 
 fn units(len: u64) -> u64 {
     len.div_ceil(UNIT)
@@ -32,8 +48,58 @@ struct Inner {
 
 /// Buffers not lent out, and the capacity of every buffer that exists, lent or not
 struct FreeList {
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<Allocation>,
     allocated: u64,
+}
+
+/// Memory owned like a `Box<[u8]>`, aligned for direct I/O, whose first `init` bytes have been
+/// written at some point and so may be read
+struct Allocation {
+    ptr: NonNull<u8>,
+    capacity: usize,
+    init: usize,
+}
+
+// SAFETY: an allocation owns its memory exclusively, like a `Box<[u8]>`
+unsafe impl Send for Allocation {}
+// SAFETY: shared access only ever reads the initialized prefix
+unsafe impl Sync for Allocation {}
+
+impl Allocation {
+    fn layout(capacity: usize) -> Layout {
+        Layout::from_size_align(capacity, BUFFER_ALIGN).expect("buffer layout")
+    }
+
+    /// `capacity` uninitialized bytes
+    fn new(capacity: usize) -> Self {
+        if capacity == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                capacity,
+                init: 0,
+            };
+        }
+        let layout = Self::layout(capacity);
+        // SAFETY: the layout's size is not zero
+        let ptr = unsafe { alloc(layout) };
+        let Some(ptr) = NonNull::new(ptr) else {
+            handle_alloc_error(layout)
+        };
+        Self {
+            ptr,
+            capacity,
+            init: 0,
+        }
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if self.capacity > 0 {
+            // SAFETY: allocated in `Allocation::new` with this same layout
+            unsafe { dealloc(self.ptr.as_ptr(), Self::layout(self.capacity)) }
+        }
+    }
 }
 
 /// Part buffers bounded by a memory budget
@@ -131,10 +197,9 @@ impl BufferPool {
         let lent = self.inner.lent_units.fetch_add(charge, Ordering::Relaxed) + charge;
         self.inner.peak_units.fetch_max(lent, Ordering::Relaxed);
         let len = usize::try_from(len).map_err(|_| eyre!("buffer too large"))?;
-        let mut buffer = self.take(len);
-        buffer.resize(len, 0);
         Ok(PoolBuffer {
-            buffer,
+            memory: self.take(len),
+            len,
             pool: self.inner.clone(),
             charge,
             _permit: permit,
@@ -148,41 +213,44 @@ impl BufferPool {
     /// A lent buffer's capacity never exceeds the budget share its holder took, so the buffers
     /// lent out never add up to more than the budget: a free buffer is only reused when its
     /// capacity is within the share for `len`
-    fn take(&self, len: usize) -> Vec<u8> {
+    fn take(&self, len: usize) -> Allocation {
         let share = units(len as u64) * UNIT;
         let mut free = self.inner.free.lock().expect("pool lock");
         let best = free
             .buffers
             .iter()
             .enumerate()
-            .filter(|(_, buffer)| buffer.capacity() >= len && buffer.capacity() as u64 <= share)
-            .min_by_key(|(_, buffer)| buffer.capacity())
+            .filter(|(_, buffer)| buffer.capacity >= len && buffer.capacity as u64 <= share)
+            .min_by_key(|(_, buffer)| buffer.capacity)
             .map(|(index, _)| index);
         if let Some(index) = best {
-            let mut buffer = free.buffers.swap_remove(index);
-            buffer.truncate(len);
-            return buffer;
+            return free.buffers.swap_remove(index);
         }
         // the caller holds `len` of the budget, so dropping free buffers always makes room
         let budget = self.inner.total_units * UNIT;
+        let mut evicted = Vec::new();
         while free.allocated + len as u64 > budget {
-            let Some(index) = (0..free.buffers.len()).max_by_key(|&i| free.buffers[i].capacity())
+            let Some(index) = (0..free.buffers.len()).max_by_key(|&i| free.buffers[i].capacity)
             else {
                 break;
             };
             let dropped = free.buffers.swap_remove(index);
-            free.allocated -= dropped.capacity() as u64;
+            free.allocated -= dropped.capacity as u64;
+            evicted.push(dropped);
         }
-        let buffer = Vec::with_capacity(len);
-        free.allocated += buffer.capacity() as u64;
-        buffer
+        free.allocated += len as u64;
+        drop(free);
+        // unmapping and allocating run outside the lock; allocating only reserves address space
+        drop(evicted);
+        Allocation::new(len)
     }
 }
 
-/// A lent buffer; it goes back to the pool when dropped, or, once frozen, when the last
-/// [`Bytes`] clone drops
+/// A lent buffer of `len` bytes; it goes back to the pool when dropped, or, once frozen, when
+/// the last [`Bytes`] clone drops
 pub(crate) struct PoolBuffer {
-    buffer: Vec<u8>,
+    memory: Allocation,
+    len: usize,
     pool: Arc<Inner>,
     /// Budget [`UNIT`]s this buffer holds, whatever its length after a truncate
     charge: u64,
@@ -193,26 +261,79 @@ pub(crate) struct PoolBuffer {
 }
 
 impl PoolBuffer {
-    /// The buffer, to fill
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buffer
+    /// The buffer's length
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
-    /// Shortens the buffer to its first `len` bytes (a stream's last part); its budget share
-    /// is kept until it comes back
+    /// The buffer, to fill by copying in; zeroes whatever was never written first
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.initialize();
+        // SAFETY: the first `len <= init` bytes are initialized and owned by this buffer
+        unsafe { std::slice::from_raw_parts_mut(self.memory.ptr.as_ptr(), self.len) }
+    }
+
+    /// Fills the buffer through `read`, which is handed all `len` bytes, possibly
+    /// uninitialized, writes from their start and returns how many it wrote; the buffer is then
+    /// that long
+    pub(crate) fn fill(
+        &mut self,
+        read: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<usize>,
+    ) -> Result<()> {
+        // SAFETY: `len <= capacity` bytes owned by this buffer, as `MaybeUninit`, so `read` may
+        // only write them
+        let spare =
+            unsafe { std::slice::from_raw_parts_mut(self.memory.ptr.as_ptr().cast(), self.len) };
+        let written = read(spare)?;
+        if written > self.len {
+            bail!(
+                "a read claimed {written} bytes of a {}-byte buffer",
+                self.len
+            );
+        }
+        self.memory.init = self.memory.init.max(written);
+        self.len = written;
+        Ok(())
+    }
+
+    /// Shortens the buffer to its first `len` bytes (a stream's last part, a direct read's
+    /// tail); its budget share is kept until it comes back
     pub(crate) fn truncate(&mut self, len: usize) {
-        self.buffer.truncate(len);
+        self.len = self.len.min(len);
     }
 
     /// Shares the filled buffer without copying
-    pub(crate) fn freeze(self) -> Bytes {
-        Bytes::from_owner(self)
+    pub(crate) fn freeze(mut self) -> Bytes {
+        self.initialize();
+        Bytes::from_owner(Frozen(self))
+    }
+
+    /// Zeroes the bytes up to `len` that no read or write has touched yet
+    fn initialize(&mut self) {
+        let memory = &mut self.memory;
+        if memory.init < self.len {
+            // SAFETY: `init..len` lies inside the allocation
+            unsafe {
+                memory
+                    .ptr
+                    .as_ptr()
+                    .add(memory.init)
+                    .write_bytes(0, self.len - memory.init);
+            }
+            memory.init = self.len;
+        }
     }
 }
 
-impl AsRef<[u8]> for PoolBuffer {
+/// A buffer whose first `len` bytes are initialized, as [`Bytes`] shares it
+struct Frozen(PoolBuffer);
+
+impl AsRef<[u8]> for Frozen {
     fn as_ref(&self) -> &[u8] {
-        &self.buffer
+        let buffer = &self.0;
+        // SAFETY: `freeze` initialized the first `len` bytes, and nothing writes them while
+        // `Bytes` shares them
+        unsafe { std::slice::from_raw_parts(buffer.memory.ptr.as_ptr(), buffer.len) }
     }
 }
 
@@ -221,14 +342,14 @@ impl Drop for PoolBuffer {
         self.pool
             .lent_units
             .fetch_sub(self.charge, Ordering::Relaxed);
-        let buffer = std::mem::take(&mut self.buffer);
-        if buffer.capacity() > 0 {
+        let memory = std::mem::replace(&mut self.memory, Allocation::new(0));
+        if memory.capacity > 0 {
             self.pool
                 .free
                 .lock()
                 .expect("pool lock")
                 .buffers
-                .push(buffer);
+                .push(memory);
         }
     }
 }
@@ -239,6 +360,10 @@ mod tests {
 
     use super::*;
 
+    fn ptr(bytes: &Bytes) -> *const u8 {
+        bytes.as_ptr()
+    }
+
     #[tokio::test]
     async fn buffers_come_back_only_when_the_last_bytes_drop_and_are_reused() {
         let pool = BufferPool::new(8 * 1024);
@@ -248,8 +373,10 @@ mod tests {
 
         let mut first = pool.acquire_capped(4096, None).await.unwrap();
         first.as_mut_slice().fill(7);
-        let first_ptr = first.as_ref().as_ptr();
         let bytes = first.freeze();
+        let first_ptr = ptr(&bytes);
+        assert_eq!(first_ptr as usize % BUFFER_ALIGN, 0, "buffers are aligned");
+        assert!(bytes.iter().all(|&byte| byte == 7));
         let clone = bytes.clone();
         let _second = pool.acquire_capped(4096, None).await.unwrap();
         // the budget is spent until both clones of the first buffer drop
@@ -262,18 +389,19 @@ mod tests {
         assert!(waiting.is_err());
         drop(clone);
         let third = pool.acquire_capped(4000, None).await.unwrap();
-        assert_eq!(third.as_ref().len(), 4000);
-        assert_eq!(
-            third.as_ref().as_ptr(),
-            first_ptr,
-            "the freed buffer is reused"
+        assert_eq!(third.len(), 4000);
+        let third = third.freeze();
+        assert_eq!(ptr(&third), first_ptr, "the freed buffer is reused");
+        assert!(
+            third.iter().all(|&byte| byte == 7),
+            "a reused buffer keeps its bytes until they are written"
         );
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 8192);
         drop(third);
         drop(_second);
         // a larger buffer evicts free ones to stay within the budget
         let big = pool.acquire_capped(8192, None).await.unwrap();
-        assert_eq!(big.as_ref().len(), 8192);
+        assert_eq!(big.freeze().len(), 8192);
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 8192);
     }
 
@@ -284,10 +412,47 @@ mod tests {
         drop(pool.acquire_capped(8192, None).await.unwrap());
         // the free 8 KiB buffer is too big for a 1 KiB share, so a 1 KiB one is made instead
         let small = pool.acquire_capped(1024, None).await.unwrap();
-        assert_eq!(small.buffer.capacity(), 1024);
+        assert_eq!(small.memory.capacity, 1024);
         // the 8 KiB buffer is still there for the large part, and the pool holds 9 KiB in all
         let large = pool.acquire_capped(8192, None).await.unwrap();
-        assert_eq!(large.buffer.capacity(), 8192);
+        assert_eq!(large.memory.capacity, 8192);
         assert_eq!(pool.inner.free.lock().unwrap().allocated, 9 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_fill_sets_the_length_and_only_untouched_bytes_are_zeroed() {
+        let pool = BufferPool::new(8 << 20);
+        let mut buffer = pool.acquire_capped(4 << 20, None).await.unwrap();
+        assert_eq!(
+            buffer.memory.ptr.as_ptr() as usize % BUFFER_ALIGN,
+            0,
+            "a buffer starts on a direct-read boundary"
+        );
+        buffer
+            .fill(|spare| {
+                for byte in &mut spare[..100] {
+                    byte.write(9);
+                }
+                Ok(100)
+            })
+            .unwrap();
+        assert_eq!(buffer.len(), 100);
+        assert!(
+            buffer
+                .fill(|spare| Ok(spare.len() + 1))
+                .unwrap_err()
+                .to_string()
+                .contains("claimed")
+        );
+        let bytes = buffer.freeze();
+        assert_eq!(&bytes[..], &[9; 100][..]);
+        drop(bytes);
+
+        // the same buffer again: its first 100 bytes stay as written, the rest reads as zero
+        let buffer = pool.acquire_capped(4 << 20, None).await.unwrap();
+        let bytes = buffer.freeze();
+        assert_eq!(bytes.len(), 4 << 20);
+        assert_eq!(&bytes[..100], &[9; 100][..]);
+        assert!(bytes[100..].iter().all(|&byte| byte == 0));
     }
 }

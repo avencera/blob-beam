@@ -367,13 +367,24 @@ request budget. It is the building block for S3 uploads, and it differs from the
    With `--blake3` the part size is rounded up to a power of two (doubled again while 10,000
    parts would not cover the file), so each part is one subtree of the object's BLAKE3 tree.
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
-   so a path renamed or replaced mid-upload cannot mix two files. Its device, inode, size,
+   so a path renamed or replaced mid-upload cannot mix two files. Multipart parts skip the page
+   cache: on Linux the descriptor is reopened with `O_DIRECT` (through `/proc/self/fd`, so it is
+   the same file) and each part is read into a buffer aligned to the filesystem's direct-I/O
+   alignment (`statx` `STATX_DIOALIGN`); a last part that does not end on that alignment is read
+   as the aligned length and trimmed. On macOS the descriptor is opened with `F_NOCACHE`. A
+   filesystem that refuses direct I/O (tmpfs, or a kernel without `STATX_DIOALIGN`), a range
+   whose offset or part size is off the alignment, a single `PutObject`, and an object already
+   hashed ahead for its metadata digest all read through the page cache instead (the last so the
+   upload reads the pages the hash just filled rather than the disk a second time). The report's
+   `read_mode` says which one an upload used. Its device, inode, size,
    `mtime` and `ctime` are recorded at open and checked again when the upload starts and before
    the `PutObject` or `CompleteMultipartUpload`; any change fails the upload and nothing is
    committed.
 3. **Buffers.** Part buffers come from one pool of `--memory` bytes (4 GiB), reused across parts
    and uploads. A buffer goes back to the pool only when the last reference to its bytes drops,
-   so a body still owned by a connection is never overwritten. Each part is read and
+   so a body still owned by a connection is never overwritten. Buffers are page-aligned and are
+   never zeroed before a read fills them, so a fresh buffer is first touched by the thread that
+   reads into it. Each part is read and
    checksummed on the blocking pool before it waits for a request slot, so disk reads never hold
    a connection and reading one part overlaps sending others. Parts of one object run
    concurrently: up to `min(connections, memory / part size)` sending and, memory allowing,
@@ -386,8 +397,8 @@ request budget. It is the building block for S3 uploads, and it differs from the
    end. Bodies go as `UNSIGNED-PAYLOAD`; `--signed-payload` signs each body's SHA-256 instead
    (hashed with its CRC on the blocking pool) for buckets whose policy requires it. Every new object carries `x-amz-meta-blob-beam-write: <uuid>`, a marker unique to this
    write. Retries, backoff, `Retry-After` and stall detection are those of downloads; a part's
-   retry count restarts only once the part is acknowledged. Acknowledged ranges are dropped from
-   the page cache with `--drop-page-cache`.
+   retry count restarts only once the part is acknowledged. With `--drop-page-cache`, an upload
+   read through the page cache drops its range once, when the upload ends.
 5. **Complete.** The `CompleteMultipartUpload` reply is parsed as XML; a `200 OK` whose body is
    an `<Error>` is retried when transient (`InternalError`, `SlowDown`). Then:
    - `InvalidPart`: one `ListParts` pass, which resends every part whose size, ETag or CRC does
@@ -484,9 +495,15 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    both lanes and memory fits at least one largest part plus one largest single PUT, the large
    lane stays capped so the small lane always keeps reserved buffer headroom (at least its
    largest single PUT, up to the sum of its top `small_streams` PUTs capped at 25% of memory);
-   that reserve returns to the large lane once the small lane finishes. Every resource
-   acquisition follows the strict acyclic order
-   `hash_budget → large_cap → BufferPool → disk I/O → Transport`, excluding deadlock.
+   that reserve returns to the large lane once the small lane finishes. Connections are split
+   the same way: while a `PutObject` is in flight, large parts may hold at most
+   `connections - min(small_streams, connections / 4)` requests, so the small lane always has
+   its share of connections (none is reserved below 4 connections); once the small lane is idle
+   the large lane may use all of them again. Every resource acquisition follows the strict
+   acyclic order
+   `hash_budget → large_cap → BufferPool → disk I/O → large_requests → Transport`, excluding
+   deadlock: changing the large lane's request limit acquires nothing, and requests that are
+   not large parts (creates, completes, aborts, `PutObject`) never wait on it.
 5. **Hash-ahead for metadata digests.** Objects with `ContentDigest::Metadata { key }` or
    groups with `WholeFileDigestMode::Metadata { key }` are hashed ahead of the upload queue,
    one unit at a time (large units largest first, then small ones), bounded by

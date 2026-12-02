@@ -14,6 +14,7 @@ use crate::cache::drop_page_cache;
 use crate::upload::file::{FileIdentity, read_file_exact_at};
 use crate::upload::limits::{ChecksumMode, Overwrite};
 use crate::upload::metadata::ObjectMetadata;
+use crate::upload::pool::PoolBuffer;
 use crate::upload::streaming::{StreamDigest, StreamLayout};
 use crate::upload::target::S3ObjectTarget;
 
@@ -185,15 +186,26 @@ impl GrowingOrigin {
         &self.handle.path
     }
 
-    /// Fills `buf` from `offset`, blocking; only committed bytes are ever asked for
-    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        read_file_exact_at(&self.handle.file, &self.handle.path, buf, offset)
+    /// Reads `len` committed bytes at `offset` into `buffer`, which is `len` long, blocking;
+    /// they were just written, so a buffered read finds them in the page cache
+    pub(crate) fn read_into(&self, buffer: &mut PoolBuffer, offset: u64, len: u64) -> Result<()> {
+        if buffer.len() as u64 != len {
+            bail!(
+                "a {len}-byte read of a growing file into {} bytes",
+                buffer.len()
+            );
+        }
+        read_file_exact_at(
+            &self.handle.file,
+            &self.handle.path,
+            buffer.as_mut_slice(),
+            offset,
+        )
     }
 
-    pub(crate) fn drop_cache(&self, offset: u64, len: u64) {
-        if len > 0 {
-            drop_page_cache(&self.handle.file, offset, len);
-        }
+    /// Drops the whole file from the page cache, once its upload is over
+    pub(crate) fn drop_cache(&self) {
+        drop_page_cache(&self.handle.file, 0, 0);
     }
 
     /// Fails unless `Final` was seen and the file is still exactly as it was then, under the

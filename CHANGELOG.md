@@ -24,6 +24,13 @@ All notable changes to blob-beam are listed here. The format follows
   like a 155 GiB staged release, uploads it with blob-beam in spark-pm's staged format (BLAKE3
   metadata) and without BLAKE3 (CRC-64/NVME only), samples every run's connections, and
   verifies and deletes each run's objects (`bench/README.md`).
+- `ReadMode`, `UploadConfig::read_mode`, `PreparedUpload::read_mode` and
+  `UploadReport::read_mode`: multipart parts are read around the page cache by default
+  (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), falling back to buffered reads where the
+  filesystem or the range's alignment does not allow it. `s3-bench upload --read-mode` and
+  the `-buffered` run suffix compare the two.
+- `cargo test --test bench_upload bench_read_path` (`just bench-read-path`): a local
+  read-path benchmark against a mock S3 sink with per-connection rate and latency.
 
 ### Fixed
 
@@ -31,6 +38,13 @@ All notable changes to blob-beam are listed here. The format follows
   held back for a larger job whose hash waits for the budget those ranges hold.
 
 ### Changed
+
+- `drop_page_cache` drops an upload's range once when the upload ends instead of once per
+  acknowledged part, and only for uploads read through the page cache.
+- While the small lane has a `PutObject` in flight, large parts hold at most
+  `connections - min(small_streams, connections / 4)` requests, so small files keep their
+  share of connections; the large lane gets them back once the small lane is idle.
+- Part buffers are page-aligned and are not zeroed before a read fills them.
 
 - Metadata digests (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`) hash each
   range in 4 MiB chunks on 32 parallel readers instead of one serial read loop, and a split

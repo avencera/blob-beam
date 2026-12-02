@@ -9,8 +9,8 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -190,25 +190,39 @@ impl Transport {
         self.inner.client.send_write(request).await
     }
 
+    /// Waits for a slot in `lane`'s cap, when given, and then for one in the request budget
+    async fn request_slot(&self, lane: Option<&Arc<LaneCap>>) -> Result<RequestSlot> {
+        let lane = match lane {
+            Some(lane) => Some(lane.acquire().await),
+            None => None,
+        };
+        Ok(RequestSlot {
+            _permit: self.request_permit().await?,
+            _lane: lane,
+        })
+    }
+
     /// Like [`Transport::send_write`], counting this request in `active` (and updating `peak`)
-    /// while it holds its request permit on the wire, and cancelling cleanly before admission
-    /// (returning `Ok(None)`) if `stop` fires while waiting for a permit
+    /// while it holds its request permit on the wire, holding a slot in `lane`'s cap as well
+    /// when given, and cancelling cleanly before admission (returning `Ok(None)`) if `stop`
+    /// fires while waiting for either
     ///
-    /// Returns the [`OwnedSemaphorePermit`] alongside the response so the caller can classify
-    /// fatal S3 statuses and signal `stop` before releasing the slot to queued waiters
+    /// Returns the [`RequestSlot`] alongside the response so the caller can classify fatal S3
+    /// statuses and signal `stop` before releasing the slot to queued waiters
     pub(crate) async fn send_write_tracked(
         &self,
         request: WriteRequest<'_>,
+        lane: Option<&Arc<LaneCap>>,
         active: Option<&AtomicUsize>,
         plan_active: Option<(&AtomicUsize, &AtomicUsize)>,
         stop: Option<(&AtomicBool, &Notify)>,
-    ) -> Result<Option<(WriteResponse, OwnedSemaphorePermit)>, AttemptError> {
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
         let permit = match stop {
             Some((stopped, notify)) => {
                 if stopped.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                let acquire = self.request_permit();
+                let acquire = self.request_slot(lane);
                 tokio::pin!(acquire);
                 let stop_fut = async {
                     loop {
@@ -232,7 +246,7 @@ impl Transport {
                 }
                 permit
             }
-            None => self.request_permit().await.map_err(AttemptError::Fatal)?,
+            None => self.request_slot(lane).await.map_err(AttemptError::Fatal)?,
         };
         let guard = active.map(|a| ActiveGuard::enter(a, plan_active));
         let result = self.inner.client.send_write(request).await;
@@ -250,6 +264,82 @@ impl Transport {
                 Err(err)
             }
         }
+    }
+}
+
+/// A request's place on the wire: its permit in the request budget and, for a capped lane, its
+/// slot in that lane's cap; the permit is released first
+pub(crate) struct RequestSlot {
+    _permit: OwnedSemaphorePermit,
+    _lane: Option<LanePermit>,
+}
+
+/// A cap on how many requests one lane of an upload plan holds or waits for on the
+/// [`Transport`] at once, which another lane lowers while it has work so it always finds
+/// requests free
+///
+/// A lane takes a slot here before its request permit, so its requests holding or queued for
+/// permits never exceed the cap. Lowering the cap waits for nothing: requests over the new cap
+/// finish as usual and no new one starts until the lane is back under it.
+pub(crate) struct LaneCap {
+    state: Mutex<LaneState>,
+    freed: Notify,
+}
+
+struct LaneState {
+    held: usize,
+    limit: usize,
+}
+
+impl LaneCap {
+    /// A cap of `limit` requests
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LaneState { held: 0, limit }),
+            freed: Notify::new(),
+        })
+    }
+
+    /// Waits until the lane holds fewer slots than its cap, then takes one
+    async fn acquire(self: &Arc<Self>) -> LanePermit {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("lane cap lock");
+                if state.held < state.limit {
+                    state.held += 1;
+                    return LanePermit { cap: self.clone() };
+                }
+            }
+            freed.await;
+        }
+    }
+
+    /// Moves the cap to `limit`; raising it wakes every waiter, since several may fit now
+    pub(crate) fn set_limit(&self, limit: usize) {
+        let raised = {
+            let mut state = self.state.lock().expect("lane cap lock");
+            let raised = limit > state.limit;
+            state.limit = limit;
+            raised
+        };
+        if raised {
+            self.freed.notify_waiters();
+        }
+    }
+}
+
+/// A slot in a [`LaneCap`], given back on drop
+struct LanePermit {
+    cap: Arc<LaneCap>,
+}
+
+impl Drop for LanePermit {
+    fn drop(&mut self) {
+        self.cap.state.lock().expect("lane cap lock").held -= 1;
+        self.cap.freed.notify_one();
     }
 }
 
@@ -453,5 +543,58 @@ impl WriteResponse {
             context,
             SystemTime::now(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn held(cap: &LaneCap) -> usize {
+        cap.state.lock().unwrap().held
+    }
+
+    #[tokio::test]
+    async fn a_lane_cap_admits_up_to_its_limit_and_follows_it_down_and_up() {
+        let cap = LaneCap::new(2);
+        let first = cap.acquire().await;
+        let second = cap.acquire().await;
+        let waiting = |cap: &Arc<LaneCap>| {
+            let cap = cap.clone();
+            tokio::spawn(async move { cap.acquire().await })
+        };
+        let third = waiting(&cap);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!third.is_finished(), "the cap is full");
+
+        // lowered under what is held: nothing is taken back, and a release admits no one
+        cap.set_limit(1);
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!third.is_finished());
+        assert_eq!(held(&cap), 1);
+
+        // raised: the waiter fits again and is woken
+        cap.set_limit(3);
+        let third = tokio::time::timeout(Duration::from_secs(1), third)
+            .await
+            .expect("raising the cap wakes its waiters")
+            .unwrap();
+        assert_eq!(held(&cap), 2);
+        drop((second, third));
+        assert_eq!(held(&cap), 0);
+
+        // a release under the cap wakes one waiter
+        let cap = LaneCap::new(1);
+        let only = cap.acquire().await;
+        let next = waiting(&cap);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(only);
+        tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .expect("a release wakes a waiter")
+            .unwrap();
     }
 }
