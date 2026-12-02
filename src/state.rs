@@ -105,9 +105,9 @@ pub struct ResumeState {
     pub chunk_size: u64,
     /// Completed chunk indices as sorted, inclusive `[first, last]` runs
     pub completed: Vec<[u64; 2]>,
-    /// The BLAKE3 piece of each completed chunk, hashed in memory as its bytes arrived, so a
-    /// resumed download checks its BLAKE3 without reading finished chunks back; only
-    /// downloads checked against a BLAKE3 keep them
+    /// The BLAKE3 piece of each completed chunk, hashed in memory as its bytes arrived; a
+    /// resumed download hashes each finished chunk again from disk and fetches one that no
+    /// longer matches. Only downloads checked against a BLAKE3 keep them
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chunk_hashes: BTreeMap<u64, PartHash>,
 }

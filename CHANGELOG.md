@@ -6,6 +6,21 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+
+- A resumed download checked against a BLAKE3 no longer trusts the chunk hashes in its resume
+  state. 0.3.0 and 0.4.0 merged the saved hashes of finished chunks without reading them, so a
+  byte changed in `<dest>.blob-beam.part` between runs passed the check and was renamed onto
+  the destination. A resumed BLAKE3 download whose chunks are subtrees of the file's tree now
+  reads every finished chunk back from disk and hashes it again before fetching the rest; a
+  chunk that no longer matches its saved hash is fetched again, and a chunk with no saved hash
+  (a version 2 state) is judged by the file's BLAKE3, which fails closed and removes the part
+  file and its state. Fresh downloads with such chunks still hash them in memory with no extra
+  read. Other digest-checked downloads (SHA-256, a whole-body response, or a joined file whose
+  parts are not whole chunks) read the whole file back, as before.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
@@ -176,7 +191,8 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/avencera/blob-beam/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/avencera/blob-beam/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/avencera/blob-beam/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/avencera/blob-beam/compare/v0.1.0...v0.2.0

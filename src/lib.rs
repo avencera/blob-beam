@@ -7,8 +7,8 @@
 //! `<dest>.blob-beam.part` (around the page cache by default, see [`WriteMode`]), checkpoints
 //! finished chunks and their BLAKE3 subtree hashes to `<dest>.blob-beam.state.json`, verifies
 //! the SHA-256 or BLAKE3 (a BLAKE3 from those subtree hashes when the plan's chunks are
-//! subtrees of the file's tree and every finished chunk kept its hash, else by reading the
-//! file back), and renames into place. [`bulk`] runs many files under one
+//! subtrees of the file's tree, with a resumed download's finished chunks hashed again from
+//! disk, else by reading the file back), and renames into place. [`bulk`] runs many files under one
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!

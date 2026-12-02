@@ -1,5 +1,5 @@
 //! The download write path: direct and buffered writes, BLAKE3 hashed in memory and resumed
-//! from saved chunk hashes, small files beside large ones, and joined files
+//! chunks hashed again from disk, small files beside large ones, and joined files
 
 use std::num::NonZeroUsize;
 use std::os::unix::fs::FileExt;
@@ -239,7 +239,12 @@ async fn blake3_is_hashed_in_memory_and_a_corrupted_byte_is_refused() {
 }
 
 /// Runs a one-worker download of `path` that stops at chunk 5 with a `403`
-async fn interrupted_at_chunk_5(server: &TestServer, path: &str, dest: &Path, body: &[u8]) {
+async fn interrupted_at_chunk_5(
+    server: &TestServer,
+    path: &str,
+    dest: &Path,
+    verification: Verification,
+) {
     server.fault(
         path,
         Some(5 * CHUNK),
@@ -254,7 +259,7 @@ async fn interrupted_at_chunk_5(server: &TestServer, path: &str, dest: &Path, bo
     let (fetcher, _) = fetcher(one_worker);
     assert!(
         fetcher
-            .download(&job(&server.url(path), dest, blake(body)))
+            .download(&job(&server.url(path), dest, verification))
             .await
             .is_err()
     );
@@ -271,15 +276,27 @@ fn tamper(part: &Path, at: u64) {
     file.write_all_at(&[byte[0] ^ 0xff], at).unwrap();
 }
 
+/// The sorted start offsets of every ranged `GET` of `path`
+fn range_starts(server: &TestServer, path: &str) -> Vec<u64> {
+    let mut starts: Vec<u64> = server
+        .gets(path)
+        .iter()
+        .map(|req| req.range().unwrap().0)
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_resumed_blake3_download_trusts_its_saved_chunk_hashes_without_reading_back() {
+async fn a_resumed_blake3_download_rehashes_finished_chunks_from_disk() {
     let server = TestServer::start().await;
     let dir = direct_dir();
     let body = data(11 * CHUNK as usize + 300, 10);
     server.put("/bucket/r.bin", body.clone(), Some(ETAG));
-    let dest = dir.path().join("r.bin");
-    interrupted_at_chunk_5(&server, "/bucket/r.bin", &dest, &body).await;
 
+    // an untouched part resumes with only the unfinished chunks and no read-back of the file
+    let dest = dir.path().join("r.bin");
+    interrupted_at_chunk_5(&server, "/bucket/r.bin", &dest, blake(&body)).await;
     let (part, state_path) = part_paths(&dest);
     let state = ResumeState::load(&state_path).unwrap();
     assert_eq!(state.completed, vec![[0, 4]]);
@@ -288,28 +305,19 @@ async fn a_resumed_blake3_download_trusts_its_saved_chunk_hashes_without_reading
         vec![0, 1, 2, 3, 4],
         "every finished chunk keeps the hash of the bytes that arrived"
     );
-
-    // a byte changed on disk inside a finished chunk is never read again: the resumed run
-    // fetches only chunks 5 to 11 and checks the file from the saved hashes
-    tamper(&part, 2 * CHUNK + 5);
     server.clear_log();
-    let (fetcher, events) = fetcher(config());
-    let report = fetcher
+    let (resumer, events) = fetcher(config());
+    let report = resumer
         .download(&job(&server.url("/bucket/r.bin"), &dest, blake(&body)))
         .await
         .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
     assert_eq!((report.chunks_resumed, report.chunks_total), (5, 12));
     assert_eq!(report.write_mode, Some(direct_where_supported(dir.path())));
-    let mut starts: Vec<u64> = server
-        .gets("/bucket/r.bin")
-        .iter()
-        .map(|req| req.range().unwrap().0)
-        .collect();
-    starts.sort_unstable();
-    assert_eq!(starts, (5..12).map(|i| i * CHUNK).collect::<Vec<_>>());
-    let written = std::fs::read(&dest).unwrap();
-    let differs: Vec<usize> = (0..body.len()).filter(|&i| written[i] != body[i]).collect();
-    assert_eq!(differs, vec![2 * CHUNK as usize + 5]);
+    assert_eq!(
+        range_starts(&server, "/bucket/r.bin"),
+        (5..12).map(|i| i * CHUNK).collect::<Vec<_>>()
+    );
     assert!(
         events
             .lock()
@@ -317,10 +325,108 @@ async fn a_resumed_blake3_download_trusts_its_saved_chunk_hashes_without_reading
             .iter()
             .any(|event| event.contains("5/12 chunks already on disk"))
     );
+    assert!(!part.exists() && !state_path.exists());
+
+    // a byte changed on disk inside a finished chunk no longer matches that chunk's saved
+    // hash, so the chunk is fetched again and the file lands with exactly the remote bytes
+    let dest = dir.path().join("t.bin");
+    interrupted_at_chunk_5(&server, "/bucket/r.bin", &dest, blake(&body)).await;
+    let (part, state_path) = part_paths(&dest);
+    tamper(&part, 2 * CHUNK + 5);
+    server.clear_log();
+    let (resumer, events) = fetcher(config());
+    let report = resumer
+        .download(&job(&server.url("/bucket/r.bin"), &dest, blake(&body)))
+        .await
+        .unwrap();
+    let written = std::fs::read(&dest).unwrap();
+    let differs: Vec<usize> = (0..body.len()).filter(|&i| written[i] != body[i]).collect();
+    assert_eq!(
+        differs,
+        Vec::<usize>::new(),
+        "the changed byte reached dest"
+    );
+    assert_eq!(Blake3Hex::digest(&written), Blake3Hex::digest(&body));
+    assert_eq!((report.chunks_resumed, report.chunks_total), (4, 12));
+    assert_eq!(report.write_mode, Some(direct_where_supported(dir.path())));
+    assert_eq!(
+        range_starts(&server, "/bucket/r.bin"),
+        [2].into_iter()
+            .chain(5..12)
+            .map(|i| i * CHUNK)
+            .collect::<Vec<_>>()
+    );
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.contains("1 of the finished chunks changed on disk")),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.contains("4/12 chunks already on disk"))
+    );
+    assert!(!part.exists() && !state_path.exists());
+
+    // the same holds when the chunks are written through the page cache
+    let dest = dir.path().join("b.bin");
+    interrupted_at_chunk_5(&server, "/bucket/r.bin", &dest, blake(&body)).await;
+    let (part, _) = part_paths(&dest);
+    tamper(&part, 3 * CHUNK + 1);
+    let mut buffered = config();
+    buffered.write_mode = WriteMode::Buffered;
+    let (resumer, _) = fetcher(buffered);
+    let report = resumer
+        .download(&job(&server.url("/bucket/r.bin"), &dest, blake(&body)))
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read(&dest).unwrap() == body,
+        "the changed byte reached dest"
+    );
+    assert_eq!(
+        (report.chunks_resumed, report.write_mode),
+        (4, Some(WriteMode::Buffered))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_version_2_resume_state_reads_the_file_back_and_catches_a_changed_byte() {
+async fn a_resumed_sha256_download_catches_a_changed_byte_and_never_installs_it() {
+    let server = TestServer::start().await;
+    let dir = direct_dir();
+    let body = data(11 * CHUNK as usize + 300, 12);
+    server.put("/bucket/s.bin", body.clone(), Some(ETAG));
+    let sha = || Verification::Digest(ExpectedDigest::Sha256(Sha256Hex::digest(&body)));
+    let dest = dir.path().join("s.bin");
+    let (part, state_path) = part_paths(&dest);
+
+    interrupted_at_chunk_5(&server, "/bucket/s.bin", &dest, sha()).await;
+    tamper(&part, 2 * CHUNK + 5);
+    let (fetcher, _) = fetcher(config());
+    let err = fetcher
+        .download(&job(&server.url("/bucket/s.bin"), &dest, sha()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not match its sha256"),
+        "{err:#}"
+    );
+    assert!(!dest.exists(), "corrupt bytes must never reach dest");
+    assert!(!part.exists() && !state_path.exists());
+
+    // with the damaged part gone, the next run starts over and installs the exact bytes
+    let report = fetcher
+        .download(&job(&server.url("/bucket/s.bin"), &dest, sha()))
+        .await
+        .unwrap();
+    assert_eq!(report.chunks_resumed, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_2_resume_state_rehashes_finished_chunks_and_catches_a_changed_byte() {
     let server = TestServer::start().await;
     let dir = direct_dir();
     let body = data(11 * CHUNK as usize + 300, 11);
@@ -344,7 +450,7 @@ async fn a_version_2_resume_state_reads_the_file_back_and_catches_a_changed_byte
         std::fs::write(&state_path, v2.to_string()).unwrap();
     };
 
-    interrupted_at_chunk_5(&server, "/bucket/v.bin", &dest, &body).await;
+    interrupted_at_chunk_5(&server, "/bucket/v.bin", &dest, blake(&body)).await;
     as_version_2();
     let (fetcher, _) = fetcher(config());
     let report = fetcher
@@ -353,12 +459,12 @@ async fn a_version_2_resume_state_reads_the_file_back_and_catches_a_changed_byte
         .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), body);
     assert_eq!(report.chunks_resumed, 5);
-    // without hashes for its finished chunks, the download reads the whole file back
-    assert_eq!(report.write_mode, Some(WriteMode::Buffered));
+    // the finished chunks are hashed from disk, so the rest need no read-back either
+    assert_eq!(report.write_mode, Some(direct_where_supported(dir.path())));
 
-    // and that read catches a byte changed on disk
+    // without saved hashes to say which chunk changed, the file's BLAKE3 catches the byte
     std::fs::remove_file(&dest).unwrap();
-    interrupted_at_chunk_5(&server, "/bucket/v.bin", &dest, &body).await;
+    interrupted_at_chunk_5(&server, "/bucket/v.bin", &dest, blake(&body)).await;
     as_version_2();
     tamper(&part, 2 * CHUNK + 5);
     let err = fetcher
@@ -369,6 +475,8 @@ async fn a_version_2_resume_state_reads_the_file_back_and_catches_a_changed_byte
         format!("{err:#}").contains("does not match its blake3"),
         "{err:#}"
     );
+    assert!(!dest.exists(), "corrupt bytes must never reach dest");
+    assert!(!part.exists() && !state_path.exists());
 }
 
 fn rel(text: &str) -> SafeRelPath {
@@ -638,18 +746,22 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
     assert_eq!(state.completed, vec![[0, 5]]);
     assert_eq!(state.chunk_hashes.len(), 6);
 
+    // a byte changed in the second source's first finished chunk (chunk 4 of the joined file)
+    // sends that chunk back to the queue
+    tamper(&part, 4 * CHUNK + 9);
     server.clear_log();
     let (fetcher, events) = fetcher(config());
     let report = run_bulk(&fetcher, plan(), dir.path(), BulkOptions::default())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(dir.path().join("big.zst")).unwrap(), whole);
+    let written = std::fs::read(dir.path().join("big.zst")).unwrap();
+    assert!(written == whole, "the joined file differs from its parts");
     assert_eq!(report.joined, vec![(rel("big.zst"), true)]);
     let joined = &report.files[0];
     // chunks never span parts, so the last part's 17-byte tail is a chunk of its own
     assert_eq!(
         (joined.sources, joined.chunks_resumed, joined.chunks_total),
-        (3, 6, 12)
+        (3, 5, 12)
     );
     assert_eq!(joined.write_mode, Some(direct_where_supported(dir.path())));
     assert!(
@@ -657,10 +769,15 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
             .lock()
             .unwrap()
             .iter()
-            .any(|event| event.contains("6/12 chunks already on disk"))
+            .any(|event| event.contains("5/12 chunks already on disk"))
     );
-    // only the unfinished ranges were fetched, and no part ever touched the disk on its own
+    // only the unfinished and changed ranges were fetched, and no part ever touched the disk
+    // on its own
     assert!(server.gets("/bucket/big.zst.part-0000").is_empty());
+    assert_eq!(
+        range_starts(&server, "/bucket/big.zst.part-0001"),
+        vec![0, 2 * CHUNK, 3 * CHUNK]
+    );
     for part in &parts {
         assert!(!part.join_under(dir.path()).exists());
     }
