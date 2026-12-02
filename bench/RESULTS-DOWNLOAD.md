@@ -1,4 +1,4 @@
-# Download results: the bulk download path, measured locally
+# Download results: the bulk download path
 
 blob-beam's uploads reached 8.84 GiB/s on a 100 Gbps machine once parts were read around the
 page cache ([RESULTS-P3D.md](RESULTS-P3D.md), [RESULTS-P4.md](RESULTS-P4.md)). Downloads still
@@ -16,8 +16,8 @@ in memory as each chunk lands (power-of-two chunks, each a subtree of the file's
 the resume state), downloads split files straight into the joined file, and gives small files
 their own lane with a reserved share of the connections, while large files start largest first.
 
-This file measures it on one local machine against an in-process range server. No cloud
-machine was used, so the 100 Gbps ceiling itself is not measured here.
+This file measures it first on one local machine against an in-process range server, then
+against real S3 from a 100 Gbps machine ([Real S3 at 100 Gbps](#real-s3-at-100-gbps)).
 
 ## Setup
 
@@ -149,10 +149,109 @@ copying network buffers into the aligned write buffers. The container hides kern
 whether the old path's kernel time is page-cache lock contention, as on uploads, is not
 established by this profile.
 
+## Real S3 at 100 Gbps
+
+`BENCH_PLAN=p4-download` from [README.md](README.md) ("P4-download" and "The paid run") ran on
+December 2, 2026, with `s3-bench` built from `0c5e92e` (this change plus a fix to the bench's
+freshness check for files joined in place).
+
+**Machine:** one Spot i3en.24xlarge in us-east-1d: 96 vCPUs (Xeon Platinum 8175M), 748 GiB,
+8 x 7,500 GB NVMe in RAID 0 (ext4), a 100 Gbps ENA NIC, Ubuntu 24.04, kernel 7.0.0-1018-aws.
+It reached the same-region bucket through a VPC gateway endpoint.
+
+**The tree:** the PMC-shaped tree from [RESULTS-P4.md](RESULTS-P4.md): 9,213 files and
+154.9 GiB. Files over 24 GiB are staged as parts, so the bucket holds 9,217 objects. The
+**large set** is its 16 largest files, 20 objects and 154.0 GiB. Three of those files are
+split, into 3, 2 and 2 parts.
+
+**Method:**
+
+- Each run starts from an empty directory with the page cache dropped.
+- Its time ends once the tool has exited and `sync -f` has flushed the destination file
+  system, so a tool that leaves dirty pages behind pays for writing them.
+- **GiB/s** is the size divided by that time.
+- **Steady** is the receive rate between 10% and 90% of the bytes. blob-beam's comes from its
+  own byte counter, the other tools' from `ss` (`netsample`).
+- **CPU** is the average number of busy cores out of 96 over the run, user + system.
+
+blob-beam wrote with `WriteMode::Direct`, 16 MiB ranges and 64 small streams.
+
+### Headline
+
+| Run | Connections | Bytes | Time | GiB/s | Steady | CPU (cores) |
+| --- | --- | --- | --- | --- | --- | --- |
+| blob-beam `get`, large set | 96 | 154.0 GiB | 28.2 s | 5.47 | 48.8 Gbps | 13.3 (6.8 + 6.5) |
+| blob-beam `get`, large set | **192** | 154.0 GiB | **20.5 s** | **7.52** | **66.9 Gbps** | 17.5 (8.7 + 8.8) |
+| blob-beam `get`, large set | 256 | 154.0 GiB | 21.8 s | 7.08 | 63.5 Gbps | 14.8 (7.5 + 7.3) |
+| blob-beam `get`, large set, 64 MiB ranges | 192 | 154.0 GiB | 27.2 s | 5.65 | 50.2 Gbps | 13.2 (6.2 + 7.0) |
+| s5cmd 2.3.0, large set | 20 workers x 192 (peak 2,350 open) | 154.0 GiB | 45.8 s | 3.36 | 41.5 Gbps | 68.1 (2.5 + 65.6) |
+| AWS CLI 2.40.4 (CRT), large set | CRT's own (peak 252 open) | 154.0 GiB | 77.9 s | 1.98 | 22.2 Gbps | 8.0 (2.0 + 6.0) |
+| blob-beam `sync`, full tree | 192 | 154.9 GiB | 22.3 s | 6.96 | 64.5 Gbps | 16.9 (8.4 + 8.5) |
+| blob-beam `get` + BLAKE3, full tree | 192 | 154.9 GiB | 21.8 s | 7.12 | 64.7 Gbps | 23.8 (12.7 + 11.1) |
+| blob-beam stage + BLAKE3, full tree | 192 | 154.9 GiB | 24.0 s | 6.45 | 64.0 Gbps | 19.6 (10.8 + 8.8) |
+
+- **The connection sweep** went 96, 192, 256, and stopped there because 256 did not beat 192
+  by 5%. The best count, 192, was then retried with 64 MiB ranges, which were slower.
+- **The other tools:** on the same 20 objects, blob-beam at 192 connections was **2.2x**
+  s5cmd and **3.8x** the AWS CLI's CRT client. s5cmd spent about 66 cores of system CPU to
+  blob-beam's 9.
+  - s5cmd ran 20 workers, each with `--concurrency 192 --part-size 16`, the P4b settings.
+  - The AWS CLI ran with `preferred_transfer_client = crt`, `target_bandwidth` set to
+    100 Gbps, and checksum validation set to `when_required`.
+- **The full tree** adds 9,197 small files. `sync` and `get` stayed within 8% of the
+  large-set rate, and stage within 15%.
+  - `get` with BLAKE3 hashed every file in memory as it landed and ran 21.8 s, against
+    22.3 s for `sync` without a digest.
+  - stage (`pull-stage`'s plan over SigV4) joined the three split files in place and wrote
+    9,213 files in 24.0 s.
+- **No run** had a retry or a 503 `SlowDown`.
+
+### What limits it
+
+blob-beam's best run used 64% of the NIC. It did use all of its connections: at the 10th
+percentile, 99.5% of them were busy. The destination disks look like the limit.
+
+- The job's write probe, 16 `dd` writers with `oflag=direct`, wrote 64 GiB in 8.13 s. That is
+  7.87 GiB/s, or 67.6 Gbps.
+- That probe is within 1% of blob-beam's steady 66.9 Gbps, and blob-beam's 7.52 GiB/s is
+  96% of it.
+- More connections did not help, and 256 was slower than 192.
+
+The probe is only a lower bound for the disks, and no profile was taken, so this is an
+inference rather than a measured cause. The upload in the same job read the tree from those
+disks at 9.96 GiB/s.
+
+### Verification
+
+`s3-bench check-download` checked every run against the tree's manifest after its time had
+stopped. Every run passed.
+
+- **Names and sizes:** every file, on every run.
+- **BLAKE3:**
+  - large set: all 20 objects;
+  - full tree: 251 files, every large file plus a sample of small ones;
+  - stage: 247 files, with the joined files checked whole.
+
+### Cost and cleanup
+
+- **Machine:** 18 min 44 s, from launch to termination (job 985 s). At the $2.61/h Spot
+  price just before launch, that is about $0.82, or $1.00 at the class's $3.21/h price.
+- **Requests:** an estimated 20,912 PUTs (the source upload) and 161,289 GETs, about $0.17.
+- **In all,** about $1.00, and at most $1.17. The pool's spend cap was $2.00. Billing was not
+  checked.
+- **Cleanup:**
+  - The job deleted its 9,218 objects on exit.
+  - `bench/sweep-run.sh` then found 0 objects and 0 open multipart uploads under the run.
+  - The pool was released, and the instance terminated.
+  - Afterwards, us-east-1 held no `clm-managed` instance.
+  - The run's credentials file was deleted.
+
 ## Not measured
 
-- A real 100 Gbps link and real S3. The rate cap stands in for the link and the latency for
-  S3's per-request cost.
+- A real 100 Gbps link and real S3 in the local runs. The rate cap stands in for the link and the
+  latency for S3's per-request cost. [Real S3 at 100 Gbps](#real-s3-at-100-gbps) covers
+  that once, on one machine. It did not compare before and after on S3, and it took no
+  profile.
 - A quiet host for the full tree. The interleaving keeps the before and after comparison fair,
   but the absolute full-tree rates are the host's.
 - macOS (`F_NOCACHE`). CI runs the write-path tests on macOS, but it was not benchmarked.
