@@ -1,0 +1,164 @@
+# How downloads work
+
+What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
+
+## Steps
+
+1. **Probe.** `HEAD` first. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject`
+   URL does not cover `HEAD`), it sends `GET Range: bytes=0-0` instead:
+   - `206` gives the size.
+   - `416 bytes */0` is an empty file.
+   - `200` means the server ignores ranges, and that same body is streamed straight to the part
+     file.
+2. **Lock.** `<dest>.blob-beam.part` is opened without following a symlink and locked with a
+   non-blocking exclusive `flock` before the resume state is read or the file resized. A second
+   download of the same destination, in this process or another, fails at once with "locked".
+   The lock lasts until the file is renamed into place or the download gives up, and any write
+   still in flight lands first. It is then released explicitly, so a child process the program
+   started meanwhile never keeps it.
+3. **Plan.** Ranges are used only when bytes from separate requests can be checked against each
+   other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
+   digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
+   on any failure, and is never resumed across runs. Otherwise, files at or below
+   `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB,
+   rounded down to a power of two). A file smaller than `concurrency × chunk` uses smaller
+   chunks (`max(2 MiB, size / concurrency)`, again a power of two) so it still parallelizes.
+   Power-of-two chunks are whole subtrees of the file's BLAKE3 tree (see step 5).
+4. **Fetch.** `--concurrency` workers (16) pull chunks from a shared queue, each over its own
+   HTTP/1.1 connection; `--http2` turns that off.
+   - Every request holds a permit from the global `--connections` budget, which defaults to
+     `max(concurrency, 32)` and is shared across all files.
+   - Every range response must be a `206` with the exact `Content-Range` and byte count. It
+     must also keep the probe's `ETag`, which is sent as `If-Match` when strong. A `412` or a
+     changed `ETag` fails the download, so bytes of two versions are never mixed.
+   - Transient failures are retried with exponential backoff and jitter, up to
+     `--max-retries` (8) without progress: `408`, `429`, `5xx`, resets, short bodies, and
+     reads stalled past `--stall-timeout` (45 s). `Retry-After` is honored up to 30 s.
+   - A retry resumes mid-chunk, after the last byte received. If every byte of a chunk arrived
+     but the body still failed, the whole chunk is fetched again.
+   - There is no whole-request timeout, and decompression is off, so lengths are exact.
+5. **Write.** Bytes are coalesced into 2 MiB buffers (`FetchConfig::write_buffer`) and written with
+   `pwrite` on the blocking pool. The buffers come from one page-aligned pool of about
+   `connections × 3 × 2 MiB` and are not zeroed before use. A buffer is taken while its
+   connection fills it and returned once its write lands, so a write still in flight can keep
+   a buffer after its request has given its connection back; the pool's size bounds memory
+   either way, however many files run.
+   - `--write-mode direct` (the default) writes ranged downloads around the page cache: a
+     second descriptor opened with `O_DIRECT` on Linux (through `/proc/self/fd`, so it is the
+     locked file), `F_NOCACHE` on macOS. Many workers writing one large file through the page
+     cache contend on that file's mapping lock and fill memory with pages that are only dropped
+     again. A buffer is written direct up to the last multiple of the file system's alignment
+     (`statx` `STATX_DIOALIGN`); the rest waits for the chunk's next bytes, and the file's
+     unaligned last block is written through the cache. A direct write the file system refuses
+     (`EINVAL`) is written through the cache instead.
+   - A download writes through the page cache when its file system reports no direct-I/O
+     alignment (tmpfs, most network and FUSE file systems, Linux before 6.1), when its chunks
+     are off that alignment, when it streams one response, when `--write-mode buffered` asks
+     for it, and when it must read the file back to check it (step 7). `--json` reports the
+     mode used as `write_mode`.
+   - With `--blake3`, each chunk is hashed as it is written, in order, as one subtree of the
+     file's BLAKE3 tree (BLAKE3's `hazmat` API), on the same blocking task that writes it.
+6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
+   rewrites `<dest>.blob-beam.state.json`. The state records:
+   - the redacted source, for people reading the file
+   - a fingerprint of the source: the BLAKE3 of scheme, host, port, path and the sorted query
+     parameters, leaving out per-signing ones (`Policy`, `Signature`, `Key-Pair-Id`,
+     `Hash-Algorithm`, `Expires`, `AWSAccessKeyId`, `GoogleAccessId`, `sig`, `token`,
+     `X-Amz-*`, `X-Goog-*`, in any case)
+   - size and chunk size
+   - `ETag` and `Last-Modified`
+   - completed chunks, as runs of indices
+   - with `--blake3`, each completed chunk's subtree hash
+
+   A joined file (see [Many files](#many-files)) records each of its sources this way. State
+   files from blob-beam 0.2 (version 2) still resume; they hold no chunk hashes.
+
+   A later run resumes only unfinished chunks when the fingerprint, size and
+   `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
+   continues a download of `?id=1`. Otherwise it starts over and says why.
+7. **Finish.** If a digest was given, the file is checked:
+   - `--blake3` merges the chunk hashes into the root hash, so a fresh ranged download whose
+     chunks are subtrees of the file's tree does not read its file back. A resumed download
+     does not trust the hashes in its state: before
+     fetching anything it reads every finished chunk of `<dest>.blob-beam.part` back from
+     disk (a thread per core) and hashes it again. A chunk whose bytes no longer match its
+     saved hash is fetched again; with no saved hash to compare (a version 2 state), the
+     chunk's hash from disk goes into the root hash, so a changed byte fails the check below.
+     When the chunks are not all subtrees of the file's tree (a joined file with a part that
+     is not a whole number of chunks, other than the last), or the file came in one response,
+     the part file is mmapped and hashed on every core instead. Bytes are checked as they
+     arrive and when a resume starts; the part file is locked against other blob-beam runs,
+     but a different process writing into it during a download is not detected.
+   - `--sha256` is read sequentially in 4 MiB blocks.
+
+   On a mismatch the part file and its state are deleted, and the destination is never
+   created. Otherwise the part file is renamed onto the destination and the state is deleted.
+8. **Page cache.** On Linux, with `--drop-page-cache` (default `true`),
+   `posix_fadvise(DONTNEED)` drops the whole file once, after reading it back or after the
+   final sync, so a large pull does not evict hot indexes. A direct write leaves nothing to
+   drop but its unaligned last block.
+
+## Skipping existing files
+
+An existing destination is skipped when it matches its digest. Without a digest (`get` without
+`--sha256`/`--blake3`, `manifest` entries without one, every `sync` file, and `--no-verify`),
+it is skipped when it exists with the expected or remote size, since there is no per-file
+completion record beside it that would keep the output directory from being clean. `--force`
+downloads it again.
+
+## Many files
+
+`run_bulk` (used by `pull-stage`, `manifest` and `sync`) downloads a plan under the one
+connection budget in two lanes:
+
+- **Small files** (known to be at most `--min-parallel-size`) download `--small-streams` (64)
+  at a time, each with a single `GET` and no `HEAD`. Files whose size is not known are probed
+  first, at the same concurrency, and then join the lane their size picks. An existing
+  destination is checked in the lane its size picks, so a check that fails downloads it under
+  that lane's limits.
+- **Large files** download `--file-concurrency` at a time, largest first, so the biggest file
+  does not start last and set the run's tail. A file probed for its size joins the queue when
+  its probe returns, and each free slot takes the largest file queued by then. While small files remain, the large lane holds
+  at most `connections - min(small_streams, connections / 4)` requests, so small files always
+  have connections; it gets them back once the small lane is done.
+- **Joins.** A file split into parts (an `ASSEMBLE` line, a manifest `assemble` entry) is
+  downloaded straight into `<base>.blob-beam.part` at each part's offset, as one download of
+  several sources with one resume state, so the parts never touch the disk and nothing is
+  copied. A BLAKE3 is checked from the chunk hashes when every part but the last is a whole
+  number of chunks, and by reading the joined file back once otherwise (or for a SHA-256). Only the joined file's digest is checked then, since
+  no part is ever a file of its own. The parts are downloaded as files and copied in instead
+  when `--keep-parts` is set, when a part belongs to more than one join or is listed twice,
+  when the join has no digest but a part does (so that part is checked), or when a part or
+  its `.blob-beam.part` is already on disk. Those copies run four joins at a time, each on up
+  to 8 threads using `copy_file_range` (a reflink on XFS and Btrfs), and the joined file is
+  hashed once after. A copied join also removes the `.blob-beam.part` and state an
+  interrupted in-place join of the same file left behind.
+
+## Working files
+
+The working files beside a destination are `<dest>.blob-beam.part`,
+`<dest>.blob-beam.state.json` (with its `.tmp`), and `<dest>.blob-beam.partial` for joins
+and `BLAKE3SUMS`. The long suffixes mean an object really named `data.part` downloads next to
+`data` without a clash.
+
+## Redaction and redirects
+
+Every URL in errors, events, progress lines, JSON output and the state file is a
+`RedactedUrl`, `scheme://host[:port]/path?<redacted>`, so signatures and tokens never reach
+logs. The URL sent on the wire is the original, byte for byte. A URL whose query would be
+re-encoded is refused rather than sent with a broken signature.
+
+Redirects are followed by hand, up to 10:
+
+- A hop to another origin gets no `Authorization`, `x-amz-date`, `x-amz-security-token` or
+  `x-amz-content-sha256` header.
+- A redirect from `https` to `http` is refused.
+- When the original request carried credentials (a signed query or auth headers), a redirect
+  to another origin whose URL carries signature parameters (`Signature`, `X-Amz-Signature`,
+  `Policy`, `X-Goog-Signature`, `AWSAccessKeyId`) is refused, so a still-valid signature is
+  never handed to a third party.
+
+S3 and GCS error bodies contribute only their `<Code>`, and only when it is
+`[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature
+(no `://`, `?`, `Signature=`, `X-Amz-` or `X-Goog-`). The CLI takes source URLs and signed
+queries as plain strings and parses them itself, so a malformed one is never echoed back.

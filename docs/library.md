@@ -1,0 +1,252 @@
+# Library guide
+
+Examples for the `blob_beam` crate. Full API docs are on [docs.rs](https://docs.rs/blob-beam).
+
+## Setup
+
+```toml
+[dependencies]
+blob-beam = { version = "0.4", default-features = false }
+```
+
+`default-features = false` leaves out clap and color-eyre.
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
+| `http2` | off | `--http2` / `TransportConfig::http2`, through reqwest's `http2` |
+
+`http2` is opt-in because turning on reqwest's `http2` unifies into every crate of a downstream
+workspace, whose HTTPS clients would then negotiate h2 through ALPN.
+
+## Downloads
+
+```rust
+use std::path::PathBuf;
+
+use blob_beam::{
+    DownloadJob, ExpectedDigest, FetchConfig, Fetcher, ObjectSource, SourceResolver,
+    Verification,
+};
+
+let fetcher = Fetcher::new(FetchConfig::default(), blob_beam::engine::silent())?;
+let source: ObjectSource = "s3://my-bucket/data/x.bin".parse()?;
+let job = DownloadJob {
+    object: SourceResolver::default().resolve(&source)?,
+    dest: PathBuf::from("/data/x.bin"),
+    verification: Verification::Digest(ExpectedDigest::Blake3("<64 hex>".parse()?)),
+    size: None,
+    force: false,
+};
+let report = fetcher.download(&job).await?;
+```
+
+`Fetcher::new` builds its own transport with `TransportConfig::default()`. To set the
+connection budget, stall timeout or HTTP/2, or to share one budget between several engines,
+build a `Transport` and pass it in:
+
+```rust
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
+use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
+
+let transport = Transport::new(TransportConfig {
+    connections: NonZeroUsize::new(64).unwrap(),
+    stall_timeout: Duration::from_secs(30),
+    http2: false,
+})?;
+let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
+```
+
+## Uploads
+
+Uploads go through an `Uploader`, which checks a job before anything is sent:
+
+```rust
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+use blob_beam::upload::{
+    ContentDigest, ObjectMetadata, Overwrite, S3ObjectTarget, StateDir, UploadConfig, UploadJob,
+    UploadOutcome, UploadSource, Uploader,
+};
+
+// multipart upload journals go here ($XDG_STATE_HOME/blob-beam/uploads, else
+// ~/.local/state/blob-beam/uploads)
+let config = UploadConfig::new(StateDir::user_default()?);
+let uploader = Uploader::with_transport(transport, config, blob_beam::upload::silent());
+let prepared = uploader.prepare(UploadJob {
+    source: UploadSource::open("/data/x.bin")?,
+    target: S3ObjectTarget::new(
+        S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
+        "my-bucket".parse()?,
+        "data/x.bin".parse()?,
+        S3Auth::Unsigned,
+    ),
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+    digest: ContentDigest::Report,
+})?;
+let report = uploader.upload(&prepared).await?;
+match report.outcome {
+    UploadOutcome::Uploaded { etag, crc64nvme, .. } => {
+        println!("{etag} {crc64nvme:?} BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed)
+    }
+    UploadOutcome::Skipped { etag, .. } => println!("{etag} already held these bytes"),
+    UploadOutcome::Conflict => println!("the key already exists; nothing was written"),
+    UploadOutcome::Unknown { reason } => println!("a reply was lost and HEAD could not settle it: {reason}"),
+}
+```
+
+`Overwrite::IfChecksumDiffers` replaces the object unless it already holds the source's bytes,
+in which case nothing is sent and the outcome is `UploadOutcome::Skipped` (see
+[Skipping objects already stored](uploads.md#skipping-objects-already-stored)). `Overwrite::Always`, the
+usual choice, sends no `HeadObject` before the upload (only resume recovery may send one).
+
+## Inspecting and cleaning up objects
+
+`Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
+type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` sends a
+`DeleteObject`, retrying transient failures (unconditionally, as the AWS SDKs do, so a retry
+after a lost reply can delete an object another writer put there meanwhile). `Uploader::list_uploads` and
+`Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
+`StateDir::journaled_uploads` names the ones a local journal will resume.
+
+`Uploader::head` and `Fetcher::fetch_bytes` (a small object read into memory) answer `404` and
+`403` as `ObjectReply::Missing` and `ObjectReply::Forbidden`, each with a `StatusError`, and
+retry neither. This lets a caller treat `404` as gone, retry a `403`, or, under a
+prefix-scoped `s3:ListBucket` grant where S3 answers `403` for a missing key, fall back to
+listing the key. `into_found` turns both into errors, and `into_option` turns `404` into
+`None`. An error from a status that fails the call carries its `StatusError`, except for
+`408`, `429` and `5xx`, which are retried and end as text once retries run out, and redirects,
+which can fail before their status is classified:
+
+```rust
+use blob_beam::transport::{ObjectReply, StatusError};
+
+match uploader.head(&target).await {
+    Ok(ObjectReply::Found(info)) => println!("{} bytes", info.size),
+    Ok(ObjectReply::Missing(_)) => println!("no such object"),
+    Ok(ObjectReply::Forbidden(_)) => println!("denied, or missing under a prefix-scoped grant"),
+    Err(err) => match err.downcast_ref::<StatusError>() {
+        Some(status) => println!("HEAD answered {}", status.status()),
+        None => println!("HEAD failed: {err:#}"),
+    },
+}
+```
+
+`blob_beam::retry::retry` runs any request built on `Transport::send_write` with the same
+backoff as the built-in calls: each attempt returns an `AttemptError` (from
+`WriteResponse::into_error`, say), and `408`, `429`, `5xx` and transport failures are retried.
+
+## Upload plans
+
+To upload many objects (including split ranges of large files) through the global scheduler,
+build an `UploadPlan`:
+
+```rust
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
+use blob_beam::upload::{
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, S3ObjectTarget,
+    UploadJob, UploadPlan, UploadSource, WholeFileDigest, WholeFileDigestMode,
+};
+
+let endpoint = S3Endpoint::new(None, "us-east-1", Addressing::Auto)?;
+let bucket = "my-bucket".parse()?;
+let target = |key: &str| -> eyre::Result<S3ObjectTarget> {
+    Ok(S3ObjectTarget::new(endpoint.clone(), bucket.clone(), key.parse()?, S3Auth::Unsigned))
+};
+
+// split a 40 GiB file into 24 GiB + 16 GiB ranges that upload concurrently and compute both
+// per-object and whole-file BLAKE3 in a single read (or use `ContentDigest::metadata("blake3")`
+// + `WholeFileDigestMode::metadata("whole-blake3")` to attach them as user metadata via hash-ahead)
+let mut plan = UploadPlan::default();
+let split = 24u64 << 30;
+let file_len = std::fs::metadata("/data/blocks.zst")?.len();
+for (i, (offset, len)) in [(0, split), (split, file_len - split)].into_iter().enumerate() {
+    plan.jobs.push(UploadJob {
+        source: UploadSource::deferred_range("/data/blocks.zst", LocalRange { offset, len })?,
+        target: target(&format!("run/blocks.zst.part-{i:04}"))?,
+        metadata: ObjectMetadata::new(),
+        overwrite: Overwrite::IfAbsent,
+        digest: ContentDigest::Report,
+    });
+}
+plan.whole_files.push(WholeFileDigest {
+    jobs: vec![0, 1],
+    mode: WholeFileDigestMode::Report,
+});
+
+let report = uploader.upload_plan(&plan, BulkUploadOptions::default()).await?;
+println!(
+    "{} objects at {:.1} MB/s, whole-file BLAKE3 {:?}",
+    report.objects.len(),
+    report.mb_per_sec(),
+    report.whole_files[0].blake3
+);
+```
+
+## Streams and growing files
+
+A stream of unknown length goes through an `UploadWriter`, an `AsyncWrite` sink, and a file
+another task is still appending to goes through a `GrowingFile`, alone or inside a plan:
+
+```rust
+use blob_beam::upload::{
+    GrowingFile, GrowingJob, GrowingLen, StreamDigest, StreamPartSize, UploadPlan, WriterJob,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+
+// a stream: the part size is fixed now, from the size hint; finish() commits the object
+let mut writer = uploader.writer(WriterJob {
+    target: target("logs/run.zst")?,
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+    digest: StreamDigest::Report,
+    part_size: StreamPartSize::SizeHint(20 << 30),
+})?;
+writer.write_all(b"...").await?;
+let report = writer.finish().await?;
+
+// a growing file: the producer sends Committed(len) after each flush and Final(len) once
+let (progress, follow) = watch::channel(GrowingLen::Committed(0));
+let mut plan = UploadPlan::default();
+plan.growing.push(GrowingJob {
+    source: GrowingFile::open("/data/index.zblk", follow)?,
+    target: target("run/index.zblk")?,
+    metadata: ObjectMetadata::new(),
+    overwrite: Overwrite::IfAbsent,
+    digest: StreamDigest::None,
+    expected_len: 40 << 30,
+});
+// ...the producer appends, then: progress.send_replace(GrowingLen::Final(len));
+```
+
+## Modules
+
+| Module | Use |
+|---|---|
+| `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE`; `ObjectReply` and `StatusError` |
+| `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
+| `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`, `Uploader::list_uploads`/`abort_upload` |
+| `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
+| `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
+| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |
+| `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
+| `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
+| `bulk` | `run_bulk`: many files under one connection budget, then part joins |
+| `manifest` | `Manifest::load` / `Manifest::plan`: a JSON file list into a `BulkPlan` |
+| `sync` | `list_objects` (ListObjectsV2) or `read_keys_file`, then `plan_sync` |
+| `stage` | `pull_stage`: a sealed `BLAKE3SUMS` + `ASSEMBLE` staging run through CloudFront |
+| `cli` | `run`, `run_as`, `run_from` and `Cli` (feature `cli`) |
+
+## Wrapper binaries
+
+A wrapper binary that ships the same CLI under its own name is three lines:
+
+```rust
+fn main() -> blob_beam::cli::Result<()> {
+    blob_beam::cli::run_as("my-fetch")
+}
+```
