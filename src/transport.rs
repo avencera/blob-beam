@@ -29,11 +29,11 @@ use crate::types::{RedactedUrl, Sha256Hex};
 /// An HTTP status that ended a request, with a message naming the redacted URL, any S3/GCS
 /// error code and the bucket's region when S3 sends it
 ///
-/// A status that is not retried (any but a redirect, `408`, `429` and `5xx`) from a read,
-/// [`crate::upload::Uploader::head`], [`crate::upload::Uploader::delete_object`] or
-/// [`WriteResponse::into_error`] ends in an [`eyre::Report`] carrying this, so
-/// `report.downcast_ref::<StatusError>()` gives the status without matching on its text; a
-/// retried status that runs out of retries ends as text
+/// When a status fails a read, [`crate::upload::Uploader::head`],
+/// [`crate::upload::Uploader::delete_object`] or [`WriteResponse::into_error`], the
+/// [`eyre::Report`] carries this, so `report.downcast_ref::<StatusError>()` gives the status
+/// without matching on its text. Redirects, and `408`, `429` and `5xx` once retries run out,
+/// end as text
 #[derive(Clone, Debug)]
 pub struct StatusError {
     status: StatusCode,

@@ -135,8 +135,9 @@ after a lost reply can delete an object another writer put there meanwhile). `Up
 retry neither. This lets a caller treat `404` as gone, retry a `403`, or, under a
 prefix-scoped `s3:ListBucket` grant where S3 answers `403` for a missing key, fall back to
 listing the key. `into_found` turns both into errors, and `into_option` turns `404` into
-`None`. Any other status that is not retried (`408`, `429` and `5xx` are, and end as text
-once retries run out) is an error that carries its `StatusError`:
+`None`. An error from a status that fails the call carries its `StatusError`, except for
+`408`, `429` and `5xx`, which are retried and end as text once retries run out, and redirects,
+which can fail before their status is classified:
 
 ```rust
 use blob_beam::transport::{ObjectReply, StatusError};

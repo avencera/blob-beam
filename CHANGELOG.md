@@ -9,10 +9,11 @@ All notable changes to blob-beam are listed here. The format follows
 ### Added
 
 - `ObjectReply` (`Found`, `Missing` for `404`, `Forbidden` for `403`) and `StatusError`, the
-  status, redacted URL and message of a failed request. A status that is not retried (any but
-  a redirect, `408`, `429` and `5xx`) from a read, `Uploader::head`, `Uploader::delete_object`
-  or `WriteResponse::into_error` now ends in an `eyre::Report` holding a `StatusError`, so
-  `downcast_ref::<StatusError>()` gives the status without matching on the message.
+  status, redacted URL and message of a failed request. When a status fails a read,
+  `Uploader::head`, `Uploader::delete_object` or `WriteResponse::into_error`, the
+  `eyre::Report` now holds a `StatusError`, so `downcast_ref::<StatusError>()` gives the status
+  without matching on the message. Redirects, and `408`, `429` and `5xx` once retries run out,
+  still end as text.
 - `Uploader::delete_object`: a `DeleteObject` with transient failures retried. A
   `404 NoSuchKey` counts as deleted. Retries are unconditional, so one after a lost reply can
   delete an object another writer put at the key in between.
