@@ -218,6 +218,9 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
     files
 }
 
+/// The most `.part-NNNN` objects one file may split into (four digits)
+pub const MAX_SPLIT_OBJECTS: u64 = 9_999;
+
 /// The objects one file stages as: `(key, offset, len)`, split as spark-pm splits
 fn objects_of(rel: &str, size: u64, split: u64) -> Vec<(String, u64, u64)> {
     if size <= split {
@@ -311,6 +314,17 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
     // blocks are aligned power-of-two subtrees of both the file and each split object
     let block = MAX_BLOCK.min(1 << split.trailing_zeros());
     let specs = release_mix(args.seed, args.scale, args.small_files);
+    // refuse before writing anything a tree that `upload` could not stage
+    if let Some(spec) = specs
+        .iter()
+        .find(|spec| spec.size.div_ceil(split) > MAX_SPLIT_OBJECTS)
+    {
+        bail!(
+            "{} would need {} split objects, over {MAX_SPLIT_OBJECTS}",
+            spec.rel,
+            spec.size.div_ceil(split)
+        );
+    }
     let total_bytes: u64 = specs.iter().map(|spec| spec.size).sum();
 
     let mut paths = Vec::with_capacity(specs.len());

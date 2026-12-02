@@ -26,6 +26,7 @@ use serde::Serialize;
 
 use crate::remote::S3Args;
 use crate::stats::StreamStats;
+use crate::tree::MAX_SPLIT_OBJECTS;
 
 /// Which digests a run attaches
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
@@ -173,7 +174,7 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
             continue;
         }
         let count = size.div_ceil(split);
-        if count > 9_999 {
+        if count > MAX_SPLIT_OBJECTS {
             bail!("{} would need {count} split objects", file.path.display());
         }
         let mut metadata = ObjectMetadata::new();
@@ -305,7 +306,13 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let outcome = uploader.upload_plan(&plan, options).await;
     let wall_secs = started.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
-    let timeline = sampler.await?;
+    // a tick that raced the end of the upload would add an idle sample after it
+    let end_ms = (wall_secs * 1000.0) as u64;
+    let timeline: Vec<Sample> = sampler
+        .await?
+        .into_iter()
+        .filter(|sample| sample.0 <= end_ms)
+        .collect();
     let report = outcome?;
     if report.has_unsettled() {
         bail!("{}: some objects ended in Conflict or Unknown", args.label);

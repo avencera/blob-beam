@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use blob_beam::cache::drop_page_cache;
 use blob_beam::upload::walk_tree;
 use clap::{Parser, Subcommand};
-use eyre::{Result, bail};
+use eyre::{Result, bail, ensure};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -112,6 +112,11 @@ fn main() -> Result<()> {
             }
         }
         Cmd::DropCache { dir } => {
+            // elsewhere `drop_page_cache` does nothing, and a warm cache would pass for cold
+            ensure!(
+                cfg!(target_os = "linux"),
+                "drop-cache evicts pages only on Linux"
+            );
             let files = walk_tree(&dir)?;
             for file in &files {
                 let handle = std::fs::File::open(&file.path)?;

@@ -96,7 +96,8 @@ fn snapshot(port: u16) -> Result<Vec<Socket>> {
 struct Conn {
     peer: String,
     bytes: u64,
-    active_periods: u64,
+    /// Seconds between this connection's samples in which its acknowledged bytes grew
+    active_secs: f64,
 }
 
 /// One peer address's share of the run
@@ -161,15 +162,28 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
     let mut timeline = Vec::new();
     let mut beat = (Instant::now(), 0u64);
     let mut total = 0u64;
+    let mut last_sample = started;
     let status = loop {
         let tick = Instant::now();
         if let Some(status) = child.try_wait()? {
             break status;
         }
+        let sockets = match snapshot(args.port) {
+            Ok(sockets) => sockets,
+            Err(error) => {
+                // a sampler that gives up must not leave the uploader running behind the job
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        // rates use the time actually between samples, which `ss` can stretch past the period
+        let since_last = last_sample.elapsed().as_secs_f64();
+        last_sample = Instant::now();
         let mut active = 0;
         let mut established = 0;
         let mut moved = 0;
-        for socket in snapshot(args.port)? {
+        for socket in sockets {
             if before.contains(&socket.key) {
                 continue;
             }
@@ -184,7 +198,7 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
                 active += 1;
                 moved += delta;
                 conn.bytes += delta;
-                conn.active_periods += 1;
+                conn.active_secs += since_last;
             }
         }
         total += moved;
@@ -216,27 +230,26 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
     };
     let wall_secs = started.elapsed().as_secs_f64();
 
-    let period_secs = period.as_secs_f64();
     let per_connection: Vec<f64> = conns
         .values()
-        .filter(|conn| conn.bytes >= 8 << 20 && conn.active_periods > 0)
-        .map(|conn| conn.bytes as f64 / 1e6 / (conn.active_periods as f64 * period_secs))
+        .filter(|conn| conn.bytes >= 8 << 20 && conn.active_secs > 0.0)
+        .map(|conn| conn.bytes as f64 / 1e6 / conn.active_secs)
         .collect();
-    let mut peers: BTreeMap<&str, (usize, u64, u64)> = BTreeMap::new();
+    let mut peers: BTreeMap<&str, (usize, u64, f64)> = BTreeMap::new();
     for conn in conns.values() {
         let entry = peers.entry(&conn.peer).or_default();
         entry.0 += 1;
         entry.1 += conn.bytes;
-        entry.2 += conn.active_periods;
+        entry.2 += conn.active_secs;
     }
     let mut peer_stats: Vec<PeerStats> = peers
         .iter()
-        .map(|(peer, &(connections, bytes, periods))| PeerStats {
+        .map(|(peer, &(connections, bytes, secs))| PeerStats {
             peer: (*peer).to_string(),
             connections,
             bytes,
-            mb_per_sec_active: if periods > 0 {
-                bytes as f64 / 1e6 / (periods as f64 * period_secs)
+            mb_per_sec_active: if secs > 0.0 {
+                bytes as f64 / 1e6 / secs
             } else {
                 0.0
             },

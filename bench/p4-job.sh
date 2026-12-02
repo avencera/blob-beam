@@ -47,8 +47,14 @@ budget=${BENCH_BUDGET_SECS:-2400}
 
 if [[ $dry == 1 ]]; then
 	: "${BENCH_S3_ENDPOINT:?a dry run needs BENCH_S3_ENDPOINT}"
-	port=${BENCH_S3_ENDPOINT##*:}
-	port=${port%%/*}
+	# the endpoint's port, or its scheme's default
+	if [[ $BENCH_S3_ENDPOINT =~ ^https?://[^/:]+:([0-9]+) ]]; then
+		port=${BASH_REMATCH[1]}
+	elif [[ $BENCH_S3_ENDPOINT == https://* ]]; then
+		port=443
+	else
+		port=80
+	fi
 	bin_base="$BENCH_S3_ENDPOINT/$STAGE_BUCKET/${root}bin"
 else
 	unset BENCH_S3_ENDPOINT
