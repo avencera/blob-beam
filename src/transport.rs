@@ -208,7 +208,7 @@ impl Transport {
     }
 
     /// Waits for a slot in `lane`'s cap, when given, and then for one in the request budget
-    async fn request_slot(&self, lane: Option<&Arc<LaneCap>>) -> Result<RequestSlot> {
+    pub(crate) async fn request_slot(&self, lane: Option<&Arc<LaneCap>>) -> Result<RequestSlot> {
         let lane = match lane {
             Some(lane) => Some(lane.acquire().await),
             None => None,

@@ -11,10 +11,10 @@ use eyre::{Result, WrapErr, bail, eyre};
 use tokio::sync::watch;
 
 use crate::cache::drop_page_cache;
+use crate::pool::PoolBuffer;
 use crate::upload::file::{FileIdentity, read_file_exact_at};
 use crate::upload::limits::{ChecksumMode, Overwrite};
 use crate::upload::metadata::ObjectMetadata;
-use crate::upload::pool::PoolBuffer;
 use crate::upload::streaming::{StreamDigest, StreamLayout};
 use crate::upload::target::S3ObjectTarget;
 

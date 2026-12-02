@@ -20,7 +20,7 @@
 //! bytes; past the end of the file the read is short, and anything shorter than the range is
 //! the file having shrunk, as for a buffered read.
 
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, Metadata};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
@@ -33,8 +33,9 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::drop_page_cache;
+use crate::direct::{Access, DirectAlign, direct_align, open_direct};
+use crate::pool::PoolBuffer;
 use crate::upload::digest::{ChunkedHash, HashRange, RangeDigest};
-use crate::upload::pool::PoolBuffer;
 
 /// The largest single `pread`; big parts are read in slices so one read never pins the kernel
 /// for a whole 5 GiB part
@@ -59,10 +60,6 @@ pub enum ReadMode {
     /// Through the page cache
     Buffered,
 }
-
-/// The file-offset alignment of a direct read; a power of two no larger than [`READ_SLICE`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DirectAlign(u64);
 
 /// How a prepared upload reads its parts, settled when it was prepared
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,18 +309,20 @@ impl UploadSource {
         let source = self.activate()?;
         let reads = match reads {
             PartReads::Buffered => ActiveReads::Buffered,
-            PartReads::Direct(align) => match open_direct(source.open_file()?, &source.path) {
-                // no /proc mounted, or a file system that refuses the flag at open: the
-                // checked buffered descriptor reads the same range
-                Err(_) => ActiveReads::Buffered,
-                Ok(file) => {
-                    check_file_unchanged(&file, &source.path, source.identity)?;
-                    ActiveReads::Direct {
-                        file: Arc::new(file),
-                        align,
+            PartReads::Direct(align) => {
+                match open_direct(source.open_file()?, &source.path, Access::Read) {
+                    // no /proc mounted, or a file system that refuses the flag at open: the
+                    // checked buffered descriptor reads the same range
+                    Err(_) => ActiveReads::Buffered,
+                    Ok(file) => {
+                        check_file_unchanged(&file, &source.path, source.identity)?;
+                        ActiveReads::Direct {
+                            file: Arc::new(file),
+                            align,
+                        }
                     }
                 }
-            },
+            }
         };
         Ok(ActiveFile { source, reads })
     }
@@ -497,81 +496,6 @@ fn pread_full(
     Ok(done)
 }
 
-/// The direct-I/O alignment `statx` reports for `path`, if the file allows direct reads into
-/// pool buffers at all
-#[cfg(target_os = "linux")]
-fn direct_align(path: &Path) -> Option<DirectAlign> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    use crate::upload::pool::BUFFER_ALIGN;
-
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stx = MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: `path` is NUL-terminated and `stx` is a writable statx buffer
-    let status = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            0,
-            libc::STATX_DIOALIGN,
-            stx.as_mut_ptr(),
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    // SAFETY: statx succeeded, and the zeroed buffer is a valid statx either way
-    let stx = unsafe { stx.assume_init() };
-    let memory = usize::try_from(stx.stx_dio_mem_align).ok()?;
-    let offset = u64::from(stx.stx_dio_offset_align);
-    let usable = stx.stx_mask & libc::STATX_DIOALIGN != 0
-        && memory > 0
-        && memory <= BUFFER_ALIGN
-        && offset.is_power_of_two()
-        && offset <= READ_SLICE as u64;
-    usable.then_some(DirectAlign(offset))
-}
-
-/// `F_NOCACHE` has no alignment to meet
-#[cfg(target_os = "macos")]
-fn direct_align(_path: &Path) -> Option<DirectAlign> {
-    Some(DirectAlign(1))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn direct_align(_path: &Path) -> Option<DirectAlign> {
-    None
-}
-
-/// A second descriptor on the file `file` has open, for direct reads: `/proc/self/fd` reopens
-/// that same file with `O_DIRECT` (whatever its path names now)
-#[cfg(target_os = "linux")]
-fn open_direct(file: &File, _path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
-/// The path opened again with `F_NOCACHE` set; the caller checks it is still the same file
-#[cfg(target_os = "macos")]
-fn open_direct(_file: &File, path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).open(path)?;
-    // SAFETY: the descriptor is owned by `file`, and F_NOCACHE only sets a flag on it
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_direct(_file: &File, _path: &Path) -> io::Result<File> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}
-
 fn check_file_unchanged(file: &File, path: &Path, expected: FileIdentity) -> Result<()> {
     let meta = file
         .metadata()
@@ -623,7 +547,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::upload::pool::BufferPool;
+    use crate::pool::BufferPool;
 
     const MIB: u64 = 1 << 20;
 

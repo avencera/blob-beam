@@ -1,10 +1,25 @@
 //! The download engine: metadata probe, work-stealing range workers with mid-chunk resume,
 //! crash-safe checkpoints, verification and atomic finalization
+//!
+//! A download writes a file made of one or more remote objects ("sources"): one for an
+//! ordinary download, or each part of a split file in order, which a bulk run writes straight
+//! into the joined file. The file is cut into chunks that never span two sources; each chunk is
+//! one ranged `GET`, and workers pull chunks from a shared queue.
+//!
+//! Chunks are written around the page cache by default ([`WriteMode::Direct`]). A file checked
+//! against a BLAKE3 has each chunk hashed in memory as its bytes arrive, as one subtree of the
+//! file's BLAKE3 tree (chunk sizes are powers of two for this), and the chunk hashes are kept
+//! in the resume state, so neither a finished nor a resumed download reads its file back. The
+//! file is read back when a chunk is not one of those subtrees (a joined file whose part, other
+//! than the last, is not a whole number of chunks) or a finished chunk has no saved hash (a
+//! version 2 state)
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,21 +30,67 @@ use http::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, LAST_MODIFIED, RANGE,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use serde::Serialize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::client::{Response, status_error};
-use crate::digest::digest_file_like;
+use crate::digest::{PartHash, PartTree, digest_file_like};
+use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
-use crate::state::{ResumeState, Validator};
-use crate::transport::{Transport, TransportConfig};
+use crate::state::{ResumeState, SourceRecord, Validator};
+use crate::transport::{LaneCap, RequestSlot, Transport, TransportConfig};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
-use crate::writer::PartFile;
+use crate::writer::{ChunkWriter, PartFile, Sink};
 
 /// The smallest chunk the auto-scaler picks for a medium file
 pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
+
+/// How downloads write their files
+///
+/// [`WriteMode::Direct`] writes ranged downloads around the page cache: `O_DIRECT` on Linux,
+/// `F_NOCACHE` on macOS. Many range workers writing one large file through the page cache
+/// contend on that file's mapping lock, inserting pages that are only dropped again; a direct
+/// write goes from an aligned buffer straight to the file system with neither. A download
+/// writes through the page cache instead when its file system reports no direct-I/O alignment
+/// (on Linux, `statx` `STATX_DIOALIGN`, which tmpfs, most network and FUSE file systems and
+/// kernels before 6.1 lack), when its chunks are off that alignment, when it streams one
+/// response (small files, servers without ranges), and when it must read the file back to
+/// check it (a SHA-256, or a BLAKE3 whose chunk hashes are not all known), so that read finds
+/// the pages it just wrote. The file's unaligned last block is always written through the
+/// cache. [`DownloadReport::write_mode`] says which mode a download used
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// Around the page cache where the file system allows it
+    #[default]
+    Direct,
+    /// Through the page cache, dropping each file's pages once it is finished (with
+    /// [`FetchConfig::drop_page_cache`])
+    Buffered,
+}
+
+impl FromStr for WriteMode {
+    type Err = eyre::Report;
+
+    fn from_str(text: &str) -> Result<Self> {
+        match text {
+            "direct" => Ok(Self::Direct),
+            "buffered" => Ok(Self::Buffered),
+            other => bail!("a write mode is `direct` or `buffered`, not `{other}`"),
+        }
+    }
+}
+
+impl fmt::Display for WriteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Direct => "direct",
+            Self::Buffered => "buffered",
+        })
+    }
+}
 
 /// Download engine settings; client-level settings (connection budget, stall timeout, HTTP/2)
 /// live in [`TransportConfig`]
@@ -37,7 +98,8 @@ pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
 pub struct FetchConfig {
     /// Range workers per file
     pub concurrency: NonZeroUsize,
-    /// The largest range one request covers
+    /// The largest range one request covers; ranged downloads use the largest power of two
+    /// that fits
     pub chunk_size: NonZeroU64,
     /// Files at or below this size use one stream
     pub min_parallel_size: u64,
@@ -49,6 +111,8 @@ pub struct FetchConfig {
     pub checkpoint_interval: Duration,
     /// Drop downloaded bytes from the page cache once nothing reads them back
     pub drop_page_cache: bool,
+    /// Whether ranged downloads write around the page cache
+    pub write_mode: WriteMode,
 }
 
 impl Default for FetchConfig {
@@ -61,22 +125,33 @@ impl Default for FetchConfig {
             write_buffer: NonZeroUsize::new(2 << 20).expect("non-zero"),
             checkpoint_interval: Duration::from_secs(1),
             drop_page_cache: true,
+            write_mode: WriteMode::Direct,
         }
     }
 }
 
+/// The largest power of two at or below `value` (which is positive)
+fn floor_power_of_two(value: u64) -> u64 {
+    1 << (63 - value.max(1).leading_zeros())
+}
+
 impl FetchConfig {
-    /// The chunk size for a file of `total` bytes: the whole file at or below
-    /// `min_parallel_size`, else `chunk_size`, scaled down to
-    /// `max(2 MiB, total / concurrency)` when fewer than `concurrency` full chunks would fit
+    /// The chunk size for a file of `total` bytes, always a power of two (so chunks are
+    /// subtrees of the file's BLAKE3 and land on direct-I/O boundaries): the smallest one
+    /// holding the whole file at or below `min_parallel_size`, else the largest at or below
+    /// `chunk_size`, scaled down towards `max(2 MiB, total / concurrency)` when fewer than
+    /// `concurrency` full chunks would fit
     pub fn chunk_size_for(&self, total: u64) -> u64 {
-        let chunk = self.chunk_size.get();
         if total <= self.min_parallel_size {
-            return total.max(1);
+            // past 2^63 no power of two holds the file, so it takes two chunks
+            return total.max(1).checked_next_power_of_two().unwrap_or(1 << 63);
         }
+        let chunk = floor_power_of_two(self.chunk_size.get());
         let workers = self.concurrency.get() as u64;
         if total < workers.saturating_mul(chunk) {
-            return total.div_ceil(workers).max(MIN_AUTO_CHUNK).min(chunk);
+            return floor_power_of_two(total.div_ceil(workers))
+                .max(MIN_AUTO_CHUNK)
+                .min(chunk);
         }
         chunk
     }
@@ -180,7 +255,8 @@ pub struct DownloadJob {
     pub dest: PathBuf,
     /// The content check
     pub verification: Verification,
-    /// The expected size, when known in advance
+    /// The expected size, when known in advance; a known size at or below
+    /// [`FetchConfig::min_parallel_size`] is fetched with one `GET` and no probe
     pub size: Option<u64>,
     /// Download again even when `dest` already looks complete
     pub force: bool,
@@ -199,7 +275,7 @@ pub enum DownloadOutcome {
 /// The summary of one job
 #[derive(Clone, Debug, Serialize)]
 pub struct DownloadReport {
-    /// The redacted source
+    /// The redacted source (the first part, for a file joined from parts)
     pub source: RedactedUrl,
     /// The final path
     pub dest: PathBuf,
@@ -219,6 +295,12 @@ pub struct DownloadReport {
     pub retries: u64,
     /// The digest checked, if any
     pub verified: Option<String>,
+    /// How this run wrote the file: [`WriteMode::Direct`] if any write went around the page
+    /// cache, else [`WriteMode::Buffered`]; `None` when it wrote nothing (a file already in
+    /// place, an empty one, or a resume that found every chunk done)
+    pub write_mode: Option<WriteMode>,
+    /// The remote objects the file was made of: 1, or a joined file's part count
+    pub sources: usize,
 }
 
 impl DownloadReport {
@@ -279,7 +361,7 @@ impl PartPaths {
 
 /// Remote size, range support and validators
 #[derive(Clone, Debug)]
-struct RemoteMeta {
+pub(crate) struct RemoteMeta {
     total: u64,
     accepts_ranges: bool,
     validator: Validator,
@@ -293,6 +375,11 @@ impl RemoteMeta {
         self.accepts_ranges
             && (verification.digest().is_some() || self.validator.strong_etag().is_some())
     }
+
+    /// The object's size
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
 }
 
 /// The probe's verdict
@@ -301,7 +388,7 @@ enum Probe {
     /// The server answered the range probe with the whole body (`200`); stream it as is
     Streaming {
         response: Response,
-        permit: OwnedSemaphorePermit,
+        slot: RequestSlot,
         total: Option<u64>,
     },
 }
@@ -352,7 +439,8 @@ struct RunStats {
 struct Inner {
     transport: Transport,
     config: FetchConfig,
-    write_permits: Arc<Semaphore>,
+    /// Write buffers for every download, bounded by one budget
+    pool: BufferPool,
     events: EventSink,
     bytes_total: AtomicU64,
 }
@@ -373,6 +461,39 @@ impl fmt::Debug for Fetcher {
     }
 }
 
+/// One file made of a split object's parts, downloaded straight into place: `sources` in
+/// order, each with the size and validators its probe found
+pub(crate) struct JoinedJob {
+    /// The joined file
+    pub(crate) dest: PathBuf,
+    /// The parts in order, probed
+    pub(crate) sources: Vec<ProbedSource>,
+    /// The check on the joined file
+    pub(crate) verification: Verification,
+}
+
+/// A remote object and what its probe found
+#[derive(Clone)]
+pub(crate) struct ProbedSource {
+    pub(crate) object: RemoteObject,
+    pub(crate) meta: RemoteMeta,
+}
+
+/// One source of a download and where its bytes start in the file
+struct Segment {
+    object: RemoteObject,
+    meta: RemoteMeta,
+    offset: u64,
+}
+
+/// What [`Fetcher::download_ranges`] did
+struct RangeOutcome {
+    chunks_total: u64,
+    chunks_resumed: u64,
+    /// The file's digest when its chunk hashes made it, so finalizing reads nothing back
+    digest: Option<ExpectedDigest>,
+}
+
 impl Fetcher {
     /// Builds a fetcher on its own transport with [`TransportConfig::default`]
     pub fn new(config: FetchConfig, events: EventSink) -> Result<Self> {
@@ -386,13 +507,23 @@ impl Fetcher {
     /// Builds a fetcher on `transport`, sharing its client and request budget with whatever
     /// else uses it
     pub fn with_transport(transport: Transport, config: FetchConfig, events: EventSink) -> Self {
-        // two buffered writes per request in flight keep the network ahead of the disk
-        let write_permits = transport.config().connections.get() * 2;
+        // per request in flight: one buffer filling from the network and two being written keep
+        // the network ahead of the disk
+        // saturating, so an absurd write_buffer fails each download with a clear error
+        // instead of overflowing into a zero budget
+        let buffer = (config.write_buffer.get() as u64)
+            .checked_next_multiple_of(BUFFER_ALIGN as u64)
+            .unwrap_or(u64::MAX);
+        let pool = BufferPool::new(
+            (transport.config().connections.get() as u64)
+                .saturating_mul(3)
+                .saturating_mul(buffer),
+        );
         Self {
             inner: Arc::new(Inner {
                 transport,
                 config,
-                write_permits: Arc::new(Semaphore::new(write_permits)),
+                pool,
                 events,
                 bytes_total: AtomicU64::new(0),
             }),
@@ -416,10 +547,6 @@ impl Fetcher {
 
     fn emit(&self, event: FetchEvent) {
         (self.inner.events)(&event);
-    }
-
-    async fn connection(&self) -> Result<OwnedSemaphorePermit> {
-        self.inner.transport.request_permit().await
     }
 
     /// Runs `attempt` until it succeeds, fails fatally, or exhausts retries
@@ -459,14 +586,52 @@ impl Fetcher {
         .await
     }
 
-    async fn probe(&self, object: &RemoteObject) -> Result<Probe> {
-        self.with_retries(&object.url, None, || self.probe_once(object))
+    /// Probes `object`, holding each request's slot under `lane` as well as the budget
+    async fn probe(&self, object: &RemoteObject, lane: Option<&Arc<LaneCap>>) -> Result<Probe> {
+        self.with_retries(&object.url, None, || self.probe_once(object, lane))
             .await
     }
 
-    async fn probe_once(&self, object: &RemoteObject) -> Result<Probe, AttemptError> {
+    /// The size a probe of `object` finds, if it finds one; a failed probe is `None`, and the
+    /// download that follows reports why
+    pub(crate) async fn probe_size(&self, object: &RemoteObject) -> Option<u64> {
+        match self.probe(object, None).await {
+            Ok(Probe::Known(meta)) => Some(meta.total),
+            Ok(Probe::Streaming { total, .. }) => total,
+            Err(_) => None,
+        }
+    }
+
+    /// Probes `object` for a ranged download into a joined file: `None` when its bytes cannot
+    /// be fetched in ranges safely (no range support, or neither a strong `ETag` nor
+    /// `verification` to catch a change between requests)
+    pub(crate) async fn probe_part(
+        &self,
+        object: &RemoteObject,
+        verification: &Verification,
+        lane: Option<&Arc<LaneCap>>,
+    ) -> Result<Option<ProbedSource>> {
+        Ok(match self.probe(object, lane).await? {
+            Probe::Known(meta) if meta.ranges_are_safe(verification) => Some(ProbedSource {
+                object: object.clone(),
+                meta,
+            }),
+            _ => None,
+        })
+    }
+
+    async fn probe_once(
+        &self,
+        object: &RemoteObject,
+        lane: Option<&Arc<LaneCap>>,
+    ) -> Result<Probe, AttemptError> {
         let client = self.inner.transport.client();
-        let permit = self.connection().await.map_err(AttemptError::Fatal)?;
+        let slot = self
+            .inner
+            .transport
+            .request_slot(lane)
+            .await
+            .map_err(AttemptError::Fatal)?;
         let head = client.send(Method::HEAD, object, &HeaderMap::new()).await?;
         match head.status() {
             status if status.is_success() => {
@@ -532,7 +697,7 @@ impl Fetcher {
                 let total = header_u64(&response, CONTENT_LENGTH.as_str());
                 Ok(Probe::Streaming {
                     response,
-                    permit,
+                    slot,
                     total,
                 })
             }
@@ -542,17 +707,19 @@ impl Fetcher {
 
     /// Downloads one file: probe, resume or start, verify, then rename into place
     pub async fn download(&self, job: &DownloadJob) -> Result<DownloadReport> {
+        self.download_in(job, None).await
+    }
+
+    /// [`Fetcher::download`] with the range requests of a chunked download held under `lane`
+    /// as well as the request budget
+    pub(crate) async fn download_in(
+        &self,
+        job: &DownloadJob,
+        lane: Option<&Arc<LaneCap>>,
+    ) -> Result<DownloadReport> {
         let started = Instant::now();
         let paths = PartPaths::for_dest(&job.dest);
-        if let Some(parent) = job
-            .dest
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .wrap_err_with(|| format!("creating {}", parent.display()))?;
-        }
+        create_parent(&job.dest).await?;
         let stats = Arc::new(RunStats::default());
         let present = |size: u64| DownloadReport {
             source: job.object.url.clone(),
@@ -565,6 +732,8 @@ impl Fetcher {
             chunks_resumed: 0,
             retries: 0,
             verified: job.verification.digest().map(ToString::to_string),
+            write_mode: None,
+            sources: 1,
         };
 
         // an existing destination only ever got there after a full download and check
@@ -586,10 +755,15 @@ impl Fetcher {
             }
         }
 
-        let probe = self.probe(&job.object).await?;
+        // a small file of known size is one GET: no probe, no ranges, nothing to resume
+        let probe = match job.size {
+            Some(size) if size <= self.inner.config.min_parallel_size => None,
+            _ => Some(self.probe(&job.object, lane).await?),
+        };
         let remote_total = match &probe {
-            Probe::Known(meta) => Some(meta.total),
-            Probe::Streaming { total, .. } => *total,
+            None => job.size,
+            Some(Probe::Known(meta)) => Some(meta.total),
+            Some(Probe::Streaming { total, .. }) => *total,
         };
         if let (Some(expected), Some(remote)) = (job.size, remote_total)
             && expected != remote
@@ -607,37 +781,46 @@ impl Fetcher {
 
         // held until the file is renamed into place or the download gives up, and taken before
         // the resume state is read or the part is resized
-        let part = Arc::new(PartFile::lock(
-            &paths.part,
-            self.inner.write_permits.clone(),
-        )?);
-        let (size, chunks_total, chunks_resumed) = match probe {
-            Probe::Streaming {
-                response,
-                permit,
-                total,
-            } => {
+        let part = Arc::new(self.lock_part(&paths)?);
+        let (size, outcome) = match probe {
+            None => {
                 let size = self
-                    .stream_whole(job, &paths, &part, Some((response, permit)), total, &stats)
+                    .stream_whole(job, &part, None, job.size, lane, &stats)
                     .await?;
-                (size, 0, 0)
+                (size, RangeOutcome::streamed())
             }
-            Probe::Known(meta) if meta.total == 0 => {
+            Some(Probe::Streaming {
+                response,
+                slot,
+                total,
+            }) => {
+                let size = self
+                    .stream_whole(job, &part, Some((response, slot)), total, lane, &stats)
+                    .await?;
+                (size, RangeOutcome::streamed())
+            }
+            Some(Probe::Known(meta)) if meta.total == 0 => {
                 remove_if_exists(&paths.state)?;
                 part.reset(Some(0))?;
-                (0, 0, 0)
+                (0, RangeOutcome::streamed())
             }
-            Probe::Known(meta) if !meta.ranges_are_safe(&job.verification) => {
+            Some(Probe::Known(meta)) if !meta.ranges_are_safe(&job.verification) => {
                 let size = self
-                    .stream_whole(job, &paths, &part, None, Some(meta.total), &stats)
+                    .stream_whole(job, &part, None, Some(meta.total), lane, &stats)
                     .await?;
-                (size, 0, 0)
+                (size, RangeOutcome::streamed())
             }
-            Probe::Known(meta) => {
-                let (total_chunks, resumed) = self
-                    .download_ranges(job, &paths, &part, &meta, &stats)
+            Some(Probe::Known(meta)) => {
+                let total = meta.total;
+                let segments = vec![Segment {
+                    object: job.object.clone(),
+                    meta,
+                    offset: 0,
+                }];
+                let outcome = self
+                    .download_ranges(&paths, &part, segments, &job.verification, lane, &stats)
                     .await?;
-                (meta.total, total_chunks, resumed)
+                (total, outcome)
             }
         };
         if let Some(expected) = job.size
@@ -649,7 +832,15 @@ impl Fetcher {
             );
         }
 
-        self.finalize(job, &paths, part).await?;
+        let write_mode = part.written_mode();
+        self.finalize(
+            &paths,
+            &job.object.url,
+            &job.verification,
+            outcome.digest,
+            part,
+        )
+        .await?;
         Ok(DownloadReport {
             source: job.object.url.clone(),
             dest: job.dest.clone(),
@@ -657,11 +848,88 @@ impl Fetcher {
             size,
             fetched_bytes: stats.fetched.load(Ordering::Relaxed),
             elapsed_secs: started.elapsed().as_secs_f64(),
-            chunks_total,
-            chunks_resumed,
+            chunks_total: outcome.chunks_total,
+            chunks_resumed: outcome.chunks_resumed,
             retries: stats.retries.load(Ordering::Relaxed),
             verified: job.verification.digest().map(ToString::to_string),
+            write_mode,
+            sources: 1,
         })
+    }
+
+    /// Downloads a file joined from parts straight into place: each part's bytes are fetched
+    /// in ranges and written at their offset of the joined file, which is checked and renamed
+    /// like any download (the caller has decided it is not already in place). The parts never
+    /// touch the disk on their own
+    pub(crate) async fn download_joined(
+        &self,
+        job: JoinedJob,
+        lane: Option<&Arc<LaneCap>>,
+    ) -> Result<DownloadReport> {
+        let started = Instant::now();
+        let first = job
+            .sources
+            .first()
+            .ok_or_else(|| eyre!("{} has no parts", job.dest.display()))?
+            .object
+            .url
+            .clone();
+        let paths = PartPaths::for_dest(&job.dest);
+        create_parent(&job.dest).await?;
+        let stats = Arc::new(RunStats::default());
+        let count = job.sources.len();
+        let mut offset = 0u64;
+        let mut segments = Vec::with_capacity(count);
+        for source in job.sources {
+            let next = offset.checked_add(source.meta.total).ok_or_else(|| {
+                eyre!(
+                    "the parts of {} add up to more bytes than a file holds",
+                    job.dest.display()
+                )
+            })?;
+            segments.push(Segment {
+                object: source.object,
+                offset,
+                meta: source.meta,
+            });
+            offset = next;
+        }
+        let size = offset;
+        let part = Arc::new(self.lock_part(&paths)?);
+        let outcome = if size == 0 {
+            remove_if_exists(&paths.state)?;
+            part.reset(Some(0))?;
+            RangeOutcome::streamed()
+        } else {
+            self.download_ranges(&paths, &part, segments, &job.verification, lane, &stats)
+                .await?
+        };
+        let write_mode = part.written_mode();
+        self.finalize(&paths, &first, &job.verification, outcome.digest, part)
+            .await?;
+        Ok(DownloadReport {
+            source: first,
+            dest: job.dest,
+            outcome: DownloadOutcome::Downloaded,
+            size,
+            fetched_bytes: stats.fetched.load(Ordering::Relaxed),
+            elapsed_secs: started.elapsed().as_secs_f64(),
+            chunks_total: outcome.chunks_total,
+            chunks_resumed: outcome.chunks_resumed,
+            retries: stats.retries.load(Ordering::Relaxed),
+            verified: job.verification.digest().map(ToString::to_string),
+            write_mode,
+            sources: count,
+        })
+    }
+
+    /// Locks `<dest>.blob-beam.part`, with a direct descriptor when direct writes are wanted
+    fn lock_part(&self, paths: &PartPaths) -> Result<PartFile> {
+        PartFile::lock(
+            &paths.part,
+            self.inner.pool.clone(),
+            self.inner.config.write_mode == WriteMode::Direct,
+        )
     }
 
     async fn digest_matches(&self, path: &Path, expected: &ExpectedDigest) -> Result<bool> {
@@ -674,77 +942,104 @@ impl Fetcher {
         Ok(actual == expected)
     }
 
-    /// Checks the content, renames the part into place and removes the resume state, all under
-    /// the part's lock, which goes once `part` is dropped
+    /// Checks the content (with `computed` when the chunks were hashed as they arrived, else by
+    /// reading the part back), renames the part into place and removes the resume state, all
+    /// under the part's lock, which goes once `part` is dropped
     async fn finalize(
         &self,
-        job: &DownloadJob,
         paths: &PartPaths,
+        source: &RedactedUrl,
+        verification: &Verification,
+        computed: Option<ExpectedDigest>,
         part: Arc<PartFile>,
     ) -> Result<()> {
-        if let Verification::Digest(expected) = &job.verification {
-            let part = paths.part.clone();
+        let drop_cache = self.inner.config.drop_page_cache;
+        if let Verification::Digest(expected) = verification {
             let expected = *expected;
-            let drop_cache = self.inner.config.drop_page_cache;
-            let actual =
-                tokio::task::spawn_blocking(move || digest_file_like(&part, &expected, drop_cache))
-                    .await??;
+            let actual = match computed {
+                Some(actual) => actual,
+                None => {
+                    let part = paths.part.clone();
+                    tokio::task::spawn_blocking(move || {
+                        digest_file_like(&part, &expected, drop_cache)
+                    })
+                    .await??
+                }
+            };
             if actual != expected {
                 remove_if_exists(&paths.part)?;
                 remove_if_exists(&paths.state)?;
                 bail!(
-                    "{} from {} does not match its {}: expected {expected}, got {actual}; the partial download was removed",
-                    job.dest.display(),
-                    job.object.url,
+                    "{} from {source} does not match its {}: expected {expected}, got {actual}; the partial download was removed",
+                    paths.dest.display(),
                     expected.algorithm()
                 );
             }
-        } else if self.inner.config.drop_page_cache {
-            part.drop_cache(0, 0);
         }
-        std::fs::rename(&paths.part, &paths.dest)
-            .wrap_err_with(|| format!("moving {} into place", paths.part.display()))?;
-        remove_if_exists(&paths.state)?;
-        if let Some(parent) = paths
-            .dest
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            // best effort: make the rename itself durable
-            let _ = dir.sync_all();
-        }
-        drop(part);
-        Ok(())
+        let read_back = verification.digest().is_some() && computed.is_none();
+        let paths = paths.clone();
+        // the rename and the directory sync wait on the file system's journal, so they run on
+        // the blocking pool rather than stalling a runtime thread that other downloads share
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if drop_cache && !read_back {
+                // nothing read the file back (which drops its pages itself), so its pages (a
+                // direct download's last block, or every page of a buffered one) go once here
+                // rather than chunk by chunk
+                part.drop_cache(0, 0);
+            }
+            std::fs::rename(&paths.part, &paths.dest)
+                .wrap_err_with(|| format!("moving {} into place", paths.part.display()))?;
+            remove_if_exists(&paths.state)?;
+            if let Some(parent) = paths
+                .dest
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                // best effort: make the rename itself durable
+                let _ = dir.sync_all();
+            }
+            // the lock is held until the file is in place
+            drop(part);
+            Ok(())
+        })
+        .await?
     }
 
-    /// Streams the whole body from offset 0 (no range support, no way to stitch ranges safely,
-    /// or a `200` to the range probe); a failure restarts from the beginning
+    /// Streams the whole body from offset 0 (a small file of known size, no range support, no
+    /// way to stitch ranges safely, or a `200` to the range probe); a failure restarts from
+    /// the beginning
     async fn stream_whole(
         &self,
         job: &DownloadJob,
-        paths: &PartPaths,
         part: &PartFile,
-        mut first: Option<(Response, OwnedSemaphorePermit)>,
+        mut first: Option<(Response, RequestSlot)>,
         total: Option<u64>,
+        lane: Option<&Arc<LaneCap>>,
         stats: &RunStats,
     ) -> Result<u64> {
-        remove_if_exists(&paths.state)?;
+        // a stream is never resumed, so no state may outlive it
+        remove_if_exists(&PartPaths::for_dest(&job.dest).state)?;
         let client = self.inner.transport.client();
         self.with_retries(&job.object.url, Some(stats), || {
             let first = first.take();
             async move {
-                let (mut response, _permit) = match first {
+                let (mut response, _slot) = match first {
                     Some(pair) => pair,
                     None => {
-                        let permit = self.connection().await.map_err(AttemptError::Fatal)?;
+                        let slot = self
+                            .inner
+                            .transport
+                            .request_slot(lane)
+                            .await
+                            .map_err(AttemptError::Fatal)?;
                         let response = client
                             .send(Method::GET, &job.object, &HeaderMap::new())
                             .await?;
                         if response.status() != StatusCode::OK {
                             return Err(status_error(client, response, "GET").await);
                         }
-                        (response, permit)
+                        (response, slot)
                     }
                 };
                 let length = header_u64(&response, CONTENT_LENGTH.as_str());
@@ -760,7 +1055,12 @@ impl Fetcher {
                 // a failed attempt's writes have all landed before the part is cut back
                 part.quiesce().await;
                 part.reset(expected)?;
-                let mut writer = part.writer(0, self.inner.config.write_buffer.get());
+                let mut writer = part.writer(
+                    0,
+                    self.inner.config.write_buffer.get(),
+                    Sink::Buffered,
+                    None,
+                );
                 let streamed: Result<(), AttemptError> = async {
                     while let Some(data) = client.next_chunk(&mut response).await? {
                         if expected.is_some_and(|expected| {
@@ -804,43 +1104,59 @@ impl Fetcher {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// Downloads every unfinished chunk with work-stealing workers; returns (chunks, resumed)
+    /// Why the resume state at hand cannot continue this download, if it cannot
+    fn resume_mismatch(state: &ResumeState, segments: &[Segment]) -> Option<String> {
+        if state.sources.len() != segments.len() {
+            return Some(format!(
+                "the partial download was made of {} sources, not {}",
+                state.sources.len(),
+                segments.len()
+            ));
+        }
+        for (saved, segment) in state.sources.iter().zip(segments) {
+            if saved.source_fingerprint != segment.object.url.fingerprint() {
+                return Some(format!(
+                    "the partial download came from another source, {}",
+                    saved.source
+                ));
+            }
+            if saved.size != segment.meta.total {
+                return Some(format!(
+                    "remote size is {} but the partial download expected {}",
+                    segment.meta.total, saved.size
+                ));
+            }
+            if !segment.meta.validator.same_version(&saved.validator) {
+                return Some("the remote ETag/Last-Modified changed".to_string());
+            }
+        }
+        None
+    }
+
+    /// Downloads every unfinished chunk of `segments` with work-stealing workers
     async fn download_ranges(
         &self,
-        job: &DownloadJob,
         paths: &PartPaths,
         part: &Arc<PartFile>,
-        meta: &RemoteMeta,
+        segments: Vec<Segment>,
+        verification: &Verification,
+        lane: Option<&Arc<LaneCap>>,
         stats: &Arc<RunStats>,
-    ) -> Result<(u64, u64)> {
-        let source = &job.object.url;
-        let fresh_chunk = self.inner.config.chunk_size_for(meta.total);
+    ) -> Result<RangeOutcome> {
+        let source = segments[0].object.url.clone();
+        // segment offsets were checked when the segments were laid out
+        let total = segments
+            .last()
+            .map_or(0, |segment| segment.offset + segment.meta.total);
+        let fresh_chunk = self.inner.config.chunk_size_for(total);
 
         let resumed = match ResumeState::load(&paths.state) {
             Some(state) => {
-                let plan = (state.chunk_size > 0).then_some(ChunkPlan {
-                    total: meta.total,
-                    chunk_size: state.chunk_size,
-                });
-                let reason = if state.source_fingerprint != source.fingerprint() {
-                    Some(format!(
-                        "the partial download came from another source, {}",
-                        state.source
-                    ))
-                } else if state.total_size != meta.total {
-                    Some(format!(
-                        "remote size is {} but the partial download expected {}",
-                        meta.total, state.total_size
-                    ))
-                } else if !meta.validator.same_version(&state.validator) {
-                    Some("the remote ETag/Last-Modified changed".to_string())
-                } else {
-                    None
-                };
-                match (reason, plan) {
-                    (None, Some(plan)) => {
+                let plan = ChunkPlan::new(&segments, state.chunk_size);
+                match (Self::resume_mismatch(&state, &segments), plan) {
+                    (None, Ok(plan)) => {
                         let flags = state.completed_flags(plan.count());
-                        match flags.filter(|_| part.len().is_ok_and(|len| len == meta.total)) {
+                        match flags.filter(|_| part.len().is_ok_and(|len| len == total)) {
                             Some(flags) => Some((state, plan, flags)),
                             _ => {
                                 self.emit(FetchEvent::Restarting {
@@ -851,11 +1167,10 @@ impl Fetcher {
                             }
                         }
                     }
-                    (reason, _) => {
+                    (Some(reason), _) | (None, Err(reason)) => {
                         self.emit(FetchEvent::Restarting {
                             source: source.clone(),
-                            reason: reason
-                                .unwrap_or_else(|| "the saved chunk size is invalid".into()),
+                            reason,
                         });
                         None
                     }
@@ -868,14 +1183,27 @@ impl Fetcher {
             Some(resumed) => resumed,
             None => {
                 remove_if_exists(&paths.state)?;
-                let plan = ChunkPlan {
-                    total: meta.total,
-                    chunk_size: fresh_chunk,
-                };
-                part.reset(Some(meta.total))?;
-                let state =
-                    ResumeState::new(source, meta.total, plan.chunk_size, meta.validator.clone());
-                (state, plan, vec![false; plan.count() as usize])
+                // sized first: a size no file can have fails here rather than in the plan
+                part.reset(Some(total)).wrap_err_with(|| {
+                    format!("sizing {} to {total} bytes", paths.part.display())
+                })?;
+                let plan = ChunkPlan::new(&segments, fresh_chunk)
+                    .map_err(|reason| eyre!("{source} cannot be downloaded in chunks: {reason}"))?;
+                let state = ResumeState::new(
+                    segments
+                        .iter()
+                        .map(|segment| {
+                            SourceRecord::new(
+                                &segment.object.url,
+                                segment.meta.total,
+                                segment.meta.validator.clone(),
+                            )
+                        })
+                        .collect(),
+                    plan.chunk_size,
+                );
+                let count = plan.count() as usize;
+                (state, plan, vec![false; count])
             }
         };
         let already = flags.iter().filter(|done| **done).count() as u64;
@@ -886,11 +1214,50 @@ impl Fetcher {
                 total_chunks: plan.count(),
             });
         }
+
+        // a BLAKE3 comes from the chunks' hashes when the chunks are the subtrees of the file's
+        // tree and every finished chunk kept its hash; anything else reads the file back
+        let mut hashes: Vec<Option<PartHash>> = (0..plan.count())
+            .map(|index| state.chunk_hashes.get(&index).copied())
+            .collect();
+        let tree = match verification.digest() {
+            Some(ExpectedDigest::Blake3(_)) => plan.tree().filter(|_| {
+                flags
+                    .iter()
+                    .zip(&hashes)
+                    .all(|(&done, hash)| !done || hash.is_some())
+            }),
+            _ => None,
+        };
+        if tree.is_none() {
+            hashes.iter_mut().for_each(|hash| *hash = None);
+        }
+        let reads_back = verification.digest().is_some() && tree.is_none();
+        let sink = match (self.inner.config.write_mode, part.direct_align()) {
+            (WriteMode::Direct, Some(align))
+                if !reads_back
+                    && align.get() <= self.inner.config.write_buffer.get() as u64
+                    && plan.aligned_to(align.get()) =>
+            {
+                Sink::Direct(align)
+            }
+            _ => Sink::Buffered,
+        };
+
         state.set_completed(&flags);
+        state.set_chunk_hashes(&flags, &hashes);
         {
             let state = state.clone();
             let path = paths.state.clone();
-            tokio::task::spawn_blocking(move || state.save_atomic(&path)).await??;
+            // the save keeps the part locked, so a download dropped while it runs cannot let
+            // another reset the part before this state lands
+            let locked = part.clone();
+            tokio::task::spawn_blocking(move || {
+                let saved = state.save_atomic(&path);
+                drop(locked);
+                saved
+            })
+            .await??;
         }
 
         let pending: VecDeque<u64> = (0..plan.count())
@@ -901,22 +1268,26 @@ impl Fetcher {
         let checkpointer = tokio::spawn(checkpoint_loop(
             done_rx,
             part.clone(),
-            state,
-            flags,
+            Checkpoint {
+                state,
+                flags,
+                hashes,
+            },
             paths.state.clone(),
             self.inner.config.checkpoint_interval,
         ));
 
         let task = Arc::new(RangeTask {
             fetcher: self.clone(),
-            object: job.object.clone(),
-            plan,
-            validator: meta.validator.clone(),
+            segments,
+            plan: plan.clone(),
             part: part.clone(),
             queue: Mutex::new(pending),
             done: done_tx,
             stats: stats.clone(),
-            drop_cache: self.inner.config.drop_page_cache && job.verification.digest().is_none(),
+            sink,
+            tree,
+            lane: lane.cloned(),
         });
         let mut set = JoinSet::new();
         for _ in 0..workers {
@@ -948,40 +1319,152 @@ impl Fetcher {
         if let Some(err) = first_error {
             return Err(err);
         }
-        checkpoint?;
-        Ok((plan.count(), already))
+        let hashes = checkpoint?;
+        let digest = match tree {
+            Some(tree) => {
+                let hashes = hashes
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| eyre!("a finished chunk of {source} has no hash"))?;
+                Some(ExpectedDigest::Blake3(tree.finish(&hashes)?))
+            }
+            None => None,
+        };
+        Ok(RangeOutcome {
+            chunks_total: plan.count(),
+            chunks_resumed: already,
+            digest,
+        })
     }
 }
 
-/// Fixed-size chunks over `[0, total)`
-#[derive(Clone, Copy, Debug)]
+impl RangeOutcome {
+    /// A file written by one stream, or an empty one
+    fn streamed() -> Self {
+        Self {
+            chunks_total: 0,
+            chunks_resumed: 0,
+            digest: None,
+        }
+    }
+}
+
+async fn create_parent(dest: &Path) -> Result<()> {
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .wrap_err_with(|| format!("creating {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// One chunk: a range of the file inside one segment
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedChunk {
+    segment: usize,
+    /// The file range
+    range: ByteRange,
+}
+
+/// Chunks of at most `chunk_size` bytes over each segment in turn, in file order; a chunk never
+/// spans two segments, so a segment's last chunk may be short
+#[derive(Clone, Debug)]
 struct ChunkPlan {
     total: u64,
     chunk_size: u64,
+    chunks: Arc<[PlannedChunk]>,
 }
 
+/// The most chunks one download plans; past it the per-chunk records (plan, flags, hashes)
+/// would take more memory than a download should, about 1 GiB
+const MAX_CHUNKS: u64 = 1 << 24;
+
 impl ChunkPlan {
-    fn count(&self) -> u64 {
-        self.total.div_ceil(self.chunk_size)
+    /// The chunks of `segments`, laid end to end, or why there can be none: a zero chunk size
+    /// (a damaged state), or more than [`MAX_CHUNKS`]
+    fn new(segments: &[Segment], chunk_size: u64) -> Result<Self, String> {
+        if chunk_size == 0 {
+            return Err("the saved chunk size is invalid".into());
+        }
+        let count: u64 = segments
+            .iter()
+            .map(|segment| segment.meta.total.div_ceil(chunk_size))
+            .fold(0, u64::saturating_add);
+        if count > MAX_CHUNKS {
+            return Err(format!(
+                "{count} chunks of {chunk_size} bytes is more than {MAX_CHUNKS}; use a larger chunk size"
+            ));
+        }
+        let mut chunks = Vec::with_capacity(count as usize);
+        for (index, segment) in segments.iter().enumerate() {
+            let end = segment.offset + segment.meta.total;
+            let mut start = segment.offset;
+            while start < end {
+                // bounded before adding, so a huge saved chunk size cannot overflow
+                let last = start + chunk_size.min(end - start) - 1;
+                chunks.push(PlannedChunk {
+                    segment: index,
+                    range: ByteRange::new(start, last).expect("a non-empty chunk"),
+                });
+                start = last + 1;
+            }
+        }
+        Ok(Self {
+            total: segments
+                .last()
+                .map_or(0, |segment| segment.offset + segment.meta.total),
+            chunk_size,
+            chunks: chunks.into(),
+        })
     }
 
-    fn range(&self, index: u64) -> ByteRange {
-        let start = index * self.chunk_size;
-        let end = (start + self.chunk_size).min(self.total) - 1;
-        ByteRange::new(start, end).expect("chunk index inside the plan")
+    fn count(&self) -> u64 {
+        self.chunks.len() as u64
+    }
+
+    fn chunk(&self, index: u64) -> PlannedChunk {
+        self.chunks[usize::try_from(index).expect("chunk index fits usize")]
+    }
+
+    /// The file's BLAKE3 tree, when every chunk is one of its subtrees: a power-of-two chunk
+    /// size and every chunk but the last full, which holds when every segment but the last is
+    /// a whole number of chunks
+    fn tree(&self) -> Option<PartTree> {
+        let tree = PartTree::new(self.total, self.chunk_size).ok()?;
+        let uniform = tree.parts() == self.count()
+            && self.chunks.iter().enumerate().all(|(index, chunk)| {
+                chunk.range.start() == index as u64 * self.chunk_size
+                    && (chunk.range.len() == self.chunk_size || index + 1 == self.chunks.len())
+            });
+        uniform.then_some(tree)
+    }
+
+    /// Whether every chunk starts on an `align` boundary and ends on one or at the file's end,
+    /// so direct writes never meet an unaligned block but the last
+    fn aligned_to(&self, align: u64) -> bool {
+        self.chunks.iter().all(|chunk| {
+            let end = chunk.range.end() + 1;
+            chunk.range.start().is_multiple_of(align)
+                && (end.is_multiple_of(align) || end == self.total)
+        })
     }
 }
 
 struct RangeTask {
     fetcher: Fetcher,
-    object: RemoteObject,
+    segments: Vec<Segment>,
     plan: ChunkPlan,
-    validator: Validator,
     part: Arc<PartFile>,
     queue: Mutex<VecDeque<u64>>,
-    done: mpsc::UnboundedSender<u64>,
+    done: mpsc::UnboundedSender<(u64, Option<PartHash>)>,
     stats: Arc<RunStats>,
-    drop_cache: bool,
+    sink: Sink,
+    /// The file's BLAKE3 tree, when chunks are hashed as they arrive
+    tree: Option<PartTree>,
+    lane: Option<Arc<LaneCap>>,
 }
 
 impl RangeTask {
@@ -991,30 +1474,46 @@ impl RangeTask {
             let Some(index) = next else {
                 return Ok(());
             };
-            self.download_chunk(index).await?;
+            let hash = self.download_chunk(index).await?;
             // the checkpointer only goes away once every worker is done
-            let _ = self.done.send(index);
+            let _ = self.done.send((index, hash));
         }
     }
 
-    async fn download_chunk(&self, index: u64) -> Result<()> {
-        let range = self.plan.range(index);
+    async fn download_chunk(&self, index: u64) -> Result<Option<PartHash>> {
+        let chunk = self.plan.chunk(index);
+        let range = chunk.range;
+        let segment = &self.segments[chunk.segment];
         let config = &self.fetcher.inner.config;
-        let mut writer = self.part.writer(range.start(), config.write_buffer.get());
+        let hasher = || self.tree.map(|tree| tree.part_hasher(index));
+        let mut writer = self.part.writer(
+            range.start(),
+            config.write_buffer.get(),
+            self.sink,
+            hasher(),
+        );
         let mut retries = 0u32;
         let mut furthest = range.start();
         loop {
             if writer.next_offset() > range.end() {
                 // every byte arrived but the body still failed (say a chunked reply cut before its
                 // last chunk), which a truncated reply also looks like, so fetch the chunk again
-                writer.rewind(range.start()).await?;
+                writer.rewind(range.start(), hasher()).await?;
             }
             let before = writer.next_offset();
             let remaining =
                 ByteRange::new(before, range.end()).expect("a complete chunk was rewound above");
             let result = {
-                let _permit = self.fetcher.connection().await?;
-                self.fetch_range(remaining, &mut writer).await
+                let _slot = self
+                    .fetcher
+                    .inner
+                    .transport
+                    .request_slot(self.lane.as_ref())
+                    .await?;
+                let fetched = self.fetch_range(segment, remaining, &mut writer).await;
+                // the buffer goes to a write before the connection goes back
+                let parked = writer.park().await;
+                attempt_outcome(fetched, parked)
             };
             match result {
                 Ok(()) => break,
@@ -1031,6 +1530,11 @@ impl RangeTask {
                         retries = 0;
                     }
                     if retries >= config.retry.max_retries {
+                        // a write that failed after its request did is the real cause
+                        writer
+                            .settle()
+                            .await
+                            .wrap_err_with(|| format!("writing chunk {index} ({range:?})"))?;
                         bail!(
                             "{reason} (chunk {index}, gave up after {} attempts without progress)",
                             retries + 1
@@ -1040,43 +1544,48 @@ impl RangeTask {
                     self.stats.retries.fetch_add(1, Ordering::Relaxed);
                     let delay = config.retry.delay(retries, retry_after);
                     self.fetcher.emit(FetchEvent::Retrying {
-                        source: self.object.url.clone(),
+                        source: segment.object.url.clone(),
                         attempt: retries,
                         delay,
                         reason: format!(
                             "{reason} (resuming chunk {index} at byte {})",
-                            writer.next_offset()
+                            writer.next_offset() - segment.offset
                         ),
                     });
                     tokio::time::sleep(delay).await;
                 }
             }
         }
-        writer.finish().await?;
-        if self.drop_cache {
-            self.part.drop_cache(range.start(), range.len());
-        }
-        Ok(())
+        let hasher = writer.finish().await?;
+        Ok(match (self.tree, hasher) {
+            (Some(tree), Some(hasher)) => Some(tree.close(&hasher)),
+            _ => None,
+        })
     }
 
+    /// Fetches the file range `range` of `segment`'s object
     async fn fetch_range(
         &self,
+        segment: &Segment,
         range: ByteRange,
-        writer: &mut crate::writer::ChunkWriter<'_>,
+        writer: &mut ChunkWriter<'_>,
     ) -> Result<(), AttemptError> {
+        let remote = ByteRange::new(range.start() - segment.offset, range.end() - segment.offset)
+            .expect("a chunk lies inside its segment");
         let client = self.fetcher.inner.transport.client();
         let mut headers = HeaderMap::new();
         headers.insert(
             RANGE,
-            HeaderValue::from_str(&range.header_value())
+            HeaderValue::from_str(&remote.header_value())
                 .map_err(|err| AttemptError::fatal(eyre!("{err}")))?,
         );
-        if let Some(etag) = self.validator.strong_etag()
+        let validator = &segment.meta.validator;
+        if let Some(etag) = validator.strong_etag()
             && let Ok(value) = HeaderValue::from_str(etag)
         {
             headers.insert(IF_MATCH, value);
         }
-        let mut response = client.send(Method::GET, &self.object, &headers).await?;
+        let mut response = client.send(Method::GET, &segment.object, &headers).await?;
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
             StatusCode::PRECONDITION_FAILED => {
@@ -1095,46 +1604,56 @@ impl RangeTask {
         }
         let content_range = parse_content_range(&response)?;
         let wanted = ContentRange::Bytes {
-            range,
-            total: self.plan.total,
+            range: remote,
+            total: segment.meta.total,
         };
         if content_range != wanted {
             return Err(AttemptError::fatal(eyre!(
                 "{} answered {} with Content-Range {content_range:?}",
                 response.url,
-                range.header_value()
+                remote.header_value()
             )));
         }
-        check_validator(&self.validator, &response)?;
+        check_validator(validator, &response)?;
 
         let mut received = 0u64;
-        let outcome = loop {
+        loop {
             match client.next_chunk(&mut response).await {
                 Ok(Some(data)) => {
                     if received + data.len() as u64 > range.len() {
-                        break Err(AttemptError::fatal(eyre!(
+                        return Err(AttemptError::fatal(eyre!(
                             "{} sent more bytes than the range holds",
                             response.url
                         )));
                     }
                     received += data.len() as u64;
                     self.fetcher.count(&self.stats, data.len());
+                    // bytes that arrived intact are kept, so a retry resumes after them
                     writer.push(&data).await?;
                 }
                 Ok(None) if received < range.len() => {
-                    break Err(AttemptError::transient(format!(
+                    return Err(AttemptError::transient(format!(
                         "{} ended after {received} of {} bytes",
                         response.url,
                         range.len()
                     )));
                 }
-                Ok(None) => break Ok(()),
-                Err(err) => break Err(err),
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(err),
             }
-        };
-        // bytes that arrived intact are kept, so a retry resumes after them
-        writer.flush().await?;
-        outcome
+        }
+    }
+}
+
+/// One range request's outcome: a failed write wins over whatever the network did, since a
+/// retry resumes after the bytes that write held and would leave them unwritten
+fn attempt_outcome(
+    fetched: Result<(), AttemptError>,
+    parked: io::Result<()>,
+) -> Result<(), AttemptError> {
+    match parked {
+        Err(err) => Err(AttemptError::from(err)),
+        Ok(()) => fetched,
     }
 }
 
@@ -1149,49 +1668,55 @@ fn parse_content_range(response: &Response) -> Result<ContentRange, AttemptError
     raw.parse().map_err(AttemptError::Fatal)
 }
 
+/// What the checkpointer records: the state on disk, which chunks are done and their hashes
+struct Checkpoint {
+    state: ResumeState,
+    flags: Vec<bool>,
+    hashes: Vec<Option<PartHash>>,
+}
+
 /// Records finished chunks: every `interval`, syncs the `.part` data and then atomically rewrites
 /// the state, so the state never lists a chunk whose bytes might not be on disk; a final
-/// checkpoint runs once every worker has stopped
+/// checkpoint runs once every worker has stopped, and the chunk hashes come back
 async fn checkpoint_loop(
-    mut done: mpsc::UnboundedReceiver<u64>,
+    mut done: mpsc::UnboundedReceiver<(u64, Option<PartHash>)>,
     part: Arc<PartFile>,
-    mut state: ResumeState,
-    mut flags: Vec<bool>,
+    mut checkpoint: Checkpoint,
     path: PathBuf,
     interval: Duration,
-) -> Result<()> {
+) -> Result<Vec<Option<PartHash>>> {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut dirty = false;
     loop {
         tokio::select! {
-            index = done.recv() => match index {
-                Some(index) => {
-                    flags[index as usize] = true;
+            finished = done.recv() => match finished {
+                Some((index, hash)) => {
+                    checkpoint.flags[index as usize] = true;
+                    checkpoint.hashes[index as usize] = hash;
                     dirty = true;
                 }
                 None => break,
             },
             _ = ticker.tick() => {
                 if dirty {
-                    persist(&part, &mut state, &flags, &path).await?;
+                    persist(&part, &mut checkpoint, &path).await?;
                     dirty = false;
                 }
             }
         }
     }
-    persist(&part, &mut state, &flags, &path).await
+    persist(&part, &mut checkpoint, &path).await?;
+    Ok(checkpoint.hashes)
 }
 
-async fn persist(
-    part: &PartFile,
-    state: &mut ResumeState,
-    flags: &[bool],
-    path: &Path,
-) -> Result<()> {
+async fn persist(part: &PartFile, checkpoint: &mut Checkpoint, path: &Path) -> Result<()> {
     part.sync().await.wrap_err("syncing the partial download")?;
-    state.set_completed(flags);
-    let snapshot = state.clone();
+    checkpoint.state.set_completed(&checkpoint.flags);
+    checkpoint
+        .state
+        .set_chunk_hashes(&checkpoint.flags, &checkpoint.hashes);
+    let snapshot = checkpoint.state.clone();
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || snapshot.save_atomic(&path))
         .await?
@@ -1211,22 +1736,138 @@ pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Blake3Hex;
+
+    /// The BLAKE3 the plan's tree gives from each chunk hashed on its own
+    fn plan_tree_hash(plan: &ChunkPlan, data: &[u8]) -> Option<Blake3Hex> {
+        let tree = plan.tree()?;
+        let hashes: Vec<PartHash> = plan
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                let mut hasher = tree.part_hasher(index as u64);
+                hasher.update(&data[chunk.range.start() as usize..=chunk.range.end() as usize]);
+                tree.close(&hasher)
+            })
+            .collect();
+        tree.finish(&hashes).ok()
+    }
+
+    fn segments(sizes: &[u64]) -> Vec<Segment> {
+        let mut offset = 0;
+        sizes
+            .iter()
+            .map(|&total| {
+                let segment = Segment {
+                    object: RemoteObject::plain(RedactedUrl::parse("https://h/o").unwrap()),
+                    meta: RemoteMeta {
+                        total,
+                        accepts_ranges: true,
+                        validator: Validator::default(),
+                    },
+                    offset,
+                };
+                offset += total;
+                segment
+            })
+            .collect()
+    }
 
     #[test]
-    fn chunk_sizes_scale_for_medium_files() {
+    fn chunk_sizes_are_powers_of_two_and_scale_for_medium_files() {
         let config = FetchConfig::default();
         assert_eq!(config.chunk_size_for(0), 1);
+        assert_eq!(config.chunk_size_for(3 << 20), 4 << 20);
         assert_eq!(config.chunk_size_for(4 << 20), 4 << 20);
-        // 20 MiB over 16 workers: ceil = 1.25 MiB, floored at 2 MiB
+        // 20 MiB over 16 workers: 1.25 MiB, floored at 2 MiB
         assert_eq!(config.chunk_size_for(20 << 20), 2 << 20);
-        // 128 MiB over 16 workers: 8 MiB chunks
+        // 100 MiB over 16 workers: 6.25 MiB, rounded down to 4 MiB
+        assert_eq!(config.chunk_size_for(100 << 20), 4 << 20);
         assert_eq!(config.chunk_size_for(128 << 20), 8 << 20);
         assert_eq!(config.chunk_size_for(1 << 30), 16 << 20);
-        let plan = ChunkPlan {
-            total: 10,
-            chunk_size: 4,
+        // no power of two holds a file past 2^63, so it takes the largest one
+        let unlimited = FetchConfig {
+            min_parallel_size: u64::MAX,
+            ..FetchConfig::default()
         };
+        assert_eq!(unlimited.chunk_size_for(5), 8);
+        assert_eq!(unlimited.chunk_size_for((1 << 63) + 1), 1 << 63);
+        // a chunk size off a power of two is rounded down to one
+        let odd = FetchConfig {
+            chunk_size: NonZeroU64::new(24 << 20).unwrap(),
+            ..config
+        };
+        assert_eq!(odd.chunk_size_for(10 << 30), 16 << 20);
+        for total in [1, 5_000, 7 << 20, 333 << 20, 5 << 30] {
+            assert!(odd.chunk_size_for(total).is_power_of_two(), "{total}");
+        }
+
+        let plan = ChunkPlan::new(&segments(&[10]), 4).unwrap();
         assert_eq!(plan.count(), 3);
-        assert_eq!(plan.range(2), ByteRange::new(8, 9).unwrap());
+        assert_eq!(plan.chunk(2).range, ByteRange::new(8, 9).unwrap());
+    }
+
+    #[test]
+    fn chunks_never_span_two_segments_and_merge_into_the_files_blake3() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        // parts that are whole chunks: the chunks are the subtrees of the joined file's tree
+        let plan = ChunkPlan::new(&segments(&[8192, 4096, 7712]), 2048).unwrap();
+        assert_eq!(plan.count(), 10);
+        assert_eq!(plan.chunk(4).segment, 1);
+        assert_eq!(plan.chunk(4).range, ByteRange::new(8192, 10_239).unwrap());
+        assert!(plan.aligned_to(2048) && !plan.aligned_to(4096));
+        assert_eq!(plan_tree_hash(&plan, &data), Some(Blake3Hex::digest(&data)));
+
+        // a part off the chunk size leaves a short chunk in the middle: no tree, and no direct
+        // writes on an alignment it breaks
+        let plan = ChunkPlan::new(&segments(&[5000, 15_000]), 2048).unwrap();
+        assert_eq!(plan.chunk(2).range, ByteRange::new(4096, 4999).unwrap());
+        assert_eq!(plan.chunk(3).range, ByteRange::new(5000, 7047).unwrap());
+        assert!(plan.tree().is_none());
+        assert!(!plan.aligned_to(512) && plan.aligned_to(8));
+
+        // a chunk size that is no power of two (from an old resume state) has no tree either
+        assert!(
+            ChunkPlan::new(&segments(&[20_000]), 3000)
+                .unwrap()
+                .tree()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_plan_refuses_more_chunks_than_it_can_hold_and_a_zero_chunk_size() {
+        // a server claiming 2^62 bytes would need 2^46 chunks of 64 KiB
+        assert!(ChunkPlan::new(&segments(&[1 << 62]), 64 << 10).is_err());
+        // one chunk past the limit, counted across segments
+        let half = MAX_CHUNKS / 2 * 4096;
+        assert!(ChunkPlan::new(&segments(&[half, half + 1]), 4096).is_err());
+        assert!(ChunkPlan::new(&segments(&[100]), 0).is_err());
+        // a damaged state's huge chunk size still ends each chunk inside its segment
+        let plan = ChunkPlan::new(&segments(&[3, 3]), u64::MAX - 1).unwrap();
+        assert_eq!(plan.count(), 2);
+        assert_eq!(plan.chunk(1).range, ByteRange::new(3, 5).unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_outranks_the_network_error_of_its_attempt() {
+        let eio = || io::Error::from_raw_os_error(libc::EIO);
+        // a retry would resume past the bytes the failed write held
+        let outcome = attempt_outcome(Err(AttemptError::transient("reset")), Err(eio()));
+        assert!(matches!(outcome, Err(AttemptError::Fatal(_))));
+        let outcome = attempt_outcome(Ok(()), Err(eio()));
+        assert!(matches!(outcome, Err(AttemptError::Fatal(_))));
+        let outcome = attempt_outcome(Err(AttemptError::transient("reset")), Ok(()));
+        assert!(matches!(outcome, Err(AttemptError::Transient { .. })));
+        assert!(attempt_outcome(Ok(()), Ok(())).is_ok());
+    }
+
+    #[test]
+    fn write_modes_parse_and_print() {
+        for mode in [WriteMode::Direct, WriteMode::Buffered] {
+            assert_eq!(mode.to_string().parse::<WriteMode>().unwrap(), mode);
+        }
+        assert!("o_direct".parse::<WriteMode>().is_err());
     }
 }

@@ -152,7 +152,7 @@ async fn interrupted_download_resumes_only_unfinished_chunks() {
     let state = ResumeState::load(&state_path).unwrap();
     assert_eq!(state.completed, vec![[0, 4]]);
     assert_eq!(state.total_size, body.len() as u64);
-    assert_eq!(state.validator.etag.as_deref(), Some(ETAG));
+    assert_eq!(state.sources[0].validator.etag.as_deref(), Some(ETAG));
 
     server.clear_log();
     let report = fetcher

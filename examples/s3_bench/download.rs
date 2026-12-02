@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
-use blob_beam::engine::{FetchEvent, Verification};
+use blob_beam::engine::{FetchEvent, Verification, WriteMode};
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
 use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync};
 use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
@@ -86,6 +86,12 @@ pub struct DownloadArgs {
     /// Files downloaded at once (their range workers share the connection budget)
     #[arg(long, default_value_t = 32)]
     pub file_concurrency: usize,
+    /// Small files downloaded at once beside the large ones
+    #[arg(long, default_value_t = 64)]
+    pub small_streams: usize,
+    /// How ranged downloads write: `direct` (around the page cache) or `buffered`
+    #[arg(long, default_value = "direct")]
+    pub write_mode: WriteMode,
     /// Where the JSON result goes
     #[arg(long)]
     pub out: PathBuf,
@@ -140,6 +146,8 @@ pub struct Settings {
     chunk_size: u64,
     min_parallel_size: u64,
     file_concurrency: usize,
+    small_streams: usize,
+    write_mode: WriteMode,
     drop_page_cache: bool,
     max_retries: u32,
 }
@@ -302,11 +310,14 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         chunk_size: NonZeroU64::new(args.chunk_size.0)
             .ok_or_else(|| eyre!("--chunk-size must be positive"))?,
         min_parallel_size: args.min_parallel_size.0,
+        write_mode: args.write_mode,
         ..FetchConfig::default()
     };
     let options = BulkOptions {
         file_concurrency: NonZeroUsize::new(args.file_concurrency)
             .ok_or_else(|| eyre!("--file-concurrency must be positive"))?,
+        small_streams: NonZeroUsize::new(args.small_streams)
+            .ok_or_else(|| eyre!("--small-streams must be positive"))?,
         keep_parts: false,
         force: false,
     };
@@ -316,6 +327,8 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         chunk_size: config.chunk_size.get(),
         min_parallel_size: config.min_parallel_size,
         file_concurrency: options.file_concurrency.get(),
+        small_streams: options.small_streams.get(),
+        write_mode: config.write_mode,
         drop_page_cache: config.drop_page_cache,
         max_retries: config.retry.max_retries,
     };
@@ -821,6 +834,8 @@ mod tests {
             chunk_size: ByteSize(1),
             min_parallel_size: ByteSize(1),
             file_concurrency: 1,
+            small_streams: 1,
+            write_mode: WriteMode::Direct,
             out: PathBuf::new(),
             sample_ms: 1,
         };

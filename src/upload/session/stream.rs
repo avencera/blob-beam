@@ -16,11 +16,11 @@ use super::{
     Hashing, Inflight, MultipartCtx, ObjectSpec, Origin, PartAck, PartQueue, PartSpec, Session,
     SessionParts, SessionRun, Shape, Start, WholeHashing,
 };
+use crate::pool::PoolBuffer;
 use crate::s3proto::{PartNumber, UploadId};
 use crate::upload::growing::{Growth, PreparedGrowing};
 use crate::upload::limits::PartPlan;
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
-use crate::upload::pool::PoolBuffer;
 use crate::upload::scheduler::{
     FailureSignal, LargePartQueue, PartResult, PlanActivity, SessionOutput,
 };

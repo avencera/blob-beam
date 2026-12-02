@@ -4,8 +4,11 @@
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
 //! over one HTTP/1.1 connection each, writes them positionally into a locked
-//! `<dest>.blob-beam.part`, checkpoints finished chunks to `<dest>.blob-beam.state.json`,
-//! verifies the SHA-256 or BLAKE3, and renames into place. [`bulk`] runs many files under one
+//! `<dest>.blob-beam.part` (around the page cache by default, see [`WriteMode`]), checkpoints
+//! finished chunks and their BLAKE3 subtree hashes to `<dest>.blob-beam.state.json`, verifies
+//! the SHA-256 or BLAKE3 (a BLAKE3 from those subtree hashes when the plan's chunks are
+//! subtrees of the file's tree and every finished chunk kept its hash, else by reading the
+//! file back), and renames into place. [`bulk`] runs many files under one
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
@@ -59,8 +62,10 @@ pub mod cli;
 pub mod client;
 pub mod cloudfront;
 pub mod digest;
+mod direct;
 pub mod engine;
 pub mod manifest;
+mod pool;
 pub mod retry;
 pub mod s3proto;
 pub mod sigv4;
@@ -76,6 +81,7 @@ mod writer;
 
 pub use engine::{
     DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, Verification,
+    WriteMode,
 };
 pub use source::{ObjectSource, RemoteObject, SourceResolver};
 pub use transport::{Transport, TransportConfig};

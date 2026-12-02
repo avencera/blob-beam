@@ -281,12 +281,13 @@ async fn tampered_object_fails_unless_no_verify() {
     let err = pull_stage(&fetcher, &stage, &out).await.unwrap_err();
     let message = format!("{err:#}");
     assert!(
-        message.contains("1 of 4 downloads failed") && message.contains("a.bin"),
+        message.contains("1 of 3 downloads failed") && message.contains("a.bin"),
         "{message}"
     );
     assert!(!out.join("a.bin").exists() && !out.join("a.bin.blob-beam.part").exists());
-    // the good files stay, and the join waits for a clean run
-    assert!(out.join("sub/b.bin").exists() && !out.join("big.bin").exists());
+    // the good files stay, the split file among them, written straight from its parts
+    assert!(out.join("sub/b.bin").exists());
+    assert_eq!(std::fs::read(out.join("big.bin")).unwrap(), staged.big);
 
     stage.verify = false;
     pull_stage(&fetcher, &stage, &out).await.unwrap();
@@ -332,15 +333,22 @@ async fn joined_digest_mismatch_is_refused() {
     )
     .await
     .unwrap_err();
+    let message = format!("{err:#}");
     assert!(
-        format!("{err:#}").contains("does not match its blake3 once joined"),
-        "{err:#}"
+        message.contains("1 of 3 downloads failed")
+            && message.contains("big.bin: ")
+            && message.contains("does not match its blake3"),
+        "{message}"
     );
-    assert!(!out.join("big.bin").exists() && !out.join("big.bin.blob-beam.partial").exists());
-    assert!(
-        out.join("big.bin.part-0000").exists(),
-        "parts stay for a rerun"
-    );
+    // the joined file was written straight from its parts, and nothing of it is left
+    for leftover in [
+        "big.bin",
+        "big.bin.blob-beam.part",
+        "big.bin.blob-beam.state.json",
+        "big.bin.part-0000",
+    ] {
+        assert!(!out.join(leftover).exists(), "{leftover}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

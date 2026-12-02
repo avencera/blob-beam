@@ -96,6 +96,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use crate::pool::BufferPool;
 use crate::s3proto::UploadId;
 use crate::transport::LaneCap;
 use crate::types::Blake3Hex;
@@ -108,7 +109,6 @@ use crate::upload::plan::{
     BulkUploadOptions, BulkUploadReport, PreparedUploadPlan, PreparedWholeFileMode,
     WholeFileDigestReport,
 };
-use crate::upload::pool::BufferPool;
 use crate::upload::session::{
     GrowingInit, PartAck, PartSpec, Session, SessionInit, SessionRun, run_growing, run_multipart,
     run_single_put,

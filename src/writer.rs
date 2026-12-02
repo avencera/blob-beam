@@ -1,20 +1,47 @@
 //! Bounded-memory positional writes into `<dest>.blob-beam.part`
 //!
-//! Network bytes are coalesced into buffers of about 2 MiB and written with `pwrite` on the
-//! blocking pool, so disk I/O never stalls a network read; a shared semaphore bounds the buffers
-//! in flight across every file
+//! Network bytes are copied into aligned buffers from the fetcher's [`BufferPool`] and written
+//! with `pwrite` on the blocking pool, so disk I/O never stalls a network read; the pool's
+//! budget bounds the buffers being filled or written across every file. A writer takes a buffer
+//! only while its request holds a connection, and [`ChunkWriter::park`] hands it to a write
+//! before the connection goes back, so a writer waiting to reconnect holds no pool memory and
+//! the buffers of the requests on the wire always find room as earlier writes land.
+//!
+//! # Direct writes
+//!
+//! With [`Sink::Direct`], writes go through a second descriptor opened with `O_DIRECT` (Linux)
+//! or `F_NOCACHE` (macOS), around the page cache: many range workers writing one large file
+//! through the cache contend on its mapping lock while inserting pages that are only dropped
+//! again. A direct write starts on an aligned offset and covers whole aligned blocks, so a
+//! writer submits only the aligned prefix of what it holds and carries the rest (less than one
+//! block) into its next buffer. The file's unaligned last block is the only one written through
+//! the page cache, by the locked descriptor, so no direct write ever overlaps a cached page. A
+//! direct write the file system refuses (`EINVAL`) is written again through the cache.
+//!
+//! # Hashing
+//!
+//! A writer given a BLAKE3 hasher feeds it every byte it accepts, in order, on the blocking
+//! pool just before each write, so a chunk's hash is ready when its last write lands and the
+//! file is never read back to check it. The hasher travels with each write and comes back once
+//! it has hashed, so hashing one buffer overlaps the network filling the next
 
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::{Bytes, BytesMut};
+use blake3::Hasher;
+use bytes::Bytes;
 use eyre::Result;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::cache::drop_page_cache;
+use crate::direct::{Access, DirectAlign, direct_align, open_direct, same_file};
+use crate::engine::WriteMode;
+use crate::pool::{BUFFER_ALIGN, BufferPool, PoolBuffer};
 use crate::workfile::{LockedFile, open_locked};
 
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
@@ -23,21 +50,72 @@ const MAX_IN_FLIGHT: u32 = 1 << 16;
 /// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
 pub(crate) struct PartFile {
+    /// The locked descriptor, which writes through the page cache
     file: Arc<LockedFile>,
-    write_permits: Arc<Semaphore>,
+    /// A descriptor on the same file that writes around the page cache, when the file system
+    /// allows it and the download asked for it
+    direct: Option<DirectFile>,
+    pool: BufferPool,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,
+    /// Whether any write has landed, and whether any went around the page cache
+    wrote: Arc<Wrote>,
+}
+
+/// What this run's writes to a file have done so far
+#[derive(Debug, Default)]
+struct Wrote {
+    any: AtomicBool,
+    direct: AtomicBool,
+}
+
+#[derive(Debug)]
+struct DirectFile {
+    file: Arc<File>,
+    align: DirectAlign,
+}
+
+/// Where a writer's bytes go
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sink {
+    /// Through the page cache
+    Buffered,
+    /// Around it, in blocks of this alignment; only for files with a direct descriptor
+    Direct(DirectAlign),
 }
 
 impl PartFile {
     /// Opens and locks `path` without truncating it, so a resume can inspect it first; fails
-    /// at once while another download holds it
-    pub(crate) fn lock(path: &Path, write_permits: Arc<Semaphore>) -> Result<Self> {
+    /// at once while another download holds it. With `direct`, also opens the descriptor for
+    /// [`Sink::Direct`] writes, when the file system reports a direct-I/O alignment and allows
+    /// one; [`PartFile::direct_align`] says whether it did
+    pub(crate) fn lock(path: &Path, pool: BufferPool, direct: bool) -> Result<Self> {
+        let file = open_locked(path, "download of the same file")?;
+        let direct = direct.then(|| open_direct_writer(&file, path)).flatten();
         Ok(Self {
-            file: Arc::new(open_locked(path, "download of the same file")?),
-            write_permits,
+            file: Arc::new(file),
+            direct,
+            pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
+            wrote: Arc::default(),
         })
+    }
+
+    /// How this run's writes to the file went: around the page cache if any did, through it
+    /// if all did, and `None` when nothing was written (a resume that found every chunk done)
+    pub(crate) fn written_mode(&self) -> Option<WriteMode> {
+        if self.wrote.direct.load(Ordering::Relaxed) {
+            Some(WriteMode::Direct)
+        } else if self.wrote.any.load(Ordering::Relaxed) {
+            Some(WriteMode::Buffered)
+        } else {
+            None
+        }
+    }
+
+    /// The alignment of direct writes, when this file has a direct descriptor
+    pub(crate) fn direct_align(&self) -> Option<DirectAlign> {
+        self.direct.as_ref().map(|direct| direct.align)
     }
 
     /// The current length
@@ -79,26 +157,73 @@ impl PartFile {
         drop_page_cache(&self.file, offset, len);
     }
 
-    /// A writer for consecutive bytes starting at `offset`
-    pub(crate) fn writer(&self, offset: u64, coalesce: usize) -> ChunkWriter<'_> {
+    /// A writer for consecutive bytes starting at `offset`, in buffers of about `coalesce`
+    /// bytes, feeding `hasher` (when given) every byte it accepts; a [`Sink::Direct`] writer
+    /// must start on an aligned offset, and its unaligned remainder is written through the cache
+    /// when it finishes
+    pub(crate) fn writer(
+        &self,
+        offset: u64,
+        coalesce: usize,
+        sink: Sink,
+        hasher: Option<Hasher>,
+    ) -> ChunkWriter<'_> {
+        let block = match sink {
+            Sink::Direct(align) => {
+                debug_assert!(
+                    self.direct.is_some(),
+                    "a direct sink needs a direct descriptor"
+                );
+                debug_assert_eq!(offset % align.get(), 0, "direct writes start aligned");
+                usize::try_from(align.get()).unwrap_or(BUFFER_ALIGN)
+            }
+            Sink::Buffered => 1,
+        };
         ChunkWriter {
             part: self,
-            buffer: BytesMut::new(),
+            sink,
+            buffer_len: coalesce.max(1).next_multiple_of(block.max(BUFFER_ALIGN)),
+            buffer: None,
+            filled: 0,
+            carry: Vec::new(),
             next_offset: offset,
-            coalesce,
             pending: Vec::new(),
+            hasher: hasher.map(|hasher| HasherSlot::Idle(Box::new(hasher))),
         }
     }
 }
 
-/// Coalesces one range's bytes and submits them as positional writes
+/// The descriptor for direct writes to `file`: on the file system's alignment, the same file
+fn open_direct_writer(file: &File, path: &Path) -> Option<DirectFile> {
+    let align = direct_align(path)?;
+    let direct = open_direct(file, path, Access::Write).ok()?;
+    same_file(file, &direct).ok()?.then(|| DirectFile {
+        file: Arc::new(direct),
+        align,
+    })
+}
+
+/// A writer's hasher: in hand, or out with a write that is hashing its buffer
+enum HasherSlot {
+    Idle(Box<Hasher>),
+    Busy(oneshot::Receiver<Box<Hasher>>),
+}
+
+/// Copies one range's bytes into pool buffers and submits them as positional writes
 pub(crate) struct ChunkWriter<'a> {
     part: &'a PartFile,
-    buffer: BytesMut,
-    /// The offset just past every byte accepted so far (buffered or submitted)
+    sink: Sink,
+    buffer_len: usize,
+    /// The buffer being filled and how much of it is; it starts at `next_offset - filled`
+    buffer: Option<PoolBuffer>,
+    filled: usize,
+    /// Accepted bytes held outside the pool between requests: a direct writer's unaligned
+    /// remainder, which goes in front of its next buffer or is written when it finishes
+    carry: Vec<u8>,
+    /// The offset just past every byte accepted so far (held or submitted)
     next_offset: u64,
-    coalesce: usize,
     pending: Vec<JoinHandle<io::Result<()>>>,
+    hasher: Option<HasherSlot>,
 }
 
 impl ChunkWriter<'_> {
@@ -107,30 +232,69 @@ impl ChunkWriter<'_> {
         self.next_offset
     }
 
-    /// Accepts bytes, submitting a write once the buffer reaches the coalesce size
-    pub(crate) async fn push(&mut self, data: &[u8]) -> io::Result<()> {
-        self.buffer.extend_from_slice(data);
+    /// Accepts bytes, submitting a write whenever a buffer fills; waits for pool memory when
+    /// every buffer is taken
+    pub(crate) async fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
         self.next_offset += data.len() as u64;
-        if self.buffer.len() >= self.coalesce {
-            self.flush().await?;
+        while !data.is_empty() {
+            let mut buffer = match self.buffer.take() {
+                Some(buffer) => buffer,
+                None => {
+                    let mut buffer = self
+                        .part
+                        .pool
+                        .acquire_capped(self.buffer_len as u64, None)
+                        .await
+                        .map_err(io::Error::other)?;
+                    // a direct writer's remainder from its last request goes first
+                    buffer.copy_in(0, &self.carry);
+                    self.filled = self.carry.len();
+                    self.carry.clear();
+                    buffer
+                }
+            };
+            let take = (self.buffer_len - self.filled).min(data.len());
+            buffer.copy_in(self.filled, &data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled == self.buffer_len {
+                self.filled = 0;
+                buffer.truncate(self.buffer_len);
+                let offset = self.next_offset - data.len() as u64 - self.buffer_len as u64;
+                self.submit(buffer.freeze(), offset, self.sink).await?;
+            } else {
+                self.buffer = Some(buffer);
+            }
         }
         Ok(())
     }
 
-    /// Submits whatever is buffered
-    pub(crate) async fn flush(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
+    /// Hands the buffer being filled to a write before its request lets the connection go:
+    /// everything for a buffered writer, the aligned prefix for a direct one, whose remainder
+    /// is carried outside the pool until the next request or [`ChunkWriter::finish`]
+    pub(crate) async fn park(&mut self) -> io::Result<()> {
+        let Some(mut buffer) = self.buffer.take() else {
             return Ok(());
+        };
+        let filled = std::mem::take(&mut self.filled);
+        let start = self.next_offset - filled as u64;
+        let submit = match self.sink {
+            Sink::Buffered => filled,
+            Sink::Direct(align) => {
+                usize::try_from(align.floor(filled as u64)).expect("within the buffer")
+            }
+        };
+        buffer.truncate(filled);
+        let bytes = buffer.freeze();
+        self.carry.extend_from_slice(&bytes[submit..]);
+        if submit > 0 {
+            self.submit(bytes.slice(..submit), start, self.sink).await?;
         }
-        let data: Bytes = self.buffer.split().freeze();
-        let offset = self.next_offset - data.len() as u64;
-        let permit = self
-            .part
-            .write_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    /// Hashes `data` (when this writer hashes) and writes it at `offset` on the blocking pool
+    async fn submit(&mut self, data: Bytes, offset: u64, sink: Sink) -> io::Result<()> {
         let in_flight = self
             .part
             .in_flight
@@ -138,13 +302,50 @@ impl ChunkWriter<'_> {
             .acquire_owned()
             .await
             .map_err(io::Error::other)?;
-        let file = self.part.file.clone();
+        let hasher = match self.hasher.take() {
+            None => None,
+            Some(slot) => {
+                let hasher = take_hasher(slot).await?;
+                let (back, slot) = oneshot::channel();
+                self.hasher = Some(HasherSlot::Busy(slot));
+                Some((hasher, back))
+            }
+        };
+        let buffered = self.part.file.clone();
+        let wrote = self.part.wrote.clone();
+        let direct = match sink {
+            Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
+            Sink::Buffered => None,
+        };
         self.pending.push(tokio::task::spawn_blocking(move || {
-            let result = file.write_all_at(&data, offset);
-            // the handle goes before the in-flight permit: once `quiesce` returns, no write still
+            if let Some((mut hasher, back)) = hasher {
+                hasher.update(&data);
+                // the writer may be gone after a failed request; its hash goes with it
+                let _ = back.send(hasher);
+            }
+            let result = match &direct {
+                Some(direct) => match direct.write_all_at(&data, offset) {
+                    Ok(()) => {
+                        wrote.direct.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    // a file system that refuses this direct write takes it through the cache;
+                    // no direct write ever covers these bytes again unless this range is
+                    // fetched again, and a direct write first drops any cached page it covers
+                    Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                        buffered.write_all_at(&data, offset)
+                    }
+                    Err(err) => Err(err),
+                },
+                None => buffered.write_all_at(&data, offset),
+            };
+            if result.is_ok() {
+                wrote.any.store(true, Ordering::Relaxed);
+            }
+            // the handles go before the in-flight permit: once `quiesce` returns, no write still
             // holds the locked file open, so a download that gives up releases its lock at once
-            drop(file);
-            drop((permit, in_flight));
+            drop((buffered, direct, data));
+            drop(in_flight);
             result
         }));
         // reap finished writes so the list stays short on long ranges
@@ -160,7 +361,7 @@ impl ChunkWriter<'_> {
     }
 
     /// Waits for this writer's submitted writes, returning the first failure
-    async fn settle(&mut self) -> io::Result<()> {
+    pub(crate) async fn settle(&mut self) -> io::Result<()> {
         let mut first = Ok(());
         for handle in self.pending.drain(..) {
             let result = handle.await.map_err(io::Error::other).and_then(|done| done);
@@ -171,18 +372,44 @@ impl ChunkWriter<'_> {
         first
     }
 
-    /// Drops buffered bytes, waits for submitted writes, and continues at `offset`
-    pub(crate) async fn rewind(&mut self, offset: u64) -> io::Result<()> {
-        self.buffer.clear();
-        self.settle().await?;
+    /// Drops held bytes, waits for submitted writes, and continues at `offset` with a fresh
+    /// `hasher`
+    pub(crate) async fn rewind(&mut self, offset: u64, hasher: Option<Hasher>) -> io::Result<()> {
+        self.buffer = None;
+        self.filled = 0;
+        self.carry.clear();
+        let settled = self.settle().await;
+        // a hash still running belongs to the bytes thrown away
+        self.hasher = hasher.map(|hasher| HasherSlot::Idle(Box::new(hasher)));
+        settled?;
         self.next_offset = offset;
         Ok(())
     }
 
-    /// Submits the rest and waits for every write of this range to land
-    pub(crate) async fn finish(mut self) -> io::Result<()> {
-        let flushed = self.flush().await;
+    /// Submits the rest (a direct writer's unaligned remainder through the cache), waits for
+    /// every write of this range to land, and returns the hasher once it has hashed every byte
+    pub(crate) async fn finish(mut self) -> io::Result<Option<Hasher>> {
+        let mut result = self.park().await;
+        if result.is_ok() && !self.carry.is_empty() {
+            let carry = Bytes::from(std::mem::take(&mut self.carry));
+            let offset = self.next_offset - carry.len() as u64;
+            result = self.submit(carry, offset, Sink::Buffered).await;
+        }
         let settled = self.settle().await;
-        flushed.and(settled)
+        result.and(settled)?;
+        match self.hasher.take() {
+            None => Ok(None),
+            Some(slot) => Ok(Some(*take_hasher(slot).await?)),
+        }
+    }
+}
+
+/// The hasher, once the write that took it has hashed its buffer
+async fn take_hasher(slot: HasherSlot) -> io::Result<Box<Hasher>> {
+    match slot {
+        HasherSlot::Idle(hasher) => Ok(hasher),
+        HasherSlot::Busy(back) => back
+            .await
+            .map_err(|_| io::Error::other("a write's hashing task failed")),
     }
 }

@@ -1,12 +1,14 @@
-//! Part buffers under one memory budget, reused across parts and uploads
+//! I/O buffers under one memory budget, reused across parts, uploads and downloads
 //!
 //! A buffer is lent with its share of the budget and only comes back when the last [`Bytes`]
 //! made from it drops, so a request body still held by the connection can never be overwritten
-//! by the next part's read.
+//! by the next part's read, and a download write still on the blocking pool never sees its
+//! buffer refilled.
 //!
-//! Every buffer starts on a [`BUFFER_ALIGN`] boundary, so a direct read can land in it. A
-//! buffer's bytes stay uninitialized until a read or a writer fills them: a fresh buffer is
-//! first touched by the thread that reads into it, never zeroed on the async runtime first.
+//! Every buffer starts on a [`BUFFER_ALIGN`] boundary, so a direct read can land in it and a
+//! direct write can come from it. A buffer's bytes stay uninitialized until a read or a writer
+//! fills them: a fresh buffer is first touched by the thread that fills it, never zeroed on the
+//! async runtime first.
 //!
 //! Buffers do not ask for transparent huge pages: with THP `defrag=madvise`, the kernel's
 //! default, each `MADV_HUGEPAGE` fault runs direct compaction, and on a host with fragmented
@@ -110,6 +112,15 @@ pub(crate) struct BufferPool {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for BufferPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufferPool")
+            .field("budget", &(self.inner.total_units * UNIT))
+            .field("lent", &self.lent_bytes())
+            .finish()
+    }
+}
+
 impl BufferPool {
     /// A pool that holds at most `memory` bytes of buffers
     pub(crate) fn new(memory: u64) -> Self {
@@ -176,7 +187,7 @@ impl BufferPool {
         cap: Option<&Arc<Semaphore>>,
     ) -> Result<PoolBuffer> {
         if !self.fits(len) {
-            bail!("a {len}-byte buffer is larger than the whole upload memory budget");
+            bail!("a {len}-byte buffer is larger than the whole memory budget");
         }
         let permits = u32::try_from(units(len)).map_err(|_| eyre!("buffer too large"))?;
         let cap_permit = match cap {
@@ -273,6 +284,25 @@ impl PoolBuffer {
         self.initialize();
         // SAFETY: the first `len <= init` bytes are initialized and owned by this buffer
         unsafe { std::slice::from_raw_parts_mut(self.memory.ptr.as_ptr(), self.len) }
+    }
+
+    /// Copies `data` into the buffer at `at`, which must not lie past the bytes written so far,
+    /// so the written prefix stays contiguous; panics on a copy past the buffer's length
+    pub(crate) fn copy_in(&mut self, at: usize, data: &[u8]) {
+        let end = at
+            .checked_add(data.len())
+            .filter(|&end| end <= self.len && at <= self.memory.init)
+            .expect("a copy into a pool buffer extends its written bytes within its length");
+        // SAFETY: `at..end` lies within the `len <= capacity` bytes this buffer owns, and `data`
+        // is a shared borrow, so it cannot overlap them
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.memory.ptr.as_ptr().add(at),
+                data.len(),
+            );
+        }
+        self.memory.init = self.memory.init.max(end);
     }
 
     /// Fills the buffer through `read`, which is handed all `len` bytes, possibly
@@ -465,5 +495,28 @@ mod tests {
         assert_eq!(bytes.len(), 4 << 20);
         assert_eq!(&bytes[..100], &[9; 100][..]);
         assert!(bytes[100..].iter().all(|&byte| byte == 0));
+    }
+
+    #[tokio::test]
+    async fn copies_in_build_a_contiguous_prefix_that_freezes_without_zeroing() {
+        let pool = BufferPool::new(64 * 1024);
+        let mut buffer = pool.acquire_capped(16 * 1024, None).await.unwrap();
+        buffer.copy_in(0, &[1; 100]);
+        buffer.copy_in(100, &[2; 50]);
+        // a copy may rewrite bytes already written
+        buffer.copy_in(40, &[3; 10]);
+        buffer.truncate(150);
+        let bytes = buffer.freeze();
+        let mut expected = [vec![1; 100], vec![2; 50]].concat();
+        expected[40..50].fill(3);
+        assert_eq!(&bytes[..], &expected[..]);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "extends its written bytes")]
+    async fn a_copy_that_would_leave_a_gap_of_unwritten_bytes_panics() {
+        let pool = BufferPool::new(64 * 1024);
+        let mut buffer = pool.acquire_capped(16 * 1024, None).await.unwrap();
+        buffer.copy_in(10, &[1; 4]);
     }
 }
