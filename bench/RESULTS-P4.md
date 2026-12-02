@@ -13,6 +13,10 @@ our zones, so the numbers here are for this box, not the release machine.
 
 ## Headline
 
+**P4b update:** after the read-path change (P3d), the same machine type reached **8.84 GiB/s**
+(76% of the NIC over the whole run, 93% in the steady phase). See
+[P4b](#p4b-after-the-read-path-change). The rest of this headline is the P4 run.
+
 Without BLAKE3, which is the transfer alone (hashing is a separate step):
 
 | | GiB/s | Share of the 100 Gbps NIC |
@@ -358,3 +362,144 @@ S3 request counts are estimated from the tree, not billed figures; the bill was 
 Each run's objects were deleted after the run and again by the job. Both run prefixes were swept
 from `main` afterwards: 0 objects and 0 open multipart uploads under `staging/`, and no
 `clm-managed` instance left running.
+
+## P4b: after the read-path change
+
+**Machine:** one i3en.24xlarge (Spot, us-east-1b, cloudlease class `aws-96c-nvme-100g-x86`),
+the same type as P4: 96 vCPU, 748 GiB, 100 Gbps ENA baseline, 8 NVMe instance-store disks in
+RAID 0. Its disk probe read 14.7 GB/s with direct reads, more than the NIC's 12.5 GB/s. The job
+(`BENCH_PLAN=p4b`, s3-bench built from 1b5e5b9, P3d's `O_DIRECT` reads and small-lane share
+included) ran from 10:32 to 10:37 PM CT on 2026-12-01. The tree was generated once (75 s),
+and the page cache was dropped before every run.
+
+### Headline
+
+| | GiB/s | % of the 100 Gbps NIC, whole run | Steady phase |
+| --- | --- | --- | --- |
+| **blob-beam, best: 192 connections, 64 MiB parts**, the 16 large files | **8.84** | 76% | 92.6 Gbps (93%), 192 of 192 streams busy at p10 |
+| blob-beam, the whole tree at that setting, no BLAKE3 | 8.52 | 73% | 87.4 Gbps (87%) |
+| blob-beam, the whole tree with BLAKE3 reported in the same pass | 8.51 | 73% | 91.5 Gbps (92%) |
+| s5cmd 2.3.0, the large files | 7.37 | 63% | not sampled |
+| AWS CLI 2.40.4 with CRT, the large files | 6.27 | 54% | not sampled |
+| P4's best (192 connections, page cache kept), the whole tree | 6.50 | 56% | 80 to 92% |
+
+- **The read path was the ceiling.** With parts read around the page cache, the whole tree at
+  192 connections ran 31% faster than P4's best (8.52 against 6.50 GiB/s), and system CPU fell
+  from 63 to 67% to 6%. The P4 runs were on other hosts of this type, so this compares hosts as
+  well as code.
+- **192 connections is now the right default on this machine.** 96 connections gave 8.33
+  GiB/s, 192 gave 8.84 and 256 gave 8.75, so the sweep stopped at 256. 128 MiB parts were
+  slower (7.60), all at 0 retries and 0 503s.
+- **The small-file tail is gone.** On the whole tree, the small files' PUTs ran from 0.3 to 8.0 s
+  inside the 0.6 to 16.0 s large-part phase. The run ended 0.3 s (2%) after the last part,
+  against 3.7 s (13%) for the same setting in P4.
+- **BLAKE3 costs nothing in wall time** when reported from the upload's own reads
+  (`--digests report`): 8.51 against 8.52 GiB/s. It costs about 4 points of user CPU (11.1%
+  against 6.9% of 96 vCPUs). Every one of the 9,217 objects' BLAKE3 and all 3 split files'
+  whole-file BLAKE3 matched the manifest.
+- **blob-beam beat both tools** on the same box and files: 20% over s5cmd and 41% over the CRT
+  client, with less CPU than either.
+
+What is left between 76% over the whole run and 93% in the steady phase:
+
+- 1.0 to 1.5 s before the first part is acknowledged.
+- A ramp: the first 10% of the bytes take 2.6 to 3.7 s.
+- 0.9 to 2.9 s per run that are outside the upload's own clock (process start, planning and
+  exit). For the best run, the process took 17.4 s and the upload 15.8 s.
+
+The cause of that overhead was not measured.
+
+### Runs
+
+Every blob-beam run used `--digests none` (S3's full-object CRC-64/NVME is the check) unless
+noted, the default `O_DIRECT` reads, and 8 x N x part size of buffer budget.
+
+| Run | Files | Conns | Part MiB | Wall s | GiB/s | % of NIC | Steady Gbps (% of NIC) | Streams busy p10 / median | CPU user / sys / softirq, mean (sys p90) | Disk read GB/s mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `bb-nob3-c96-p64-large` | large | 96 | 64 | 18.5 | **8.33** | 72% | 80.9 (81%) | 96 / 96 | 6% / 5% / 2% (6%) | 8.8 / 10.7 |
+| `bb-nob3-c192-p64-large` | large | 192 | 64 | 17.4 | **8.84** | 76% | 92.6 (93%) | 192 / 192 | 7% / 6% / 3% (9%) | 9.9 / 16.2 |
+| `bb-nob3-c256-p64-large` | large | 256 | 64 | 17.6 | **8.75** | 75% | 90.7 (91%) | 256 / 256 | 7% / 6% / 2% (9%) | 9.4 / 16.4 |
+| `bb-nob3-c192-p128-large` | large | 192 | 128 | 20.3 | **7.60** | 65% | 91.4 (91%) | 192 / 192 | 6% / 6% / 2% (12%) | 8.2 / 16.5 |
+| `bb-nob3-c192-p64` | all | 192 | 64 | 18.2 | **8.52** | 73% | 87.4 (87%) | 191 / 192 | 7% / 6% / 3% (9%) | 9.4 / 16.6 |
+| `bb-rb3-c192-p64` (BLAKE3 reported) | all | 192 | 64 | 18.2 | **8.51** | 73% | 91.5 (92%) | 191 / 192 | 11% / 6% / 4% (8%) | 9.5 / 16.3 |
+| `aws-crt` | large | CRT auto | auto | 24.6 | **6.27** | 54% | | 0 / 152 TCP | 8% / 14% / 5% (19%) | |
+| `s5cmd` | large | 16 x 192 | 64 | 20.9 | **7.37** | 63% | | 8 / 178 TCP | 62% / 11% / 7% (13%) | |
+
+- "Large" is the release's 16 large files (165,403,177,371 bytes, 154.0 GiB), hard-linked so
+  every tool read the same inodes. "All" is the whole 9,213-file tree (154.9 GiB).
+- Wall time is the whole process, start to exit, for blob-beam and the tools alike. GiB/s and
+  "% of NIC" are over that time.
+- The steady phase runs from 10% to 90% of the bytes S3 acknowledged (80% of the bytes), from
+  blob-beam's own 250 ms counters. The tools have no such counters.
+- Streams are requests on the wire for blob-beam, and TCP connections from `ss` for the tools.
+- CPU is host-wide `/proc/stat` over each run's window.
+- Large runs had no small files, so their small PUTs are 0 by design.
+- iowait at 192 connections and above averaged 9 to 14% with p90 45 to 71%. The parts now wait
+  on the disks rather than on page-cache locks. Disk reads peaked at 16.6 GB/s.
+
+**The gate** for the tool comparison opened: the best run moved 93% of the NIC in its steady
+phase (it needed 85%), with 100% of its connections busy at p10 (it needed 90%).
+
+**Verification:** one listing per run, plus a `HeadObject` on every split part, every object
+over 64 MiB, and every 40th other object.
+
+- The large-file runs and both tools listed all 20 (or 16) objects with exact sizes.
+- The whole-tree runs listed all 9,217 objects (9,213 files, 3 of them split into 7 parts).
+  Each HEADed 251 objects, all 7 split parts included, and every CRC-64/NVME matched.
+- S3 reported a full-object checksum type on every HEADed object, the tools' included.
+
+### Comparison tools
+
+Both used the same box, the same 16 hard-linked large files from a dropped page cache, their own
+prefix, and the same verification.
+
+- **AWS CLI 2.40.4** (`aws-cli/2.40.4 Python/3.14.8`, sha256-pinned installer).
+  - Config: `preferred_transfer_client = crt`, `target_bandwidth = 12500000000` (100 Gbps in
+    bytes per second; the CLI reads `100Gb/s` with a binary multiplier).
+  - Command: `aws s3 cp --recursive --only-show-errors <large>/ s3://<bucket>/<run>/aws-crt/`.
+  - It added a CRC-64/NVME trailer by default, and S3 kept a full-object checksum on all 16.
+  - TCP connections: median 152, p90 214. CPU: 14% system, the most of any run.
+- **s5cmd v2.3.0-991c9fb** (sha256-pinned release).
+  - Command: `s5cmd --log error --numworkers 16 cp --concurrency 192 --part-size 64 <large>/* s3://<bucket>/<run>/s5cmd/`.
+    This is 16 files at once, 192 parts per file, and blob-beam's best part size.
+  - TCP connections: median 178, peaking at 694.
+  - CPU: 62% user, against blob-beam's 7%. That is 60 of 96 vCPUs busy, so s5cmd is
+    CPU-heavy at this rate.
+
+### Cost
+
+| Item | Basis | Cost |
+| --- | --- | --- |
+| i3en.24xlarge Spot, first machine | 10:17:31 to 10:27:16 PM CT, 9.8 min; its job's results were lost (below) | $0.45 |
+| i3en.24xlarge Spot, second machine | 10:31:31 to 10:38:37 PM CT, 7.1 min | $0.33 |
+| Root volume and IPv4 | about $0.01/h | under $0.01 |
+| S3 PUT-class requests | about 54,600 per job, 109,000 for both. Each job: 3 x 2,520 for the 64 MiB large runs, 1,290 at 128 MiB, 2 x 11,700 for the whole tree, about 19,800 for the CRT client (assumed 8 MiB parts) and 2,520 for s5cmd. At $0.005 per 1,000 | $0.55 |
+| S3 HEAD, LIST and GET | about 650 HEADs and a few hundred LIST pages per job | under $0.01 |
+| **Total** | | **about $1.35** |
+
+- Both machines are priced at us-east-1b's $2.7877/h. The second machine was in us-east-1b;
+  the first machine's zone was not recorded.
+- S3 request counts are estimates from the tree, not billed figures. The bill was not checked.
+- The first job's requests are assumed equal to the second's, since it exited 0 after a
+  similar time.
+- The comparison tools' share was about $0.14 per job for the CRT client and $0.04 for s5cmd,
+  each well under its $1 budget.
+
+**The lost first job.** The first job ran the whole plan and exited 0. Its results existed
+only in its printed log, though, and the machine served no log once the job ended. The pool's
+2-minute idle limit then released it. The job now also leaves its results tar and its log under
+the run's `results/` after the final delete (`bench/p4-job.sh`). The second job's results came
+from there.
+
+**Cleanup:** after each job, the run prefix was swept from `main`: 0 objects and 0 open
+multipart uploads. No `clm-managed` instance was left in us-east-1, and the run's env file
+was deleted.
+
+### Next
+
+- Make **192 connections and 64 MiB parts** the default for 100 Gbps machines. Keep 96 where
+  the NIC is slower.
+- Make **`--digests report`** the default for staged uploads that need BLAKE3. It replaces
+  the separate hashing step at no wall-time cost on this machine.
+- The remaining gap is start-up: time to the first acknowledged part, the ramp, and the 1 to
+  3 s outside the upload's clock. Profile that before changing anything.

@@ -5,8 +5,12 @@
 //! (`WholeFileDigestMode::Metadata`) and `whole-parts` (static metadata); any other file is one
 //! object with `blake3`, as spark-pm's `put` writes them. With `--digests none` there is no
 //! BLAKE3 at all (no hash-ahead, no `blake3` or `whole-blake3`): S3's full-object CRC-64/NVME is
-//! the only integrity check, which measures the transfer alone
+//! the only integrity check, which measures the transfer alone. With `--digests report` every
+//! object's BLAKE3 and each split file's whole BLAKE3 are hashed from the part buffers as they
+//! are sent (`ContentDigest::Report`, `WholeFileDigestMode::Report`: one read of the file, no
+//! hash-ahead, no metadata) and written to the result for `verify` to check
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,14 +19,15 @@ use std::time::{Duration, Instant};
 use blob_beam::source::BucketName;
 use blob_beam::types::ByteSize;
 use blob_beam::upload::{
-    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, ReadMode,
-    S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
-    UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode, walk_tree,
+    BulkUploadOptions, BulkUploadReport, ContentDigest, LocalRange, ObjectMetadata, Overwrite,
+    PartSize, ReadMode, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig,
+    UploadEvent, UploadJob, UploadPlan, UploadSource, Uploader, WholeFileDigest,
+    WholeFileDigestMode, walk_tree,
 };
 use blob_beam::{Transport, TransportConfig};
 use clap::{Args, ValueEnum};
-use eyre::{Result, bail, ensure};
-use serde::Serialize;
+use eyre::{Result, bail, ensure, eyre};
+use serde::{Deserialize, Serialize};
 
 use crate::remote::S3Args;
 use crate::stats::StreamStats;
@@ -37,6 +42,18 @@ pub enum Digests {
     Blake3,
     /// No BLAKE3; S3's CRC-64/NVME only
     None,
+    /// BLAKE3 hashed from the part buffers in the same pass as the upload and returned in the
+    /// upload's report, not stored in S3; S3's CRC-64/NVME as with `none`
+    Report,
+}
+
+/// The BLAKE3 hashes a `--digests report` upload returned, keyed relative to its prefix
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ReportedBlake3 {
+    /// Each object's own BLAKE3, by key
+    pub objects: BTreeMap<String, String>,
+    /// Each split file's whole BLAKE3, by path
+    pub whole_files: BTreeMap<String, String>,
 }
 
 /// How multipart parts are read
@@ -160,10 +177,21 @@ pub struct UploadResult {
     active_streams: StreamStats,
     /// `[ms, active parts, active puts, bytes confirmed, bytes buffered]`
     timeline: Vec<Sample>,
+    /// What a `--digests report` run hashed
+    reported_blake3: Option<ReportedBlake3>,
+}
+
+/// A plan with, for each job, its key relative to the prefix, and for each whole-file group,
+/// its file's path
+struct StagedPlan {
+    plan: UploadPlan,
+    files: usize,
+    keys: Vec<String>,
+    whole_files: Vec<String>,
 }
 
 /// Builds the staged-format plan for `dir`
-fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
+fn plan(args: &UploadArgs) -> Result<StagedPlan> {
     let split = args.split_bytes.0;
     ensure!(split > 0, "--split-bytes must be positive");
     let prefix = args.s3.prefix()?;
@@ -172,6 +200,7 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
     let digest = match args.digests {
         Digests::Blake3 => ContentDigest::metadata("blake3")?,
         Digests::None => ContentDigest::None,
+        Digests::Report => ContentDigest::Report,
     };
     let target = |key: String| -> Result<S3ObjectTarget> {
         Ok(S3ObjectTarget::new(
@@ -183,10 +212,13 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
     };
     let files = walk_tree(&args.dir)?;
     let mut plan = UploadPlan::default();
+    let mut keys = Vec::new();
+    let mut whole_files = Vec::new();
     for file in &files {
         let size = std::fs::metadata(&file.path)?.len();
         let base = format!("{}{}", prefix.as_str(), file.rel_path);
         if size <= split {
+            keys.push(file.rel_path.to_string());
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred(&file.path)?,
                 target: target(base)?,
@@ -210,6 +242,7 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
                 len: split.min(size - offset),
             };
             jobs.push(plan.jobs.len());
+            keys.push(format!("{}.part-{index:04}", file.rel_path));
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred_range(&file.path, range)?,
                 target: target(format!("{base}.part-{index:04}"))?,
@@ -218,23 +251,61 @@ fn plan(args: &UploadArgs) -> Result<(UploadPlan, usize)> {
                 digest: digest.clone(),
             });
         }
-        if args.digests == Digests::Blake3 {
-            plan.whole_files.push(WholeFileDigest {
-                jobs,
-                mode: WholeFileDigestMode::metadata("whole-blake3")?,
-            });
+        let mode = match args.digests {
+            Digests::Blake3 => Some(WholeFileDigestMode::metadata("whole-blake3")?),
+            Digests::None => None,
+            Digests::Report => Some(WholeFileDigestMode::Report),
+        };
+        if let Some(mode) = mode {
+            whole_files.push(file.rel_path.to_string());
+            plan.whole_files.push(WholeFileDigest { jobs, mode });
         }
     }
-    Ok((plan, files.len()))
+    Ok(StagedPlan {
+        plan,
+        files: files.len(),
+        keys,
+        whole_files,
+    })
+}
+
+/// The BLAKE3 hashes a report-digest upload returned, by key and by split file; every object
+/// and group must have one
+fn reported(staged: &StagedPlan, report: &BulkUploadReport) -> Result<ReportedBlake3> {
+    ensure!(
+        report.objects.len() == staged.keys.len()
+            && report.whole_files.len() == staged.whole_files.len(),
+        "the report has {} objects and {} whole files for a plan of {} and {}",
+        report.objects.len(),
+        report.whole_files.len(),
+        staged.keys.len(),
+        staged.whole_files.len()
+    );
+    let mut reported = ReportedBlake3::default();
+    for (key, object) in staged.keys.iter().zip(&report.objects) {
+        let hash = object
+            .blake3
+            .ok_or_else(|| eyre!("{key}: the report has no BLAKE3"))?;
+        reported.objects.insert(key.clone(), hash.to_string());
+    }
+    for (path, whole) in staged.whole_files.iter().zip(&report.whole_files) {
+        let hash = whole
+            .blake3
+            .ok_or_else(|| eyre!("{path}: the report has no whole-file BLAKE3"))?;
+        reported.whole_files.insert(path.clone(), hash.to_string());
+    }
+    Ok(reported)
 }
 
 /// Runs the upload and writes its result
 pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
-    let (plan, files) = plan(args)?;
+    let staged = plan(args)?;
+    let (plan, files) = (&staged.plan, staged.files);
     let total_bytes: u64 = plan.jobs.iter().map(|job| job.source.len()).sum();
+    // only metadata digests hash ahead of the upload; report digests hash the part buffers
     let hash_ahead = match args.digests {
         Digests::Blake3 => args.hash_ahead.0,
-        Digests::None => 0,
+        Digests::None | Digests::Report => 0,
     };
     let config = UploadConfig {
         budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
@@ -332,7 +403,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
             samples
         })
     };
-    let outcome = uploader.upload_plan(&plan, options).await;
+    let outcome = uploader.upload_plan(plan, options).await;
     let wall_secs = started.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
     // a tick that raced the end of the upload would add an idle sample after it
@@ -346,6 +417,10 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     if report.has_unsettled() {
         bail!("{}: some objects ended in Conflict or Unknown", args.label);
     }
+    let reported_blake3 = match args.digests {
+        Digests::Report => Some(reported(&staged, &report)?),
+        Digests::Blake3 | Digests::None => None,
+    };
     let counters = uploader.counters();
     let active: Vec<usize> = timeline.iter().map(|s| s.1 + s.2).collect();
     let objects = report.objects.len();
@@ -375,6 +450,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         slowdown_503: slowdowns.load(Ordering::Relaxed),
         active_streams: StreamStats::of(&active),
         timeline,
+        reported_blake3,
     };
     std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
     Ok(result)

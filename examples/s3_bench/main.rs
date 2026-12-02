@@ -1,9 +1,11 @@
 //! `s3-bench`: the real-S3 upload benchmark driver (P4), run by `bench/p4-job.sh`
 //!
 //! - `gen` writes the release-shaped input tree and its manifest
+//! - `link` hard-links one set of the tree's files (the large files) into another directory
 //! - `upload` stages the tree through one `Uploader::upload_plan` in spark-pm's staged format
 //! - `netsample` runs any uploader and samples its TCP connections
 //! - `verify` lists a run's prefix and HEADs its objects against the manifest
+//! - `steady` reads a run's steady phase and whether it saturated the NIC or its connections
 //! - `delete` empties a prefix
 //! - `drop-cache` evicts a tree from the page cache
 //!
@@ -37,12 +39,16 @@ struct Cli {
 enum Cmd {
     /// Write the release-shaped input tree and its manifest
     Gen(tree::GenArgs),
+    /// Hard-link one set of the tree's files into another directory
+    Link(tree::LinkArgs),
     /// Upload a tree in spark-pm's staged format through one upload plan
     Upload(upload::UploadArgs),
     /// Run a command while sampling its TCP connections
     Netsample(netsample::NetArgs),
     /// Check a run's objects against the manifest
     Verify(remote::VerifyArgs),
+    /// Summarize an upload's steady phase and decide whether it saturated
+    Steady(stats::SteadyArgs),
     /// Delete every object under a prefix
     Delete(remote::DeleteArgs),
     /// Drop every file under a directory from the page cache
@@ -71,7 +77,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({
-                    "files": manifest.files,
+                    "files": manifest.files.len(),
                     "objects": manifest.objects.len(),
                     "total_bytes": manifest.total_bytes,
                     "split_bytes": manifest.split_bytes,
@@ -79,6 +85,7 @@ fn main() -> Result<()> {
                 })
             );
         }
+        Cmd::Link(args) => print_json(&tree::link(&args)?)?,
         Cmd::Upload(args) => {
             let result = runtime()?.block_on(upload::upload(&args))?;
             print_json(&result)?;
@@ -100,6 +107,7 @@ fn main() -> Result<()> {
                 bail!("{} failed verification", report.prefix);
             }
         }
+        Cmd::Steady(args) => print_json(&stats::steady_of(&args)?)?,
         Cmd::Delete(args) => {
             let report = runtime()?.block_on(remote::delete(&args))?;
             print_json(&report)?;
