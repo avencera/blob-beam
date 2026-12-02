@@ -608,19 +608,24 @@ pub(super) async fn run_single(
     uploader: &Uploader,
     prepared: &PreparedUpload,
 ) -> Result<UploadReport> {
+    let signal = Arc::new(FailureSignal::new());
+    // a caller that drops this future stops the hash on the blocking pool
+    let _stop = StopOnDrop(signal.clone());
     let mut metadata = prepared.job.metadata.clone();
     let mut precomputed_blake3 = None;
     if let Some(key) = prepared.job.digest.metadata_key() {
         let source = prepared.job.source.clone();
-        let digest = tokio::task::spawn_blocking(move || source.blake3_range(None))
-            .await
-            .map_err(|err| eyre!("the hash task failed: {err}"))??
-            .ok_or_else(|| eyre!("the hash task was interrupted"))?;
+        let hash_signal = signal.clone();
+        let digest = tokio::task::spawn_blocking(move || {
+            source.blake3_range(Some(hash_signal.stopped_flag()))
+        })
+        .await
+        .map_err(|err| eyre!("the hash task failed: {err}"))??
+        .ok_or_else(|| eyre!("the hash task was interrupted"))?;
         metadata.insert(key.as_str(), &digest.to_string())?;
         precomputed_blake3 = Some(digest);
     }
 
-    let signal = Arc::new(FailureSignal::new());
     let init = SessionInit {
         uploader: uploader.clone(),
         prepared: prepared.clone(),
@@ -747,6 +752,8 @@ pub(super) async fn run_plan(
         compute_lane_sizing(uploader, &prepared, options);
 
     let signal = Arc::new(FailureSignal::new());
+    // a caller that drops this future stops hashes still running on the blocking pool
+    let _stop = StopOnDrop(signal.clone());
     let activity = Arc::new(PlanActivity::default());
     let queue = Arc::new(LargePartQueue::new());
     let hash_budget = Arc::new(HashAheadBudget::new(options.hash_ahead_bytes));
@@ -1166,7 +1173,6 @@ async fn run_hash_ahead(
                     let _ = small_tx.send(ready);
                 } else {
                     let _ = large_tx.send(LargeJob::File(Box::new(ready)));
-                    pending_large_hash.remove(index);
                 }
             }
             HashUnit::WholeFileGroup {
@@ -1267,12 +1273,10 @@ async fn run_hash_ahead(
                         .then_with(|| a.1.index.cmp(&b.1.index))
                 });
                 for (is_single, ready) in prepared_ready {
-                    let index = ready.index;
                     if is_single {
                         let _ = small_tx.send(ready);
                     } else {
                         let _ = large_tx.send(LargeJob::File(Box::new(ready)));
-                        pending_large_hash.remove(index);
                     }
                 }
             }
@@ -1346,7 +1350,7 @@ impl LargeDriver {
             // pull every already-buffered ready job into the LPT heap before picking a slot
             while channel_open {
                 match rx.try_recv() {
-                    Ok(job) => heap.push(PendingLarge(job)),
+                    Ok(job) => self.receive(&mut heap, job),
                     Err(mpsc::error::TryRecvError::Disconnected) => channel_open = false,
                     Err(mpsc::error::TryRecvError::Empty) => break,
                 }
@@ -1389,7 +1393,7 @@ impl LargeDriver {
                     }
                     job = rx.recv() => match job {
                         None => channel_open = false,
-                        Some(ready) => heap.push(PendingLarge(ready)),
+                        Some(ready) => self.receive(&mut heap, ready),
                     },
                     () = hash_notified => {}
                     () = self.signal.wait_stopped() => break,
@@ -1407,7 +1411,7 @@ impl LargeDriver {
                 tokio::select! {
                     job = rx.recv() => match job {
                         None => channel_open = false,
-                        Some(ready) => heap.push(PendingLarge(ready)),
+                        Some(ready) => self.receive(&mut heap, ready),
                     },
                     () = hash_notified => {}
                     () = self.signal.wait_stopped() => break,
@@ -1427,6 +1431,13 @@ impl LargeDriver {
             }
         }
         self.queue.close();
+    }
+
+    /// Takes a ready job into the LPT heap; it stops being a pending hashed job only here, so
+    /// between the hash stage sending it and this receive it still holds its reserved slot
+    fn receive(&self, heap: &mut BinaryHeap<PendingLarge>, job: LargeJob) {
+        self.pending_hash.remove(job.index());
+        heap.push(PendingLarge(job));
     }
 
     fn spawn_session(&self, open: &mut JoinSet<()>, job: LargeJob) {

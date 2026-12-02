@@ -45,9 +45,9 @@ pub enum ContentDigest {
     /// BLAKE3 in [`crate::upload::UploadReport::blake3`]; multipart uploads then use
     /// power-of-two part sizes
     Report,
-    /// Hash the object's bytes before sending it (positional reads of [`ChunkedHash`] chunks on
-    /// several threads, overlapped in a plan's hash-ahead stage), attach the 64-hex BLAKE3 as `x-amz-meta-<key>`, and return it in
-    /// [`crate::upload::UploadReport::blake3`]
+    /// Hash the object's bytes before sending it (4 MiB chunks read positionally and hashed on
+    /// several threads, overlapped in a plan's hash-ahead stage), attach the 64-hex BLAKE3 as
+    /// `x-amz-meta-<key>`, and return it in [`crate::upload::UploadReport::blake3`]
     Metadata {
         /// The user-metadata name (without `x-amz-meta-`), for example `blake3`
         key: MetadataName,
@@ -226,7 +226,9 @@ impl PartTree {
 /// error rather than a `SIGBUS`) and hashed on up to `readers` threads at once
 ///
 /// Each reader owns one buffer of at most `chunk` bytes, so hashing holds at most
-/// `readers × chunk` bytes of memory however large the file is. Ranges whose chunks start at
+/// `readers × chunk` bytes of buffers however large the file is. The read plan and chunk
+/// hashes add about 270 bytes per chunk per range until the ranges are merged (about 70 MiB
+/// per TiB hashed in 4 MiB chunks). Ranges whose chunks start at
 /// the same file offset share one read: a split range at a multiple of `chunk` is hashed from
 /// the same buffers as the whole file's range, so the file is read from disk once
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,7 +318,14 @@ impl ChunkedHash {
             vec![reader()]
         } else {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..threads).map(|_| scope.spawn(reader)).collect();
+                // a reader the OS cannot start leaves the work to those that did, or to this
+                // thread when none did
+                let handles: Vec<_> = (0..threads)
+                    .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, reader).ok())
+                    .collect();
+                if handles.is_empty() {
+                    return vec![reader()];
+                }
                 handles
                     .into_iter()
                     .map(|handle| {
