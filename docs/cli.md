@@ -54,7 +54,7 @@ blob-beam put ./x.parquet s3://my-bucket/data/x.parquet --if-absent --meta run=2
 # only replace a known version
 blob-beam put ./x.parquet s3://my-bucket/data/x.parquet --if-match '"3858f62230ac3c915f300c664312c11f-9"'
 
-# R2 (no checksum by default; --checksum crc64nvme to ask for it), home link sizing
+# R2 (no checksum by default; --checksum crc64nvme to ask for it), sized for a slow link
 blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.cloudflarestorage.com \
   --region auto --part-size 16MiB --memory 512MiB
 ```
@@ -232,7 +232,8 @@ blob-beam pull-stage "$RUN" /data/run-1
   below).
 - **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
   of partly downloaded files.
-- **`--no-verify`.** This skips the BLAKE3 hashing of files and joins for speed-critical boots.
+- **`--no-verify`.** This skips the BLAKE3 hashing of files and joins, when speed matters more
+  than the check.
   `BLAKE3SUMS` is still checked against `STAGE_SUMS_BLAKE3`, `ASSEMBLE` against its
   `BLAKE3SUMS` line, and parsing, path rules, byte counts, `ETag`/`If-Match`, `fsync` and
   atomic renames still apply. Without hashing, any existing file at a joined `<base>` counts as

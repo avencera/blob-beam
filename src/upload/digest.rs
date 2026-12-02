@@ -122,7 +122,7 @@ impl ChunkedHash {
     /// keep an NVMe array busy while rayon hashes each chunk on every core (measured on 24
     /// cores against 16 MiB × 16 and 8 MiB × 32, it reads as fast from disk and hashes as fast
     /// from page cache with less memory). 4 MiB divides any split size that is a multiple of
-    /// 4 MiB (spark-pm's 24 GiB ranges), so split ranges share the whole file's reads
+    /// 4 MiB (such as 24 GiB ranges), so split ranges share the whole file's reads
     pub(crate) const UPLOAD: Self = Self {
         chunk: 4 << 20,
         readers: NonZeroUsize::new(32).expect("non-zero"),

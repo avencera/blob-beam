@@ -144,7 +144,7 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    targets, and checks every `WholeFileDigest` group (contiguous ranges from 0 to EOF on the
    same file, power-of-two part sizes and aligned range offsets for `Report` mode, and user
    metadata room for `Metadata` mode) before a single byte is sent.
-2. **Large lane (multipart).** Multipart objects enter in largest-first (LPT) order so huge
+2. **Large lane (multipart).** Multipart objects enter largest first so huge
    files start first and never become a late tail. At most `max_open_uploads` (default 16)
    multipart sessions are open at once, and split ranges of one file run concurrently. All open
    sessions submit their parts into one shared part queue; the worker pool always pops from the
@@ -306,9 +306,10 @@ than what was committed, or a file replaced under its path fails and aborts the 
 checks see only the latest value on the watch channel, so a length that went back and forward
 again between two of them, or a rewrite inside committed bytes, goes unseen: the append-only
 contract is the guarantee, and the checks catch the mistakes they can.
-spark-store's `write_zblk` and tar/zstd bundle writers fit this contract. Tantivy's own segment
-files (`.store`, `.fast`, `.term`, `.fieldnorm`) are not written strictly append-only while
-open, so upload them once closed, as ordinary files.
+
+Append-only writers such as tar or zstd bundle writers fit this contract. A file rewritten in
+place while open, such as a Tantivy segment file, does not; upload it once closed, as an
+ordinary file.
 
 In an `UploadPlan`, each growing job is a large-lane session ordered (largest first) by its
 `expected_len`. While it waits for bytes it holds one of the `max_open_uploads` slots but no

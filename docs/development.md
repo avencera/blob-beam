@@ -4,7 +4,7 @@
 
 ```sh
 just check         # fmt, clippy and tests for default, --no-default-features and --all-features
-just bench-upload  # local throughput harness: reference schedule vs the global scheduler
+just bench-upload  # local upload harness: per-file schedule vs the global scheduler
 just bench-download # local bulk download harness against a rate-limited range server
 just package       # the crate as crates.io receives it, built as a dependency with and without cli and http2
 just doc           # the docs.rs build, with rustdoc warnings as errors
@@ -14,21 +14,22 @@ just doc           # the docs.rs build, with rustdoc warnings as errors
 
 `just bench-upload` runs the `#[ignore]`d harness in `tests/bench_upload.rs` against an
 in-process HTTP/1.1 sink S3 server capped at 100 MB/s per connection with 25 ms fixed request
-latency, using a deterministic ~2.7 GiB synthetic tree shaped like a real staging release
-(3 split files, 6 large, 8 medium, 2,000 small) written to a disk-backed scratch dir under
+latency, using a deterministic ~2.7 GiB synthetic tree (3 split files, 6 large, 8 medium,
+2,000 small) written to a disk-backed scratch dir under
 `$HOME/.cache/blob-beam-bench` (cleaned up on exit). It verifies every uploaded object
 byte-for-byte via per-part BLAKE3 and CRC-64/NVME, prints end-to-end GB/s, objects/s and the
-active-stream decile timeline for both schedules, and writes Markdown/JSON reports to
-`_scratch/p3a-bench/` (override with `BLOB_BEAM_BENCH_OUT`).
+active-stream decile timeline for both the global scheduler and a simple per-file schedule
+(8 parts per object, one file's split objects in series), and writes Markdown/JSON reports to
+`_scratch/bench-upload/` (override with `BLOB_BEAM_BENCH_OUT`).
 
 `bench/` holds the real-S3 benchmark: the `s3-bench` example (`examples/s3_bench/`) writes a
-release-shaped 155 GiB tree and uploads it with and without BLAKE3 metadata digests,
+155 GiB synthetic tree and uploads it with and without BLAKE3 metadata digests,
 on an AWS Spot machine with an NVMe instance store. `bench/README.md` says how to build, dry-run and run it,
 and `bench/RESULTS-P4.md` has the upload numbers.
 
 `just bench-download` runs the `#[ignore]`d harness in `tests/bench_download.rs`: an
 in-process range server capped per connection (400 Mbit/s and 10 ms per request by default)
-serves a ~19 GiB release-shaped tree (3 split files, 6 large files, 9,000 small ones) to
+serves a ~19 GiB synthetic tree (3 split files, 6 large files, 9,000 small ones) to
 `run_bulk`, and the harness reports GiB/s, user and system CPU, page faults, peak RSS and the
 small-file tail as one JSON line per run. `BLOB_BEAM_DL_BENCH_*` variables set its shape
 (`SCALE_DIV`, `SMALL_FILES`), digest (`none` or `blake3`), joins, known or probed sizes, the

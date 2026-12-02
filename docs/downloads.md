@@ -95,8 +95,8 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
    created. Otherwise the part file is renamed onto the destination and the state is deleted.
 8. **Page cache.** On Linux, with `--drop-page-cache` (default `true`),
    `posix_fadvise(DONTNEED)` drops the whole file once, after reading it back or after the
-   final sync, so a large pull does not evict hot indexes. A direct write leaves nothing to
-   drop but its unaligned last block.
+   final sync, so a large pull does not evict other data from the cache. A direct write leaves
+   nothing to drop but its unaligned last block.
 
 ## Skipping existing files
 

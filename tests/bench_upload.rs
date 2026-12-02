@@ -1,9 +1,9 @@
-//! Local throughput harness comparing a reference-like per-file schedule (8 parts/object,
-//! serial split objects per file, N concurrent files) against P3a's global scheduler on a
-//! deterministic §16-shaped synthetic tree against a rate-limited, fixed-latency sink S3 server
+//! Local throughput harness comparing a per-file schedule (8 parts/object, serial split
+//! objects per file, N concurrent files) against the global scheduler on a deterministic
+//! synthetic tree against a rate-limited, fixed-latency sink S3 server
 //!
 //! Run via `just bench-upload` (excluded from default `cargo test` with `#[ignore]`).
-//! `BLOB_BEAM_BENCH_DIGEST=metadata` gives the P3a run pre-upload BLAKE3 metadata (per object,
+//! `BLOB_BEAM_BENCH_DIGEST=metadata` gives the global-scheduler run pre-upload BLAKE3 metadata (per object,
 //! plus a whole-file group per split file), and `BLOB_BEAM_BENCH_HASH_AHEAD=<bytes>` sets its
 //! hash-ahead budget.
 
@@ -1427,7 +1427,7 @@ async fn bench_upload_scheduler_vs_reference() {
 
     let out_dir = std::env::var_os("BLOB_BEAM_BENCH_OUT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("_scratch/p3a-bench"));
+        .unwrap_or_else(|| PathBuf::from("_scratch/bench-upload"));
     std::fs::create_dir_all(&out_dir).unwrap();
     let md_path = out_dir.join("report.md");
     let json_path = out_dir.join("report.json");

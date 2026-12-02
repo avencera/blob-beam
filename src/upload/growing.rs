@@ -47,10 +47,9 @@ pub enum GrowingLen {
 ///   renamed over it, or removed, fails the upload. Once `Final` is sent the file must stay
 ///   exactly as it is until the upload ends (the usual unchanged-file check applies from there).
 ///
-/// Producers known to meet it: append-only writers such as spark-store's `write_zblk`, and
-/// tar/zstd bundle writers. Tantivy's own segment files (`.store`, `.fast`, `.term`,
-/// `.fieldnorm`) are not written strictly append-only while open, so upload them only once
-/// closed, as ordinary files.
+/// Append-only writers such as tar or zstd bundle writers meet it. A file rewritten in place
+/// while open, such as a Tantivy segment file, does not; upload it once closed, as an ordinary
+/// file.
 ///
 /// # No resume
 ///

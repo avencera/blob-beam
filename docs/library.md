@@ -212,8 +212,8 @@ let report = writer.finish().await?;
 let (progress, follow) = watch::channel(GrowingLen::Committed(0));
 let mut plan = UploadPlan::default();
 plan.growing.push(GrowingJob {
-    source: GrowingFile::open("/data/index.zblk", follow)?,
-    target: target("run/index.zblk")?,
+    source: GrowingFile::open("/data/index.bin", follow)?,
+    target: target("run/index.bin")?,
     metadata: ObjectMetadata::new(),
     overwrite: Overwrite::IfAbsent,
     digest: StreamDigest::None,

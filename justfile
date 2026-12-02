@@ -26,7 +26,7 @@ lib-deps:
 
 check: fmt clippy test lib-deps
 
-# local throughput harness comparing the reference schedule against P3a's global scheduler
+# local upload harness comparing a per-file schedule against the global scheduler
 bench-upload:
     cargo test --release --test bench_upload -- --ignored --nocapture bench_upload_scheduler_vs_reference
 
