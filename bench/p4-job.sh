@@ -103,6 +103,7 @@ bb=$bindir/s3-bench
 cleanup() {
 	local status=$?
 	trap - EXIT INT TERM
+	if [[ -n ${sampler:-} ]]; then kill "$sampler" 2>/dev/null || true; fi
 	pkill -TERM -f "^$bindir/" 2>/dev/null || true
 	sleep 0.5
 	pkill -KILL -f "^$bindir/" 2>/dev/null || true
@@ -168,6 +169,18 @@ fi
 
 rm -rf "$work"
 mkdir -p "$bindir" "$results"
+
+# CPU and disk once a second for the whole job, so each run's limit can be read off its window
+# in runs.txt: epoch ms, the `cpu` line of /proc/stat, then name and sectors read of every md
+# and NVMe disk from /proc/diskstats
+(
+	while :; do
+		echo "$(date +%s%3N) $(head -n 1 /proc/stat)" \
+			"$(awk '$3 ~ /^(md|nvme[0-9]+n[0-9]+$)/ { printf "%s %s ", $3, $6 }' /proc/diskstats)"
+		sleep 1
+	done
+) >"$results/sys.txt" 2>/dev/null &
+sampler=$!
 
 fetch() {
 	local name=$1 sha256=$2 dest=$bindir/$1
@@ -238,7 +251,8 @@ while IFS= read -r file; do
 	size=$(stat -c %s "$file")
 	read_bytes=$((read_bytes + (size < 4294967296 ? size : 4294967296)))
 done < <(find "$tree" -type f -size +1G)
-wait "${pids[@]}"
+# a bare `wait` would also wait for the sampler
+((${#pids[@]} > 0)) && wait "${pids[@]}"
 elapsed_ns=$(($(date +%s%N) - start))
 echo "{\"files\":${#pids[@]},\"bytes\":$read_bytes,\"secs\":$(awk "BEGIN { print $elapsed_ns / 1e9 }")}" |
 	tee "$results/disk-read.json"
@@ -255,6 +269,7 @@ for label in $runs; do
 	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
 	drop_cache
 	log "run $label: start"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
 	case $label in
 	bb-nob3-c*-p*) digests=none ;;
 	bb-c*-p*) digests=blake3 ;;
@@ -275,6 +290,7 @@ for label in $runs; do
 		--out "$results/$label.upload.json")
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
 		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: uploaded"
 		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
 			--digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
@@ -284,6 +300,7 @@ for label in $runs; do
 			failed+=("$label")
 		fi
 	else
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: UPLOAD FAILED; last log lines:"
 		tail -n 40 "$results/$label.log" || true
 		failed+=("$label")
