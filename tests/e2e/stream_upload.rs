@@ -47,9 +47,9 @@ pub fn writer_job(mock: &MockS3, key: &str, overwrite: Overwrite) -> WriterJob {
     }
 }
 
-/// Waits until `done` holds, checking every few milliseconds, for at most 10 s
+/// Waits until `done` holds, checking every few milliseconds, for at most [`DEADLOCK_GUARD`]
 pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + DEADLOCK_GUARD;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(5)).await;

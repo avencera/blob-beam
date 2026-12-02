@@ -9,7 +9,9 @@ use blob_beam::state::ResumeState;
 use blob_beam::types::{Blake3Hex, ExpectedDigest, Sha256Hex};
 
 use crate::server::{Fault, Logged, TestServer};
-use crate::support::{CHUNK, config, data, fetcher, fetcher_on, job, part_paths, transport_config};
+use crate::support::{
+    CHUNK, DEADLOCK_GUARD, config, data, fetcher, fetcher_on, job, part_paths, transport_config,
+};
 
 const OBJ: &str = "/bucket/data.bin";
 const ETAG: &str = "\"v1\"";
@@ -705,7 +707,7 @@ async fn a_second_download_of_the_same_file_is_refused_while_the_first_runs() {
     let (part, _) = part_paths(&dest);
     let waited = Instant::now();
     while !part.exists() {
-        assert!(waited.elapsed() < Duration::from_secs(5), "no part file");
+        assert!(waited.elapsed() < DEADLOCK_GUARD, "no part file");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
