@@ -5,13 +5,22 @@
 //! Work splits into three cooperating stages:
 //!
 //! 1. **Hash-ahead** (only for [`crate::upload::ContentDigest::Metadata`] and
-//!    [`crate::upload::WholeFileDigestMode::Metadata`]): hashes upcoming ranges or whole files on
-//!    the blocking pool (positional reads + rayon), bounded by
-//!    [`BulkUploadOptions::hash_ahead_bytes`], and hands ready jobs into the large or small lane.
-//!    At least one unit is always admitted when zero hashed bytes are in flight, so a file larger
-//!    than the hash-ahead budget never blocks, and fitting small units proceed while a large unit
-//!    waits for budget. Acknowledged parts release their bytes as they land, and a drop guard
+//!    [`crate::upload::WholeFileDigestMode::Metadata`]): hashes upcoming ranges or whole files
+//!    one unit at a time on the blocking pool (parallel positional chunk reads, see
+//!    [`crate::upload::digest::ChunkedHash`]), large units LPT first and then small ones, and
+//!    hands ready jobs into the large or small lane. The next unit, whatever its size, starts
+//!    hashing once the hashed bytes still waiting to upload are at most
+//!    [`BulkUploadOptions::hash_ahead_bytes`], so hashing a unit larger than the budget overlaps
+//!    the upload of the one before. Admission ignores the unit's size, so no unit waits for
+//!    budget that another could take, and the waiting bytes never exceed the budget plus the
+//!    largest unit. Acknowledged parts release their bytes as they land, and a drop guard
 //!    releases the rest on completion, conflict or failure.
+//!
+//!    The large lane holds open slots back for larger multipart jobs still being hashed (LPT
+//!    across hashed and plain jobs), but only while the hash stage is not waiting for budget:
+//!    a hashed job waiting for a slot holds budget, and the hash stage would otherwise wait on
+//!    it forever. While the stage waits, ready jobs open in plain LPT order and release budget
+//!    as their parts land.
 //! 2. **Large lane** (multipart): large jobs enter in longest-processing-time-first (LPT) order
 //!    up to [`BulkUploadOptions::max_open_uploads`] concurrent open sessions. All open sessions
 //!    submit their parts into one shared [`LargePartQueue`]. A shared worker pool always pops
@@ -72,6 +81,7 @@ use tokio::task::JoinSet;
 use crate::s3proto::UploadId;
 use crate::types::Blake3Hex;
 use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::file::LocalRange;
 use crate::upload::growing::PreparedGrowing;
 use crate::upload::limits::MAX_PARTS;
 use crate::upload::metadata::{MetadataName, ObjectMetadata};
@@ -179,6 +189,11 @@ impl FailureSignal {
 
 /// Bounds how many hashed-but-not-yet-uploaded bytes sit ahead of the upload queues so the
 /// upload read is likely to hit page cache
+///
+/// A unit is admitted while at most `limit` bytes are waiting, whatever its own size, so the
+/// waiting bytes stay at most `limit` plus the one unit admitted last (the hash stage admits
+/// one unit at a time). Zero bytes waiting always admits, so a unit larger than `limit` never
+/// blocks forever
 pub(super) struct HashAheadBudget {
     limit: u64,
     in_flight: Mutex<u64>,
@@ -194,47 +209,32 @@ impl HashAheadBudget {
         }
     }
 
-    /// Waits until either the next large unit or any small unit fits within `limit` (or nothing
-    /// is currently in flight, guaranteeing forward progress for units larger than `limit`),
-    /// returning `None` if stopped; prefers the next large unit when it fits, and otherwise
-    /// admits the first fitting small unit so small files are never head-of-line blocked
-    async fn acquire_next(
-        &self,
-        large_bytes: Option<u64>,
-        small_units: &VecDeque<HashUnit>,
-        signal: &FailureSignal,
-    ) -> Option<HashPick> {
+    /// Admits `bytes` if at most `limit` bytes are waiting now
+    fn try_admit(&self, bytes: u64) -> bool {
+        let mut used = self.in_flight.lock().expect("hash budget lock");
+        if *used > self.limit {
+            return false;
+        }
+        *used = used.saturating_add(bytes);
+        true
+    }
+
+    /// Waits until [`HashAheadBudget::try_admit`] admits `bytes`; `false` if stopped first
+    async fn admit(&self, bytes: u64, signal: &FailureSignal) -> bool {
         loop {
             let budget_notified = self.notify.notified();
             tokio::pin!(budget_notified);
             budget_notified.as_mut().enable();
 
-            let stop_notified = signal.wait_stopped();
-            tokio::pin!(stop_notified);
-
             if signal.is_stopped() {
-                return None;
+                return false;
             }
-            {
-                let mut used = self.in_flight.lock().expect("hash budget lock");
-                if let Some(bytes) = large_bytes
-                    && (*used == 0 || used.saturating_add(bytes) <= self.limit)
-                {
-                    *used = used.saturating_add(bytes);
-                    return Some(HashPick::Large);
-                }
-                if let Some(pos) = small_units
-                    .iter()
-                    .position(|unit| *used == 0 || used.saturating_add(unit.bytes()) <= self.limit)
-                {
-                    let bytes = small_units[pos].bytes();
-                    *used = used.saturating_add(bytes);
-                    return Some(HashPick::Small(pos));
-                }
+            if self.try_admit(bytes) {
+                return true;
             }
             tokio::select! {
                 () = budget_notified => {}
-                () = stop_notified => return None,
+                () = signal.wait_stopped() => return false,
             }
         }
     }
@@ -403,17 +403,13 @@ impl LargePartQueue {
     }
 }
 
-/// Which queue [`HashAheadBudget::acquire_next`] admitted
-enum HashPick {
-    Large,
-    Small(usize),
-}
-
 /// Tracks multipart jobs still waiting in the hash-ahead stage so [`run_large_driver`] applies
 /// LPT size priority across both immediate and metadata-hashed multipart inputs
 struct PendingHashLarge {
     /// `(size, plan_index)` for every multipart job not yet pushed to `large_tx`
     jobs: Mutex<Vec<(u64, usize)>>,
+    /// Whether the hash stage is waiting for budget, so no slot is held back for these jobs
+    stalled: AtomicBool,
     notify: Notify,
 }
 
@@ -442,18 +438,29 @@ impl PendingHashLarge {
         }
         Self {
             jobs: Mutex::new(jobs),
+            stalled: AtomicBool::new(false),
             notify: Notify::new(),
         }
     }
 
-    /// How many not-yet-hashed multipart jobs have higher LPT priority than `(size, index)`
+    /// How many open slots to hold back for not-yet-hashed multipart jobs with higher LPT
+    /// priority than `(size, index)`: none while the hash stage waits for budget, which only
+    /// ready jobs can release
     fn count_higher(&self, size: u64, index: usize) -> usize {
+        if self.stalled.load(Ordering::Acquire) {
+            return 0;
+        }
         self.jobs
             .lock()
             .expect("pending hash lock")
             .iter()
             .filter(|&&(s, idx)| s > size || (s == size && idx < index))
             .count()
+    }
+
+    fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::Release);
+        self.notify.notify_waiters();
     }
 
     fn remove(&self, index: usize) {
@@ -1091,31 +1098,21 @@ async fn run_hash_ahead(
     pending_large_hash: Arc<PendingHashLarge>,
 ) {
     let _clear_guard = ClearPendingOnDrop(pending_large_hash.clone());
-    let mut large_units: VecDeque<HashUnit> = VecDeque::new();
-    let mut small_units: VecDeque<HashUnit> = VecDeque::new();
+    // `units` is already in hash order: large units LPT first, then small units
     for unit in units {
-        if unit.is_large() {
-            large_units.push_back(unit);
-        } else {
-            small_units.push_back(unit);
-        }
-    }
-
-    while !large_units.is_empty() || !small_units.is_empty() {
         if signal.is_stopped() {
             return;
         }
-        let large_bytes = large_units.front().map(HashUnit::bytes);
-        let Some(pick) = budget
-            .acquire_next(large_bytes, &small_units, &signal)
-            .await
-        else {
-            return;
-        };
-        let unit = match pick {
-            HashPick::Large => large_units.pop_front().expect("large unit present"),
-            HashPick::Small(pos) => small_units.remove(pos).expect("small unit present"),
-        };
+        if !budget.try_admit(unit.bytes()) {
+            // let the large lane open ready jobs it held slots back for, so their parts can
+            // release the budget this unit waits on
+            pending_large_hash.set_stalled(true);
+            let admitted = budget.admit(unit.bytes(), &signal).await;
+            pending_large_hash.set_stalled(false);
+            if !admitted {
+                return;
+            }
+        }
         match unit {
             HashUnit::SingleJob {
                 index,
@@ -1181,13 +1178,20 @@ async fn run_hash_ahead(
                 // guard the whole allocation until it is split across the group's ReadyJobs
                 let group_guard = HashAllocation::new(budget.clone(), bytes);
                 let first_source = jobs[0].1.job().source.clone();
-                let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(1 + jobs.len());
-                ranges.push((0, bytes));
+                let mut ranges: Vec<LocalRange> = Vec::with_capacity(1 + jobs.len());
+                ranges.push(LocalRange {
+                    offset: 0,
+                    len: bytes,
+                });
                 let mut per_job_slot: Vec<Option<usize>> = Vec::with_capacity(jobs.len());
                 for (_, prepared) in &jobs {
                     if prepared.job().digest.metadata_key().is_some() {
                         per_job_slot.push(Some(ranges.len()));
-                        ranges.push((prepared.job().source.offset(), prepared.job().source.len()));
+                        let source = &prepared.job().source;
+                        ranges.push(LocalRange {
+                            offset: source.offset(),
+                            len: source.len(),
+                        });
                     } else {
                         per_job_slot.push(None);
                     }
@@ -1333,6 +1337,12 @@ impl LargeDriver {
             if self.signal.is_stopped() {
                 break;
             }
+            // registered before reading the pending hash jobs, so a change made after the read
+            // (a job hashed, the hash stage stalling) still wakes this loop
+            let hash_notified = self.pending_hash.notify.notified();
+            tokio::pin!(hash_notified);
+            hash_notified.as_mut().enable();
+
             // pull every already-buffered ready job into the LPT heap before picking a slot
             while channel_open {
                 match rx.try_recv() {
@@ -1371,9 +1381,6 @@ impl LargeDriver {
             // wait for a session to finish, a newly hashed job to arrive, or a stop signal
             let can_receive = channel_open && open.len() < self.max_open;
             if !open.is_empty() && can_receive {
-                let hash_notified = self.pending_hash.notify.notified();
-                tokio::pin!(hash_notified);
-                hash_notified.as_mut().enable();
                 tokio::select! {
                     joined = open.join_next() => {
                         if let Some(Err(err)) = joined {
@@ -1397,9 +1404,6 @@ impl LargeDriver {
                     () = self.signal.wait_stopped() => break,
                 }
             } else if channel_open {
-                let hash_notified = self.pending_hash.notify.notified();
-                tokio::pin!(hash_notified);
-                hash_notified.as_mut().enable();
                 tokio::select! {
                     job = rx.recv() => match job {
                         None => channel_open = false,
@@ -1675,4 +1679,32 @@ fn build_whole_file_reports(
         });
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hash_budget_admits_any_unit_while_at_most_the_limit_waits() {
+        let budget = HashAheadBudget::new(8);
+        // with nothing waiting a unit larger than the budget is admitted
+        assert!(budget.try_admit(10));
+        // over the budget nothing is admitted, small or large, so a small unit never waits
+        // behind a large one that is itself waiting
+        assert!(!budget.try_admit(1));
+        assert!(!budget.try_admit(100));
+        // back at the budget any unit is admitted again, before the last one has uploaded:
+        // the waiting bytes reach at most the budget plus that unit
+        budget.release(2);
+        assert!(budget.try_admit(100));
+        assert_eq!(*budget.in_flight.lock().unwrap(), 108);
+        assert!(!budget.try_admit(1));
+        budget.release(108);
+        assert!(budget.try_admit(3));
+        assert!(budget.try_admit(5));
+        assert!(budget.try_admit(1));
+        assert_eq!(*budget.in_flight.lock().unwrap(), 9);
+        assert!(!budget.try_admit(0));
+    }
 }

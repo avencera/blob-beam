@@ -10,8 +10,15 @@
 //! ([`merge_subtrees_non_root`], then [`merge_subtrees_root`] at the top) gives what
 //! [`blake3::hash`] gives for the whole object. A left fold would not: it builds a different,
 //! unbalanced tree. A one-part object is its own root and is hashed with [`blake3::hash`]
+//!
+//! [`ChunkedHash`] uses the same trees to hash byte ranges of a file before upload: each range
+//! is cut into power-of-two chunks from its own start, the chunks are read and hashed on
+//! several threads at once, and each range's chunk values are merged into its BLAKE3
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use blake3::Hasher;
 use blake3::hazmat::{
@@ -21,7 +28,11 @@ use eyre::{Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::types::Blake3Hex;
+use crate::upload::file::LocalRange;
 use crate::upload::metadata::MetadataName;
+
+/// Inputs below this hash faster on one thread than through rayon's fork-join
+const RAYON_MIN: usize = 128 << 10;
 
 /// Whether an upload also computes the object's BLAKE3
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +45,8 @@ pub enum ContentDigest {
     /// BLAKE3 in [`crate::upload::UploadReport::blake3`]; multipart uploads then use
     /// power-of-two part sizes
     Report,
-    /// Hash the object's bytes before sending it (mmap + rayon, overlapped in a plan's
-    /// hash-ahead stage), attach the 64-hex BLAKE3 as `x-amz-meta-<key>`, and return it in
+    /// Hash the object's bytes before sending it (positional reads of [`ChunkedHash`] chunks on
+    /// several threads, overlapped in a plan's hash-ahead stage), attach the 64-hex BLAKE3 as `x-amz-meta-<key>`, and return it in
     /// [`crate::upload::UploadReport::blake3`]
     Metadata {
         /// The user-metadata name (without `x-amz-meta-`), for example `blake3`
@@ -139,6 +150,25 @@ impl PartTree {
         Self::hash_subtree(self.part_size, index, bytes)
     }
 
+    /// Like [`PartTree::hash_part`], spreading a large part across every core through rayon
+    fn hash_part_rayon(&self, index: u64, bytes: &[u8]) -> PartHash {
+        let mut hasher = Hasher::new();
+        let root = self.parts() == 1;
+        if !root {
+            hasher.set_input_offset(index * self.part_size);
+        }
+        if bytes.len() >= RAYON_MIN {
+            hasher.update_rayon(bytes);
+        } else {
+            hasher.update(bytes);
+        }
+        PartHash(if root {
+            *hasher.finalize().as_bytes()
+        } else {
+            hasher.finalize_non_root()
+        })
+    }
+
     /// Hashes part `index` (0-based) of parts of `part_size` (a power of two of at least one
     /// chunk) in an object known to have more than one part, before its length is known: such
     /// a part is never the root, so its chaining value does not depend on the total length
@@ -188,6 +218,173 @@ impl PartTree {
                 merge_subtrees_non_root(&left, &right, Mode::Hash)
             }
         }
+    }
+}
+
+/// How byte ranges of one file are hashed before upload: cut into chunks of `chunk` bytes from
+/// each range's start, read positionally (never mapped, so a file truncated mid-hash is an
+/// error rather than a `SIGBUS`) and hashed on up to `readers` threads at once
+///
+/// Each reader owns one buffer of at most `chunk` bytes, so hashing holds at most
+/// `readers × chunk` bytes of memory however large the file is. Ranges whose chunks start at
+/// the same file offset share one read: a split range at a multiple of `chunk` is hashed from
+/// the same buffers as the whole file's range, so the file is read from disk once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChunkedHash {
+    chunk: u64,
+    readers: NonZeroUsize,
+}
+
+/// One positional read and the range chunks hashed from it
+struct ChunkRead {
+    start: u64,
+    len: usize,
+    targets: Vec<ChunkTarget>,
+}
+
+/// Chunk `part` of range `range`, the first `len` bytes of its read
+struct ChunkTarget {
+    range: usize,
+    part: u64,
+    len: usize,
+}
+
+/// One reader's chunk hashes, or why it stopped early
+enum ReaderRun {
+    Done(Vec<(usize, u64, PartHash)>),
+    Stopped,
+}
+
+impl ChunkedHash {
+    /// 4 MiB chunks on 32 readers: up to 128 MiB of buffers and 32 reads in flight, enough to
+    /// keep an NVMe array busy while rayon hashes each chunk on every core (measured on 24
+    /// cores against 16 MiB × 16 and 8 MiB × 32, it reads as fast from disk and hashes as fast
+    /// from page cache with less memory). 4 MiB divides any split size that is a multiple of
+    /// 4 MiB (spark-pm's 24 GiB ranges), so split ranges share the whole file's reads
+    pub(crate) const UPLOAD: Self = Self {
+        chunk: 4 << 20,
+        readers: NonZeroUsize::new(32).expect("non-zero"),
+    };
+
+    /// The BLAKE3 of each range of one input, in order; `read` fills a buffer from a file
+    /// offset and fails if the input is shorter. Returns `Ok(None)` once `stopped` says so,
+    /// checked before every chunk
+    pub(crate) fn hash_ranges<R, S>(
+        &self,
+        ranges: &[LocalRange],
+        read: R,
+        stopped: S,
+    ) -> Result<Option<Vec<Blake3Hex>>>
+    where
+        R: Fn(&mut [u8], u64) -> Result<()> + Sync,
+        S: Fn() -> bool + Sync,
+    {
+        let trees = ranges
+            .iter()
+            .map(|range| PartTree::new(range.len, self.chunk))
+            .collect::<Result<Vec<_>>>()?;
+        let reads = self.plan_reads(ranges, &trees);
+        let buf_len = reads.iter().map(|read| read.len).max().unwrap_or(0);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let reader = || -> Result<ReaderRun> {
+            let mut buf = vec![0u8; buf_len];
+            let mut hashes = Vec::new();
+            loop {
+                if failed.load(Ordering::Acquire) || stopped() {
+                    return Ok(ReaderRun::Stopped);
+                }
+                let Some(chunk) = reads.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return Ok(ReaderRun::Done(hashes));
+                };
+                let bytes = &mut buf[..chunk.len];
+                if let Err(error) = read(bytes, chunk.start) {
+                    failed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                for target in &chunk.targets {
+                    let hash =
+                        trees[target.range].hash_part_rayon(target.part, &bytes[..target.len]);
+                    hashes.push((target.range, target.part, hash));
+                }
+            }
+        };
+
+        let threads = self.readers.get().min(reads.len());
+        let runs: Vec<Result<ReaderRun>> = if threads <= 1 {
+            // one chunk (or one reader) needs no threads of its own
+            vec![reader()]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads).map(|_| scope.spawn(reader)).collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            })
+        };
+
+        let mut parts: Vec<Vec<Option<PartHash>>> = trees
+            .iter()
+            .map(|tree| vec![None; usize::try_from(tree.parts()).expect("part count fits usize")])
+            .collect();
+        let mut stopped_early = false;
+        for run in runs {
+            match run? {
+                ReaderRun::Done(hashes) => {
+                    for (range, part, hash) in hashes {
+                        parts[range][usize::try_from(part).expect("part index fits usize")] =
+                            Some(hash);
+                    }
+                }
+                ReaderRun::Stopped => stopped_early = true,
+            }
+        }
+        if stopped_early {
+            return Ok(None);
+        }
+        trees
+            .iter()
+            .zip(parts)
+            .map(|(tree, hashes)| {
+                let hashes = hashes
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .expect("every chunk of every range was read");
+                tree.finish(&hashes)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    /// Every range's chunks as reads in file order, one per distinct start offset, each as long
+    /// as the longest chunk starting there
+    fn plan_reads(&self, ranges: &[LocalRange], trees: &[PartTree]) -> Vec<ChunkRead> {
+        let mut reads: BTreeMap<u64, ChunkRead> = BTreeMap::new();
+        for (index, (range, tree)) in ranges.iter().zip(trees).enumerate() {
+            for part in 0..tree.parts() {
+                let from = part * self.chunk;
+                let len = usize::try_from((range.len - from).min(self.chunk))
+                    .expect("a chunk fits usize");
+                let start = range.offset + from;
+                let read = reads.entry(start).or_insert_with(|| ChunkRead {
+                    start,
+                    len: 0,
+                    targets: Vec::new(),
+                });
+                read.len = read.len.max(len);
+                read.targets.push(ChunkTarget {
+                    range: index,
+                    part,
+                    len,
+                });
+            }
+        }
+        reads.into_values().collect()
     }
 }
 
@@ -265,5 +462,166 @@ mod tests {
         assert!(tree.finish(&[one]).is_err());
         let json = serde_json::to_string(&one).unwrap();
         assert_eq!(serde_json::from_str::<PartHash>(&json).unwrap(), one);
+    }
+
+    fn range(offset: u64, len: u64) -> LocalRange {
+        LocalRange { offset, len }
+    }
+
+    fn chunked(chunk: u64, readers: usize) -> ChunkedHash {
+        ChunkedHash {
+            chunk,
+            readers: NonZeroUsize::new(readers).unwrap(),
+        }
+    }
+
+    /// Hashes `ranges` of `data` read from memory, failing a read past the end like a shrunk
+    /// file
+    fn hash_in_memory(hash: ChunkedHash, data: &[u8], ranges: &[LocalRange]) -> Vec<Blake3Hex> {
+        hash.hash_ranges(
+            ranges,
+            |buf, at| {
+                let at = usize::try_from(at).unwrap();
+                let Some(bytes) = data.get(at..at + buf.len()) else {
+                    bail!("read past the end");
+                };
+                buf.copy_from_slice(bytes);
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn expected(data: &[u8], ranges: &[LocalRange]) -> Vec<Blake3Hex> {
+        ranges
+            .iter()
+            .map(|r| {
+                let start = r.offset as usize;
+                Blake3Hex::from_bytes(
+                    *blake3::hash(&data[start..start + r.len as usize]).as_bytes(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chunked_hashes_equal_blake3_hash_of_each_range() {
+        let chunk = 1024u64;
+        let data = bytes(40 * 1024 + 700);
+        let total = data.len() as u64;
+        let cases: Vec<(&str, Vec<LocalRange>)> = vec![
+            ("empty input", vec![range(0, 0)]),
+            ("single partial chunk", vec![range(0, 700)]),
+            ("exactly one chunk", vec![range(0, chunk)]),
+            ("one chunk and one byte", vec![range(0, chunk + 1)]),
+            ("whole input with an uneven tail", vec![range(0, total)]),
+            ("whole input of whole chunks", vec![range(0, 32 * chunk)]),
+            (
+                "non-zero aligned offset",
+                vec![range(8 * chunk, 13 * chunk + 5)],
+            ),
+            (
+                "non-zero misaligned offset",
+                vec![range(777, 9 * chunk + 3)],
+            ),
+            (
+                // a split file: the whole-file range and its contiguous split ranges, which
+                // share reads at their aligned offsets
+                "split file",
+                vec![
+                    range(0, total),
+                    range(0, 16 * chunk),
+                    range(16 * chunk, 16 * chunk),
+                    range(32 * chunk, total - 32 * chunk),
+                ],
+            ),
+            (
+                "empty range inside a split file",
+                vec![range(0, total), range(4 * chunk, 0), range(5 * chunk, 1)],
+            ),
+        ];
+        for (name, ranges) in cases {
+            for readers in [1, 3, 16] {
+                assert_eq!(
+                    hash_in_memory(chunked(chunk, readers), &data, &ranges),
+                    expected(&data, &ranges),
+                    "{name} with {readers} readers"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_large_enough_for_rayon_hash_to_blake3_hash() {
+        // 256 KiB chunks go through `update_rayon`, at a subtree offset and as a lone root
+        let chunk = 256 << 10;
+        let data = bytes(5 * chunk as usize + 12_345);
+        let total = data.len() as u64;
+        let ranges = [
+            range(0, total),
+            range(0, chunk),
+            range(chunk, 2 * chunk),
+            range(3 * chunk, total - 3 * chunk),
+        ];
+        assert_eq!(
+            hash_in_memory(chunked(chunk, 4), &data, &ranges),
+            expected(&data, &ranges)
+        );
+    }
+
+    #[test]
+    fn aligned_split_ranges_share_the_whole_files_reads() {
+        let hash = chunked(1024, 4);
+        let ranges = [
+            range(0, 10 * 1024 + 9),
+            range(0, 4 * 1024),
+            range(4 * 1024, 6 * 1024 + 9),
+        ];
+        let trees: Vec<PartTree> = ranges
+            .iter()
+            .map(|r| PartTree::new(r.len, 1024).unwrap())
+            .collect();
+        let reads = hash.plan_reads(&ranges, &trees);
+        // 11 chunks of the file, each read once for both of its ranges
+        assert_eq!(reads.len(), 11);
+        assert!(reads.iter().all(|read| read.targets.len() == 2));
+        assert_eq!(reads.last().unwrap().len, 9);
+    }
+
+    #[test]
+    fn a_short_input_fails_and_a_stop_returns_none() {
+        let data = bytes(8 * 1024);
+        let hash = chunked(1024, 4);
+        let short = hash.hash_ranges(
+            &[range(0, 9 * 1024)],
+            |buf, at| {
+                let at = usize::try_from(at).unwrap();
+                let Some(bytes) = data.get(at..at + buf.len()) else {
+                    bail!("read past the end");
+                };
+                buf.copy_from_slice(bytes);
+                Ok(())
+            },
+            || false,
+        );
+        assert!(format!("{:#}", short.unwrap_err()).contains("past the end"));
+
+        // stop after a few chunks: the readers finish the chunk in hand and return nothing
+        let reads = AtomicUsize::new(0);
+        let stopped = hash
+            .hash_ranges(
+                &[range(0, 8 * 1024)],
+                |buf, _| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    buf.fill(0);
+                    Ok(())
+                },
+                || reads.load(Ordering::Relaxed) >= 2,
+            )
+            .unwrap();
+        assert!(stopped.is_none());
+        assert!(reads.load(Ordering::Relaxed) < 8);
     }
 }
