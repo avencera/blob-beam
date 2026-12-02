@@ -6,10 +6,15 @@
 //! connection tries the addresses of one answer in order, so connections opened close together
 //! land on the same few front ends. The pool keeps the distinct addresses of a host's recent
 //! answers (up to [`DnsPoolConfig::max_addrs`]), looks the host up again when its answer
-//! expires, starts each new connection one address further round the pool, and skips an
-//! address that answered `5xx` or stalled a body for [`DnsPoolConfig::cooldown`]. Connections
-//! already open stay where they are; [`crate::TransportConfig::max_connection_age`] moves a
-//! long-lived transport onto fresh connections
+//! expires, starts each new connection one address further round the pool, and puts an
+//! address that answered `5xx` or stalled a body last for [`DnsPoolConfig::cooldown`]. Connections
+//! already open stay where they are, including one whose peer answered `5xx` (S3's `503
+//! SlowDown` throttles a key prefix, not a front end, so dropping the connection would only
+//! add handshakes); [`crate::TransportConfig::max_connection_age`] moves a long-lived transport
+//! onto fresh connections
+//!
+//! The pool rotates the addresses reqwest connects to directly: through an HTTP proxy, that is
+//! the proxy host's addresses
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -20,8 +25,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures::future::join_all;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
 /// The shortest time an answer is used before the host is looked up again, whatever its TTL
@@ -31,6 +37,16 @@ pub const MIN_REFRESH: Duration = Duration::from_secs(1);
 /// rotation picked and the rest are fallbacks should it refuse. Kept short because the connect
 /// timeout is split evenly across the addresses of a family
 const ATTEMPT_ADDRS: usize = 3;
+
+/// The longest one round of lookups runs
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How much longer a round of lookups waits for the rest once one has answered
+const LOOKUP_GRACE: Duration = Duration::from_millis(250);
+
+/// Hosts the pool keeps at most; past it, hosts unused for the retain time leave, then the
+/// least recently used
+const MAX_HOSTS: usize = 256;
 
 /// The future a [`HostLookup`] returns
 pub type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Answer>> + Send>>;
@@ -88,11 +104,14 @@ pub struct DnsPoolConfig {
     /// address seen longest ago leaves
     pub max_addrs: NonZeroUsize,
     /// The longest an answer is used before the host is looked up again (an answer's TTL can
-    /// shorten it, never below [`MIN_REFRESH`]); lookups happen only when a connection opens
+    /// shorten it, never below [`MIN_REFRESH`]); the lookup starts when a connection opens
+    /// after that and runs in the background while connections use the pool
     pub refresh: Duration,
-    /// How long an address missing from every answer since stays in the pool
+    /// How long an address missing from every answer since stays in the pool, and how long an
+    /// unused host stays once the pool holds 256 hosts
     pub retain: Duration,
-    /// How long new connections skip an address after it answered `5xx` or stalled a body
+    /// How long an address goes last in new connections' attempts to a host after it answered
+    /// that host `5xx` or stalled a body
     pub cooldown: Duration,
     /// Lookups per refresh, run together and merged: a resolver that answers each query with
     /// a different subset of the host's addresses fills the pool faster, and one that answers
@@ -169,86 +188,138 @@ impl AddrPool {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Skips `addr` for new connections for the cooldown, in every host listing it
-    pub(crate) fn penalize(&self, addr: SocketAddr) {
+    /// Puts `addr` last in new connections to `host` for the cooldown
+    ///
+    /// Only `host`'s pool changes: hosts sharing front ends (virtual-hosted buckets) answer
+    /// for their own requests, and through a proxy `addr` is the proxy's, which no target
+    /// host's pool holds
+    pub(crate) fn penalize(&self, host: &str, addr: SocketAddr) {
         let until = Instant::now() + self.inner.config.cooldown;
-        for host in self.hosts().values_mut() {
-            host.penalize(addr, until);
+        if let Some(addrs) = self.hosts().get_mut(host) {
+            addrs.penalize(addr, until);
         }
     }
 
-    /// The addresses the next connection to `host` tries, looking the host up first when it
-    /// has no addresses yet or its answer expired
+    /// The addresses the next connection to `host` tries
     ///
-    /// One connection at a time looks a host up: the first connections to a new host wait
-    /// for its answer, and once a host has addresses the others use them while one refreshes
+    /// A host with addresses answers at once; when its answer has expired, one background task
+    /// looks it up again meanwhile, so a slow resolver never holds up a connection that has
+    /// addresses to use. The first connections to a new host wait for one round of lookups,
+    /// and when that round fails they all get its error rather than each running another
     async fn addrs_for(&self, host: String) -> io::Result<Vec<SocketAddr>> {
-        let next = {
+        let gate = {
             let mut hosts = self.hosts();
             let now = Instant::now();
-            let addrs = hosts
-                .entry(host.clone())
-                .or_insert_with(|| HostAddrs::new(now));
-            if addrs.entries.is_empty() {
-                Next::Wait(addrs.gate.clone())
-            } else if now < addrs.refresh_at {
-                Next::Pick(addrs.pick(now))
-            } else {
-                match addrs.gate.clone().try_lock_owned() {
-                    Ok(gate) => Next::Refresh(gate),
-                    Err(_) => Next::Pick(addrs.pick(now)),
-                }
-            }
-        };
-        // held until the answer is merged, and released if this connection is dropped first
-        let _gate = match next {
-            Next::Pick(addrs) => return Ok(addrs),
-            Next::Refresh(gate) => gate,
-            Next::Wait(gate) => {
-                let gate = gate.lock_owned().await;
-                let mut hosts = self.hosts();
-                // the connection that held the gate before may have filled the pool
-                if let Some(addrs) = hosts.get_mut(&host)
-                    && !addrs.entries.is_empty()
+            let addrs = self.host_entry(&mut hosts, &host, now);
+            addrs.last_used = now;
+            if !addrs.entries.is_empty() {
+                if now >= addrs.refresh_at
+                    && let Ok(gate) = addrs.gate.clone().try_lock_owned()
                 {
+                    let pool = self.clone();
+                    let host = host.clone();
+                    tokio::spawn(async move {
+                        let _gate = gate;
+                        let _ = pool.refresh(&host).await;
+                    });
+                }
+                return Ok(addrs.pick(now));
+            }
+            (addrs.gate.clone(), addrs.rounds)
+        };
+        let (gate, rounds_before) = gate;
+        // held through the lookup, and released if this connection is dropped first
+        let _gate = gate.lock_owned().await;
+        {
+            let mut hosts = self.hosts();
+            if let Some(addrs) = hosts.get_mut(&host) {
+                if !addrs.entries.is_empty() {
                     return Ok(addrs.pick(Instant::now()));
                 }
-                gate
+                // a round ended while this connection waited and found nothing
+                if let Some(failure) = &addrs.failure
+                    && addrs.rounds > rounds_before
+                {
+                    return Err(failure.error());
+                }
             }
-        };
-        let answer = self.look_up(&host).await;
+        }
+        self.refresh(&host).await?;
         let mut hosts = self.hosts();
         let now = Instant::now();
-        let addrs = hosts
-            .entry(host.clone())
-            .or_insert_with(|| HostAddrs::new(now));
+        Ok(self.host_entry(&mut hosts, &host, now).pick(now))
+    }
+
+    /// `host`'s entry, added if missing; adding one to a full map first drops hosts unused for
+    /// the retain time, then the least recently used
+    fn host_entry<'a>(
+        &self,
+        hosts: &'a mut HashMap<String, HostAddrs>,
+        host: &str,
+        now: Instant,
+    ) -> &'a mut HostAddrs {
+        if !hosts.contains_key(host) && hosts.len() >= MAX_HOSTS {
+            let retain = self.inner.config.retain;
+            hosts.retain(|_, addrs| now.duration_since(addrs.last_used) <= retain);
+            if hosts.len() >= MAX_HOSTS
+                && let Some(idle) = hosts
+                    .iter()
+                    .min_by_key(|(_, addrs)| addrs.last_used)
+                    .map(|(name, _)| name.clone())
+            {
+                hosts.remove(&idle);
+            }
+        }
+        hosts
+            .entry(host.to_string())
+            .or_insert_with(|| HostAddrs::new(now))
+    }
+
+    /// Looks `host` up and merges the answer, or records the failure; a failed lookup keeps
+    /// the addresses already pooled and tries again after [`MIN_REFRESH`]
+    async fn refresh(&self, host: &str) -> io::Result<()> {
+        let answer = self.look_up(host).await;
+        let mut hosts = self.hosts();
+        let now = Instant::now();
+        let addrs = self.host_entry(&mut hosts, host, now);
+        addrs.rounds += 1;
         match answer {
             Ok(answer) => {
                 addrs.merge(&answer, now, &self.inner.config);
-                Ok(addrs.pick(now))
+                addrs.failure = None;
+                Ok(())
             }
-            // a failed lookup keeps the addresses that worked until one succeeds
-            Err(_) if !addrs.entries.is_empty() => {
+            Err(error) => {
                 addrs.refresh_at = now + MIN_REFRESH;
-                Ok(addrs.pick(now))
+                addrs.failure = Some(Failure {
+                    kind: error.kind(),
+                    message: error.to_string(),
+                });
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
-    /// Runs [`DnsPoolConfig::lookups`] lookups of `host` together and joins their answers: the
-    /// addresses in order with the first answer's leading, and the shortest TTL; fails only
-    /// when no lookup found an address
+    /// Runs [`DnsPoolConfig::lookups`] lookups of `host` together and joins their answers in
+    /// the order they arrive, with the shortest TTL. Once one answer has addresses, the rest
+    /// get [`LOOKUP_GRACE`] more; the round ends after [`LOOKUP_TIMEOUT`] whatever is left, and
+    /// fails only when no answer had an address
     async fn look_up(&self, host: &str) -> io::Result<Answer> {
-        let lookups = (0..self.inner.config.lookups.get()).map(|_| self.inner.lookup.lookup(host));
+        let mut pending: FuturesUnordered<LookupFuture> = (0..self.inner.config.lookups.get())
+            .map(|_| self.inner.lookup.lookup(host))
+            .collect();
+        let mut deadline = Instant::now() + LOOKUP_TIMEOUT;
         let mut joined = Answer {
             addrs: Vec::new(),
             ttl: None,
         };
         let mut failure = None;
-        for answer in join_all(lookups).await {
+        while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, pending.next()).await {
             match answer {
                 Ok(answer) if !answer.addrs.is_empty() => {
+                    if joined.addrs.is_empty() {
+                        deadline = deadline.min(Instant::now() + LOOKUP_GRACE);
+                    }
                     joined.addrs.extend(answer.addrs);
                     joined.ttl = match (joined.ttl, answer.ttl) {
                         (Some(a), Some(b)) => Some(a.min(b)),
@@ -260,20 +331,28 @@ impl AddrPool {
             }
         }
         if joined.addrs.is_empty() {
-            return Err(failure.unwrap_or_else(|| no_addresses(host)));
+            return Err(failure.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("looking up {host} took over {LOOKUP_TIMEOUT:?}"),
+                )
+            }));
         }
         Ok(joined)
     }
 }
 
-/// What a connection does next for a host's addresses
-enum Next {
-    /// Use these
-    Pick(Vec<SocketAddr>),
-    /// Refresh the host's addresses holding its gate
-    Refresh(OwnedMutexGuard<()>),
-    /// Wait for the gate, since the host has no addresses yet
-    Wait(Arc<AsyncMutex<()>>),
+/// A host's latest failed lookup, handed to the connections that waited on it
+#[derive(Debug)]
+struct Failure {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl Failure {
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, self.message.clone())
+    }
 }
 
 impl reqwest::dns::Resolve for AddrPool {
@@ -299,7 +378,11 @@ struct HostAddrs {
     /// selection does when IPv6 is preferred
     prefer_v6: bool,
     refresh_at: Instant,
-    /// Held by the one connection looking the host up
+    last_used: Instant,
+    /// Rounds of lookups ended, so a waiting connection can tell one ended meanwhile
+    rounds: u64,
+    failure: Option<Failure>,
+    /// Held by the one task looking the host up
     gate: Arc<AsyncMutex<()>>,
 }
 
@@ -312,6 +395,12 @@ struct Entry {
     cooling_until: Option<Instant>,
 }
 
+impl Entry {
+    fn live(&self, now: Instant) -> bool {
+        self.cooling_until.is_none_or(|until| until <= now)
+    }
+}
+
 impl HostAddrs {
     fn new(now: Instant) -> Self {
         Self {
@@ -320,6 +409,9 @@ impl HostAddrs {
             answers: 0,
             prefer_v6: false,
             refresh_at: now,
+            last_used: now,
+            rounds: 0,
+            failure: None,
             gate: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -377,43 +469,69 @@ impl HostAddrs {
         }
     }
 
-    /// The addresses for the next connection: up to [`ATTEMPT_ADDRS`] of the preferred family
-    /// starting at the rotation's next one, then up to as many of the other family, skipping
-    /// cooling addresses unless every one is cooling
+    /// The addresses for the next connection: the leading family's, then the other's (a
+    /// family with a usable address leads, the latest answer's first family when both have
+    /// one); see [`HostAddrs::family`] for the addresses of each
     fn pick(&mut self, now: Instant) -> Vec<SocketAddr> {
-        let live = |entry: &&Entry| entry.cooling_until.is_none_or(|until| until <= now);
-        let all_cooling = !self.entries.iter().any(|entry| live(&entry));
-        let usable = |entry: &&Entry| all_cooling || live(entry);
-        let (v6, v4): (Vec<SocketAddr>, Vec<SocketAddr>) = self
-            .entries
-            .iter()
-            .filter(usable)
-            .map(|entry| entry.addr)
-            .partition(SocketAddr::is_ipv6);
-        let (first, second) = if self.prefer_v6 && !v6.is_empty() || v4.is_empty() {
-            (v6, v4)
-        } else {
-            (v4, v6)
-        };
         let turn = self.cursor;
         self.cursor = self.cursor.wrapping_add(1);
-        let mut picked = rotated(&first, turn);
-        picked.extend(rotated(&second, turn));
-        picked
+        let (v6, v6_live) = self.family(true, turn, now);
+        let (v4, v4_live) = self.family(false, turn, now);
+        let v6_leads = if v6_live == v4_live {
+            self.prefer_v6 && !v6.is_empty() || v4.is_empty()
+        } else {
+            v6_live
+        };
+        if v6_leads {
+            v6.into_iter().chain(v4).collect()
+        } else {
+            v4.into_iter().chain(v6).collect()
+        }
+    }
+
+    /// Up to [`ATTEMPT_ADDRS`] addresses of one family for the connection on `turn`, and
+    /// whether any is usable: the usable ones in ring order from the turn, one of them from
+    /// the latest answer when the rotation picked none (after a failover the pool still holds
+    /// addresses DNS no longer lists, which may be down), then cooling ones as a last resort
+    fn family(&self, v6: bool, turn: usize, now: Instant) -> (Vec<SocketAddr>, bool) {
+        let (live, cooling): (Vec<&Entry>, Vec<&Entry>) = self
+            .entries
+            .iter()
+            .filter(|entry| entry.addr.is_ipv6() == v6)
+            .partition(|entry| entry.live(now));
+        let mut picked = rotated(&live, turn);
+        let latest = |entry: &&Entry| entry.seen_in == self.answers;
+        if !picked.iter().any(latest) {
+            let current: Vec<&Entry> = live.iter().copied().filter(latest).collect();
+            if let Some(fresh) = rotated(&current, turn).first() {
+                if picked.len() == ATTEMPT_ADDRS {
+                    picked.pop();
+                }
+                picked.push(fresh);
+            }
+        }
+        for entry in cooling {
+            if picked.len() == ATTEMPT_ADDRS {
+                break;
+            }
+            picked.push(entry);
+        }
+        let addrs = picked.into_iter().map(|entry| entry.addr).collect();
+        (addrs, !live.is_empty())
     }
 }
 
-/// Up to [`ATTEMPT_ADDRS`] of `addrs` in ring order from `turn`
-fn rotated(addrs: &[SocketAddr], turn: usize) -> Vec<SocketAddr> {
-    if addrs.is_empty() {
+/// Up to [`ATTEMPT_ADDRS`] of `items` in ring order from `turn`
+fn rotated<T: Copy>(items: &[T], turn: usize) -> Vec<T> {
+    if items.is_empty() {
         return Vec::new();
     }
-    let start = turn % addrs.len();
-    addrs
+    let start = turn % items.len();
+    items
         .iter()
         .cycle()
         .skip(start)
-        .take(addrs.len().min(ATTEMPT_ADDRS))
+        .take(items.len().min(ATTEMPT_ADDRS))
         .copied()
         .collect()
 }
@@ -423,6 +541,9 @@ mod tests {
     use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::FutureExt;
+    use futures::future::join_all;
 
     use super::*;
 
@@ -572,7 +693,8 @@ mod tests {
         seen.set_port(443);
         addrs.penalize(seen, now + Duration::from_secs(30));
         assert_eq!(heads(&mut addrs, now, 4), [v4(1), v4(3), v4(1), v4(3)]);
-        assert!(!addrs.pick(now).contains(&v4(2)));
+        // it stays as the last resort of each attempt
+        assert_eq!(addrs.pick(now), [v4(1), v4(3), v4(2)]);
         let later = now + Duration::from_secs(30);
         assert!(heads(&mut addrs, later, 3).contains(&v4(2)));
     }
@@ -591,8 +713,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_pool_looks_up_once_per_answer_and_serves_stale_addresses_when_a_refresh_fails() {
+    /// Lets spawned refreshes run up to their next wait
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_answers_refresh_in_the_background_and_a_failed_refresh_keeps_the_pool() {
         let lookup = Arc::new(Scripted {
             answers: Mutex::new(VecDeque::from([
                 Ok(answer(&[v4(1), v4(2)], Some(Duration::ZERO))),
@@ -607,15 +736,20 @@ mod tests {
         assert_eq!(pool.addrs_for(host()).await.unwrap(), [v4(2), v4(1)]);
         assert_eq!(lookup.lookups.load(Ordering::SeqCst), 1);
 
-        // the answer is due after MIN_REFRESH; the failed refresh keeps the pool
+        // the answer is due after MIN_REFRESH: the connection gets the pool at once and the
+        // failed refresh behind it keeps the pool
         tokio::time::sleep(MIN_REFRESH).await;
         assert_eq!(pool.addrs_for(host()).await.unwrap(), [v4(1), v4(2)]);
+        settle().await;
         assert_eq!(lookup.lookups.load(Ordering::SeqCst), 2);
-        assert!(pool.hosts()[&host()].gate.try_lock().is_ok());
+        assert_eq!(pool.addrs_for(host()).await.unwrap(), [v4(2), v4(1)]);
+        assert_eq!(lookup.lookups.load(Ordering::SeqCst), 2);
 
         tokio::time::sleep(MIN_REFRESH).await;
-        let refreshed = pool.addrs_for(host()).await.unwrap();
+        pool.addrs_for(host()).await.unwrap();
+        settle().await;
         assert_eq!(lookup.lookups.load(Ordering::SeqCst), 3);
+        let refreshed = pool.addrs_for(host()).await.unwrap();
         assert_eq!(refreshed.len(), 3);
         assert!(refreshed.contains(&v4(3)));
 
@@ -631,39 +765,173 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
-    #[tokio::test]
-    async fn a_refresh_dropped_mid_lookup_lets_the_next_connection_refresh() {
-        /// Answers the first lookup, then never answers
-        struct Hangs(AtomicUsize);
-        impl HostLookup for Hangs {
-            fn lookup(&self, _host: &str) -> LookupFuture {
-                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Box::pin(async { Ok(answer(&[v4(1)], Some(Duration::ZERO))) })
-                } else {
-                    Box::pin(std::future::pending())
-                }
+    /// Answers the first lookup, then never answers
+    struct Hangs(AtomicUsize);
+
+    impl HostLookup for Hangs {
+        fn lookup(&self, _host: &str) -> LookupFuture {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::pin(async { Ok(answer(&[v4(1)], Some(Duration::ZERO))) })
+            } else {
+                Box::pin(std::future::pending())
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_refresh_never_holds_up_connections_and_ends_at_the_lookup_timeout() {
         let lookup = Arc::new(Hangs(AtomicUsize::new(0)));
         let pool = AddrPool::new(lookup.clone(), one_lookup());
         let host = || "bucket.example".to_string();
         pool.addrs_for(host()).await.unwrap();
         tokio::time::sleep(MIN_REFRESH).await;
-        let refresh = pool.addrs_for(host());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), refresh)
-                .await
-                .is_err()
-        );
-        assert!(pool.hosts()[&host()].gate.try_lock().is_ok());
-        // the next connection claims the refresh again instead of waiting on a flag left set
-        let again = pool.addrs_for(host());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), again)
-                .await
-                .is_err()
-        );
+        for _ in 0..5 {
+            let addrs = pool.addrs_for(host()).now_or_never();
+            assert_eq!(addrs.unwrap().unwrap(), [v4(1)]);
+            settle().await;
+        }
+        // one refresh runs for all of them
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(LOOKUP_TIMEOUT).await;
+        settle().await;
+        let failure = pool.hosts()[&host()]
+            .failure
+            .as_ref()
+            .map(|failure| failure.kind);
+        assert_eq!(failure, Some(io::ErrorKind::TimedOut));
+        tokio::time::sleep(MIN_REFRESH).await;
+        assert_eq!(pool.addrs_for(host()).await.unwrap(), [v4(1)]);
+        settle().await;
         assert_eq!(lookup.0.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_waiting_on_a_failed_first_lookup_share_its_error() {
+        struct Down(AtomicUsize);
+        impl HostLookup for Down {
+            fn lookup(&self, _host: &str) -> LookupFuture {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(io::Error::new(io::ErrorKind::NotFound, "no such host"))
+                })
+            }
+        }
+        let lookup = Arc::new(Down(AtomicUsize::new(0)));
+        let pool = AddrPool::new(lookup.clone(), one_lookup());
+        let results = join_all((0..6).map(|_| pool.addrs_for("gone.example".to_string()))).await;
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 1);
+        // a later connection tries again
+        assert!(pool.addrs_for("gone.example".to_string()).await.is_err());
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_round_keeps_the_answers_that_arrive_within_the_grace() {
+        struct Staggered(AtomicUsize);
+        impl HostLookup for Staggered {
+            fn lookup(&self, _host: &str) -> LookupFuture {
+                let (delay, addr) = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => (Duration::ZERO, v4(1)),
+                    1 => (LOOKUP_GRACE / 2, v4(2)),
+                    2 => (LOOKUP_GRACE * 2, v4(3)),
+                    _ => return Box::pin(std::future::pending()),
+                };
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(answer(&[addr], None))
+                })
+            }
+        }
+        let pool = AddrPool::new(
+            Arc::new(Staggered(AtomicUsize::new(0))),
+            DnsPoolConfig::default(),
+        );
+        let started = Instant::now();
+        let addrs = pool.addrs_for("bucket.example".to_string()).await.unwrap();
+        assert_eq!(addrs, [v4(1), v4(2)]);
+        assert_eq!(started.elapsed(), LOOKUP_GRACE);
+    }
+
+    #[test]
+    fn every_attempt_keeps_an_address_from_the_latest_answer() {
+        let now = Instant::now();
+        let mut addrs = HostAddrs::new(now);
+        addrs.merge(
+            &answer(&[v4(1), v4(2), v4(3), v4(4)], None),
+            now,
+            &config(32),
+        );
+        // DNS moved the host to one new address; the old four stay pooled for the retain time
+        addrs.merge(&answer(&[v4(5)], None), now, &config(32));
+        for _ in 0..10 {
+            let picked = addrs.pick(now);
+            assert_eq!(picked.len(), 3);
+            assert!(picked.contains(&v4(5)), "{picked:?}");
+        }
+    }
+
+    #[test]
+    fn a_family_whose_only_address_is_cooling_goes_after_a_usable_family_and_stays_in() {
+        let now = Instant::now();
+        let mut addrs = HostAddrs::new(now);
+        addrs.merge(&answer(&[v4(1), v6(1)], None), now, &config(32));
+        assert_eq!(addrs.pick(now), [v4(1), v6(1)]);
+        addrs.penalize(v4(1), now + Duration::from_secs(30));
+        assert_eq!(addrs.pick(now), [v6(1), v4(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_penalty_applies_to_the_host_that_answered_only() {
+        let pool = AddrPool::new(
+            Arc::new(Rotating {
+                sets: vec![vec![v4(1), v4(2)]],
+                delay: Duration::ZERO,
+                lookups: AtomicUsize::new(0),
+            }),
+            one_lookup(),
+        );
+        pool.addrs_for("a.example".to_string()).await.unwrap();
+        pool.addrs_for("b.example".to_string()).await.unwrap();
+        pool.penalize("a.example", v4(1));
+        let now = Instant::now();
+        let hosts = pool.hosts();
+        let live = |host: &str| -> Vec<bool> {
+            hosts[host]
+                .entries
+                .iter()
+                .map(|entry| entry.live(now))
+                .collect()
+        };
+        assert_eq!(live("a.example"), [false, true]);
+        assert_eq!(live("b.example"), [true, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_host_map_drops_hosts_unused_for_the_retain_time() {
+        let pool = AddrPool::new(
+            Arc::new(Rotating {
+                sets: vec![vec![v4(1)]],
+                delay: Duration::ZERO,
+                lookups: AtomicUsize::new(0),
+            }),
+            one_lookup(),
+        );
+        for index in 0..MAX_HOSTS {
+            pool.addrs_for(format!("host-{index}.example"))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(DnsPoolConfig::default().retain).await;
+        pool.addrs_for("host-0.example".to_string()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        pool.addrs_for("new.example".to_string()).await.unwrap();
+        let mut kept: Vec<String> = pool.hosts().keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["host-0.example", "new.example"]);
     }
 
     /// Answers each lookup with the next of `sets`, after `delay`

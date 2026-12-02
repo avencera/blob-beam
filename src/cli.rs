@@ -94,12 +94,12 @@ struct EngineArgs {
     /// refreshed as answers expire, instead of the system resolver's first answer
     #[arg(long, global = true)]
     dns_pool: bool,
-    /// The most addresses the DNS pool keeps per host
-    #[arg(long, global = true, default_value = "32", requires = "dns_pool")]
-    dns_pool_size: NonZeroUsize,
-    /// How often the DNS pool looks a host up again (e.g. 10s)
-    #[arg(long, global = true, default_value = "10s", requires = "dns_pool")]
-    dns_refresh: DurationArg,
+    /// The most addresses the DNS pool keeps per host (needs --dns-pool) [default: 32]
+    #[arg(long, global = true)]
+    dns_pool_size: Option<NonZeroUsize>,
+    /// How often the DNS pool looks a host up again, e.g. 10s (needs --dns-pool) [default: 10s]
+    #[arg(long, global = true)]
+    dns_refresh: Option<DurationArg>,
     /// Replace every connection once the pool is this old (e.g. 5m), so long runs move onto
     /// fresh connections and addresses [default: keep connections]
     #[arg(long, global = true)]
@@ -631,6 +631,25 @@ impl S3Args {
 }
 
 impl EngineArgs {
+    /// The DNS mode; checked here rather than with clap's `requires`, which misses a global
+    /// flag given on the other side of the subcommand
+    fn dns_mode(&self) -> Result<DnsMode> {
+        if !self.dns_pool {
+            if self.dns_pool_size.is_some() || self.dns_refresh.is_some() {
+                bail!("--dns-pool-size and --dns-refresh need --dns-pool");
+            }
+            return Ok(DnsMode::System);
+        }
+        let defaults = DnsPoolConfig::default();
+        Ok(DnsMode::Pool(DnsPoolConfig {
+            max_addrs: self.dns_pool_size.unwrap_or(defaults.max_addrs),
+            refresh: self
+                .dns_refresh
+                .map_or(defaults.refresh, |refresh| refresh.0),
+            ..defaults
+        }))
+    }
+
     fn transport(&self) -> Result<Transport> {
         let connections = self.connections.unwrap_or_else(|| {
             self.concurrency
@@ -640,15 +659,7 @@ impl EngineArgs {
             connections,
             stall_timeout: self.stall_timeout.0,
             http2: self.http2,
-            dns: if self.dns_pool {
-                DnsMode::Pool(DnsPoolConfig {
-                    max_addrs: self.dns_pool_size,
-                    refresh: self.dns_refresh.0,
-                    ..DnsPoolConfig::default()
-                })
-            } else {
-                DnsMode::System
-            },
+            dns: self.dns_mode()?,
             max_connection_age: self.max_connection_age.map(|age| age.0),
         })
     }
@@ -1543,5 +1554,53 @@ mod tests {
         let cli = Cli::try_parse_as("my-fetch", ["my-fetch", "stage-sign", "run-1"]).unwrap();
         assert_eq!(cli.program, "my-fetch");
         assert!(matches!(cli.command, Command::StageSign { .. }));
+    }
+
+    #[test]
+    fn dns_pool_flags_combine_on_either_side_of_the_subcommand() {
+        let dns = |args: &[&str]| {
+            let args = ["blob-beam"].iter().chain(args).copied();
+            Cli::try_parse_as("blob-beam", args)
+                .unwrap()
+                .engine
+                .dns_mode()
+                .map_err(|error| error.to_string())
+        };
+        let pool = |size: usize, refresh: u64| {
+            Ok(DnsMode::Pool(DnsPoolConfig {
+                max_addrs: NonZeroUsize::new(size).unwrap(),
+                refresh: Duration::from_secs(refresh),
+                ..DnsPoolConfig::default()
+            }))
+        };
+        assert_eq!(dns(&["get", "https://h/x", "/tmp/x"]), Ok(DnsMode::System));
+        assert_eq!(
+            dns(&["--dns-pool", "get", "https://h/x", "/tmp/x"]),
+            pool(32, 10)
+        );
+        assert_eq!(
+            dns(&[
+                "--dns-pool",
+                "get",
+                "https://h/x",
+                "/tmp/x",
+                "--dns-pool-size",
+                "3"
+            ]),
+            pool(3, 10)
+        );
+        assert_eq!(
+            dns(&[
+                "--dns-refresh",
+                "5s",
+                "get",
+                "https://h/x",
+                "/tmp/x",
+                "--dns-pool"
+            ]),
+            pool(32, 5)
+        );
+        let refused = dns(&["get", "https://h/x", "/tmp/x", "--dns-refresh", "5s"]).unwrap_err();
+        assert!(refused.contains("need --dns-pool"), "{refused}");
     }
 }

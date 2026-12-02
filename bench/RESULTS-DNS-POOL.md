@@ -8,19 +8,25 @@ three interleaved repeats. Latency is per request, from send to last body byte.
 
 `rotating`: each lookup answers a random 8 of the 16 VIPs in random order (a resolver that does
 not cache). `fixed`: every lookup answers the same first 8 VIPs in the same order (a caching stub
-within the TTL); the throttled VIP is fifth in that list.
+within the TTL); the throttled VIP is fifth in that list. The table is from the pool after
+review fixes; each run's JSON line goes to `_scratch/dns-pool-bench/runs.jsonl`.
 
-| answers  | mode   | MB/s (3 runs)   | p50 ms      | p99 ms          | max ms           | VIPs used |
-|----------|--------|-----------------|-------------|-----------------|------------------|-----------|
-| rotating | system | 924, 748, 943   | 208–257     | 918, 1679, 462  | 2092, 2518, 467  | 14–16     |
-| rotating | pool   | 998, 999, 999   | 207–234     | 258, 289, 299   | 1679–1681        | 14–16     |
-| fixed    | system | 100, 99, 99     | 2683–2684   | 2777, 3037, 3236| 2886–3634        | 1         |
-| fixed    | pool   | 500, 497, 500   | 335–336     | 3354–3356       | 3357–3421        | 8         |
+| answers  | mode   | MB/s (3 runs)   | p50 ms      | p99 ms           | max ms           | VIPs used |
+|----------|--------|-----------------|-------------|------------------|------------------|-----------|
+| rotating | system | 666, 905, 749   | 238–260     | 2511, 463, 3305  | 2524, 922, 3369  | 11–15     |
+| rotating | pool   | 998, 999, 989   | 230–249     | 319, 281, 311    | 1694–2519        | 14–16     |
+| fixed    | system | 99, 100, 100    | 2684        | 3335, 2701, 2700 | 2719–3354        | 1         |
+| fixed    | pool   | 545, 500, 500   | 337–343     | 3306–3352        | 3363–3376        | 8         |
 
-Connections per VIP, throttled VIP first (repeat 1):
+An earlier run of the first version of the pool (before the review fixes: background refresh,
+per-host penalties, the latest-answer slot) gave the same picture: rotating system 748–943 MB/s
+with p99 462–1679 ms against pool 998–999 MB/s with p99 258–299 ms, and fixed system 99–100
+MB/s against pool 497–500 MB/s.
 
-- rotating, system: `[3, 1, 1, 2, 3, 4, 3, 1, 4, 1, 2, 0, 1, 0, 4, 3]`
-- rotating, pool: `[2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2]`
+Connections per VIP, throttled VIP first (repeat 2):
+
+- rotating, system: `[4, 3, 1, 2, 2, 1, 2, 1, 3, 0, 3, 3, 2, 2, 2, 2]`
+- rotating, pool: `[2, 2, 2, 2, 2, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2]`
 - fixed, system: all 33 on the first VIP
 - fixed, pool: `[4, 4, 4, 4, 5, 4, 4, 4, 0, …]`
 
@@ -28,8 +34,8 @@ What it shows:
 
 - With a resolver whose answers change per query, the system order already reaches most VIPs,
   but at random: some get 4 connections (capped by the VIP) while others get none. The pool
-  places 2 per VIP, which kept throughput at 999 MB/s in every run (system: 748–943) and cut
-  p99 latency 1.5–6x. The pool ran 4 lookups per run against 32–33 for the system order.
+  places 2 per VIP, which kept throughput at 989–999 MB/s in every run (system: 666–905) and
+  cut p99 latency 1.6–10x. The pool ran 4 lookups per run against 33 for the system order.
 - With a caching stub, the system order puts every connection on the first address, so one
   VIP's ceiling is the whole transfer's (100 MB/s). The pool spreads over the 8 addresses it
   is given: 5x the throughput, 8x better p50.
