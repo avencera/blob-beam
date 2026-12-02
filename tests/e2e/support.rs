@@ -13,6 +13,10 @@ use blob_beam::types::RedactedUrl;
 
 pub const CHUNK: u64 = 64 * 1024;
 
+/// How long a test waits before calling a run deadlocked: far longer than any healthy run takes
+/// on a heavily loaded machine, so only a run that never ends reaches it
+pub const DEADLOCK_GUARD: Duration = Duration::from_secs(60);
+
 /// Deterministic pseudo-random bytes
 pub fn data(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed
