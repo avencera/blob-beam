@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
-use blob_beam::engine::{FetchEvent, Verification, WriteMode};
+use blob_beam::engine::{DownloadOutcome, FetchEvent, Verification, WriteMode};
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
 use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync};
 use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
@@ -401,11 +401,18 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
     let (size, report) = outcome?;
     // the last bytes land between the last tick and the end
     timeline.push((end_ms, fetcher.bytes_received()));
+    // a file joined in place reports once, counting its parts as its sources
+    let sources: usize = report.files.iter().map(|file| file.sources).sum();
+    let present = report
+        .files
+        .iter()
+        .filter(|file| file.outcome != DownloadOutcome::Downloaded)
+        .count();
     ensure!(
-        report.files.len() == size.objects && report.skipped_parts.is_empty(),
-        "{}: {} of {} objects reported, {} parts skipped; the destination was not fresh",
+        sources == size.objects && present == 0 && report.skipped_parts.is_empty(),
+        "{}: {sources} of {} objects reported, {present} files already present, {} parts \
+         skipped; the destination was not fresh",
         args.label,
-        report.files.len(),
         size.objects,
         report.skipped_parts.len()
     );
