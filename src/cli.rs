@@ -1186,6 +1186,8 @@ impl Cli {
         let cli = self;
         let program = cli.program;
         let engine = &cli.engine;
+        // global flags, so a command that builds no transport must still refuse a bad mix
+        engine.dns_mode()?;
         let started = Instant::now();
         match &cli.command {
             Command::Get {
