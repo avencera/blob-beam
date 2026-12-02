@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use blake3::hazmat::{ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root};
 use blob_beam::checksum::Crc64Nvme;
 use blob_beam::types::ByteSize;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -101,11 +101,48 @@ pub struct GenArgs {
     pub threads: Option<usize>,
 }
 
+/// Which of the tree's files a run uploads
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileSet {
+    /// Every file
+    #[default]
+    All,
+    /// The release's 16 files over 64 MiB (split, large and medium) and none of its small
+    /// files, at any `--scale`
+    Large,
+}
+
+impl FileSet {
+    /// Whether the set holds `file`
+    pub fn includes(self, file: &ExpectedFile) -> bool {
+        match self {
+            Self::All => true,
+            Self::Large => file.large,
+        }
+    }
+}
+
+/// One file of the tree, with what a tool that uploads it as one object must store
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedFile {
+    /// Path relative to the tree's root
+    pub path: String,
+    /// Size in bytes
+    pub size: u64,
+    /// The whole file's CRC-64/NVME, base64 as S3 reports it
+    pub crc64nvme: String,
+    /// One of the release's files over 64 MiB, whatever its size at this `--scale`
+    pub large: bool,
+}
+
 /// One object the tree stages as, with what its metadata must say
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedObject {
     /// Key relative to the staged prefix
     pub key: String,
+    /// The path of the file it stages
+    pub file: String,
     /// Size in bytes
     pub size: u64,
     /// `x-amz-meta-blake3`
@@ -125,8 +162,8 @@ pub struct Manifest {
     pub seed: u64,
     /// The split threshold the objects assume
     pub split_bytes: u64,
-    /// Files written
-    pub files: usize,
+    /// Every file written, by path
+    pub files: Vec<ExpectedFile>,
     /// Bytes written
     pub total_bytes: u64,
     /// Every object, by key
@@ -139,6 +176,35 @@ impl Manifest {
         let text = std::fs::read(path).wrap_err_with(|| format!("reading {}", path.display()))?;
         serde_json::from_slice(&text).wrap_err_with(|| format!("parsing {}", path.display()))
     }
+
+    /// The files in `set`, by path
+    pub fn files_in(&self, set: FileSet) -> BTreeMap<&str, &ExpectedFile> {
+        self.files
+            .iter()
+            .filter(|file| set.includes(file))
+            .map(|file| (file.path.as_str(), file))
+            .collect()
+    }
+
+    /// The staged objects of the files in `set`
+    pub fn objects_in(&self, set: FileSet) -> Result<Vec<&ExpectedObject>> {
+        let files: BTreeMap<&str, &ExpectedFile> =
+            self.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut objects = Vec::new();
+        for object in &self.objects {
+            let Some(file) = files.get(object.file.as_str()) else {
+                bail!(
+                    "{} stages {}, which the manifest does not list",
+                    object.key,
+                    object.file
+                );
+            };
+            if set.includes(file) {
+                objects.push(object);
+            }
+        }
+        Ok(objects)
+    }
 }
 
 /// One file to write
@@ -147,6 +213,7 @@ struct FileSpec {
     rel: String,
     size: u64,
     seed: u64,
+    large: bool,
 }
 
 fn splitmix(mut x: u64) -> u64 {
@@ -189,6 +256,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
             rel: rel.to_string(),
             size: scaled(size),
             seed: name_seed(seed, rel),
+            large: true,
         })
         .collect();
     let tail = SMALL_TAIL.len().min(small_files);
@@ -197,6 +265,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
         files.push(FileSpec {
             size: scaled(size),
             seed: name_seed(seed, &rel),
+            large: false,
             rel,
         });
     }
@@ -212,6 +281,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
         files.push(FileSpec {
             size: (a + (b - a) * frac).round() as u64,
             seed: name_seed(seed, &rel),
+            large: false,
             rel,
         });
     }
@@ -435,6 +505,7 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
     );
 
     let mut objects = Vec::new();
+    let mut files = Vec::with_capacity(specs.len());
     for (spec, hashes) in specs.iter().zip(hashes) {
         let hashes: Vec<BlockHash> = hashes.into_inner().expect("lock").into_values().collect();
         let whole = root_of(
@@ -447,15 +518,7 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
         for (key, offset, len) in parts {
             let first = (offset / block) as usize;
             let blocks = &hashes[first..first + len.div_ceil(block).max(1) as usize];
-            let crc = blocks
-                .iter()
-                .enumerate()
-                .map(|(index, hash)| {
-                    let start = offset + index as u64 * block;
-                    (hash.crc, (offset + len - start).min(block))
-                })
-                .reduce(|(acc, _), (crc, len)| (acc.combine(crc, len), len))
-                .map_or_else(|| Crc64Nvme::of(&[]), |(crc, _)| crc);
+            let crc = crc_of(blocks, len, block);
             let object = root_of(
                 &blocks.iter().map(|hash| hash.object).collect::<Vec<_>>(),
                 len,
@@ -464,6 +527,7 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
             let split_part = count > 1;
             objects.push(ExpectedObject {
                 key,
+                file: spec.rel.clone(),
                 size: len,
                 blake3: hex(&object),
                 crc64nvme: crc.to_base64(),
@@ -471,12 +535,19 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
                 whole_parts: split_part.then_some(count),
             });
         }
+        files.push(ExpectedFile {
+            path: spec.rel.clone(),
+            size: spec.size,
+            crc64nvme: crc_of(&hashes, spec.size, block).to_base64(),
+            large: spec.large,
+        });
     }
     objects.sort_by(|a, b| a.key.cmp(&b.key));
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     let manifest = Manifest {
         seed: args.seed,
         split_bytes: split,
-        files: specs.len(),
+        files,
         total_bytes,
         objects,
     };
@@ -485,6 +556,86 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
     serde_json::to_writer(&mut out, &manifest)?;
     out.flush()?;
     Ok(manifest)
+}
+
+/// `link` arguments
+#[derive(Args, Debug)]
+pub struct LinkArgs {
+    /// The manifest `gen` wrote
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// The tree `gen` wrote
+    #[arg(long)]
+    pub root: PathBuf,
+    /// The files to link
+    #[arg(long, value_enum)]
+    pub files: FileSet,
+    /// Directory the links go into, at the same relative paths (created; must be empty or
+    /// missing)
+    #[arg(long)]
+    pub out: PathBuf,
+}
+
+/// What `link` made
+#[derive(Debug, Serialize)]
+pub struct LinkReport {
+    /// The set linked
+    pub files: FileSet,
+    /// Files linked
+    pub count: usize,
+    /// Their bytes
+    pub bytes: u64,
+}
+
+/// Hard-links the files of a set into another directory, so a tool that uploads a whole
+/// directory uploads only that set, from the same inodes and so the same page cache
+pub fn link(args: &LinkArgs) -> Result<LinkReport> {
+    let manifest = Manifest::load(&args.manifest)?;
+    if args.out.exists() && std::fs::read_dir(&args.out)?.next().is_some() {
+        bail!("{} is not empty", args.out.display());
+    }
+    let files = manifest.files_in(args.files);
+    ensure!(
+        !files.is_empty(),
+        "the manifest has no {:?} files",
+        args.files
+    );
+    let mut bytes = 0;
+    for (path, file) in &files {
+        let source = args.root.join(path);
+        let size = std::fs::metadata(&source)
+            .wrap_err_with(|| format!("reading {}", source.display()))?
+            .len();
+        ensure!(
+            size == file.size,
+            "{} holds {size} bytes, the manifest says {}",
+            source.display(),
+            file.size
+        );
+        let dest = args.out.join(path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .wrap_err_with(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::hard_link(&source, &dest)
+            .wrap_err_with(|| format!("linking {} to {}", dest.display(), source.display()))?;
+        bytes += size;
+    }
+    Ok(LinkReport {
+        files: args.files,
+        count: files.len(),
+        bytes,
+    })
+}
+
+/// The CRC of `len` bytes made of `blocks` in order, each `block` bytes but the last
+fn crc_of(blocks: &[BlockHash], len: u64, block: u64) -> Crc64Nvme {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, hash)| (hash.crc, (len - index as u64 * block).min(block)))
+        .reduce(|(acc, _), (crc, len)| (acc.combine(crc, len), len))
+        .map_or_else(|| Crc64Nvme::of(&[]), |(crc, _)| crc)
 }
 
 /// Generates, writes and hashes one block of a file
@@ -542,8 +693,9 @@ mod tests {
         buf
     }
 
-    /// The manifest must match an independent hash of the bytes on disk: whole-file BLAKE3,
-    /// each split object's own BLAKE3 and CRC, and a second run must write the same bytes
+    /// The manifest must match an independent hash of the bytes on disk: whole-file BLAKE3 and
+    /// CRC, each split object's own BLAKE3 and CRC, the large set must be the release's files
+    /// over 64 MiB, and a second run must write the same bytes
     #[test]
     fn manifest_matches_the_bytes_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -560,8 +712,26 @@ mod tests {
         };
         let args = gen_args("a");
         let manifest = generate(&args).unwrap();
-        assert_eq!(manifest.files, LARGE_FILES.len() + 40);
+        assert_eq!(manifest.files.len(), LARGE_FILES.len() + 40);
         assert!(manifest.total_bytes > 10 << 20);
+        // at this scale every file is under 64 MiB, so the set comes from the release's names
+        let large: Vec<&str> = manifest.files_in(FileSet::Large).into_keys().collect();
+        let mut release: Vec<&str> = LARGE_FILES.iter().map(|(path, _)| *path).collect();
+        release.sort_unstable();
+        assert_eq!(large, release);
+        let large_objects = manifest.objects_in(FileSet::Large).unwrap();
+        // 13 whole large files and the 3 split files' 2 objects each
+        assert_eq!(large_objects.len(), 13 + 3 * 2);
+        assert!(
+            large_objects
+                .iter()
+                .all(|o| release.contains(&o.file.as_str()))
+        );
+        assert_eq!(
+            manifest.objects_in(FileSet::All).unwrap().len(),
+            manifest.objects.len()
+        );
+        let files = manifest.files_in(FileSet::All);
 
         let mut by_file: BTreeMap<String, Vec<&ExpectedObject>> = BTreeMap::new();
         for object in &manifest.objects {
@@ -571,12 +741,16 @@ mod tests {
                 .map_or(object.key.as_str(), |(file, _)| file);
             by_file.entry(file.to_string()).or_default().push(object);
         }
-        assert_eq!(by_file.len(), manifest.files);
+        assert_eq!(by_file.len(), manifest.files.len());
         let mut split_files = 0;
         for (file, objects) in &by_file {
             let path = args.root.join(file);
             let bytes = std::fs::read(&path).unwrap();
             let whole = blake3::hash(&bytes).to_hex().to_string();
+            let expected = files[file.as_str()];
+            assert_eq!(expected.size, bytes.len() as u64);
+            assert_eq!(expected.crc64nvme, Crc64Nvme::of(&bytes).to_base64());
+            assert!(objects.iter().all(|object| object.file == *file));
             if objects.len() > 1 {
                 split_files += 1;
                 let mut offset = 0;

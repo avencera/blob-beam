@@ -23,7 +23,11 @@ All notable changes to blob-beam are listed here. The format follows
 - The `s3-bench` example and `bench/`: a real-S3 upload benchmark that writes a tree shaped
   like a 155 GiB staged release, uploads it with blob-beam in spark-pm's staged format (BLAKE3
   metadata) and without BLAKE3 (CRC-64/NVME only), samples every run's connections, and
-  verifies and deletes each run's objects (`bench/README.md`).
+  verifies and deletes each run's objects (`bench/README.md`). `--digests report` hashes
+  BLAKE3 in the upload's own pass and checks it against the manifest. Its P4b plan uploads the
+  16 large files alone for a connection sweep, gates a comparison with the AWS CLI's CRT
+  client and s5cmd on how close blob-beam came to saturating, and checks each run with one
+  listing and a sample of `HeadObject`s.
 - `ReadMode`, `UploadConfig::read_mode`, `PreparedUpload::read_mode` and
   `UploadReport::read_mode`: multipart parts are read around the page cache by default
   (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), falling back to buffered reads where the

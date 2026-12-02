@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# P4 benchmark job for one Spot machine with an NVMe instance store (a homebased pool job of an
-# aws-nvme-* class; bench/README.md): mounts the instance store at /scratch (RAID 0 over
-# several disks), pulls the pinned s3-bench from the run's bin/, writes the release-shaped tree
-# once, then uploads it with blob-beam at several settings, each to its own prefix under the
-# run, each from a cold page cache, verifying and deleting each run's objects before the next.
+# P4 benchmark job for one Spot machine with an NVMe instance store (a homebased pool job;
+# bench/README.md): mounts the instance store at /scratch (RAID 0 over several disks), pulls the
+# pinned s3-bench from the run's bin/, writes the release-shaped tree once and hard-links its 16
+# large files into a second directory, then uploads at several settings, each to its own prefix
+# under the run, each from a cold page cache, verifying and deleting each run's objects before
+# the next.
 # Everything under the run is deleted again on any exit. The results are printed at the end as
 # a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.
 #
@@ -13,37 +14,70 @@
 #   STAGE_BUCKET STAGE_REGION STAGE_PREFIX STAGE_RUN
 #   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 # Optional:
+#   BENCH_PLAN=p4b     the P4b plan instead of BENCH_RUNS or BENCH_SWEEP: large files only, no
+#                      BLAKE3 and 64 MiB parts at each of P4B_CONNS connections (default
+#                      96 192 256), stopping at the first count that gains under 5%; the best
+#                      count with 128 MiB parts; then the gate (`s3-bench steady` on the best
+#                      run: at least 85% of BENCH_NIC_GBPS over its steady phase, or at least
+#                      90% of its connections busy at the phase's 10th percentile); then the
+#                      whole tree at the best setting without BLAKE3, then with report
+#                      BLAKE3 (hashed in the upload's own pass, no extra reads); then, only
+#                      if the gate passed and BENCH_TOOLS is not 0,
+#                      the AWS CLI with its CRT client and s5cmd on the large files
 #   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
 #                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
 #                      N connections, M MiB parts and 8*N*M MiB of buffers (at most half the
 #                      machine's memory), so buffers never limit a run; bb-nob3-cN-pM the same
-#                      without BLAKE3; a -hG suffix sets the BLAKE3 hash-ahead budget to G GiB
-#                      (default 4); a -keep suffix leaves buffered reads in the page cache
-#                      instead of dropping them once each object is uploaded; a -buffered
-#                      suffix reads parts through the page cache instead of around it (blob-beam
-#                      reads parts directly by default); a -perf suffix also records a
-#                      system-wide `perf` profile of the run's middle (installed with apt when
-#                      missing)
+#                      without BLAKE3; bb-rb3-cN-pM with report BLAKE3 (hashed from the part
+#                      buffers, checked locally against the manifest); a -hG suffix sets the
+#                      BLAKE3 hash-ahead budget to G GiB (default 4); a -large suffix uploads
+#                      only the 16 large files; a -keep suffix leaves buffered reads in the
+#                      page cache instead of dropping them once each object is uploaded; a
+#                      -buffered suffix reads parts through the page cache instead of around
+#                      it (blob-beam reads parts directly by default); a -perf suffix also
+#                      records a system-wide `perf` profile of the run's middle (installed
+#                      with apt when missing); aws-crt and s5cmd are the comparison tools on
+#                      the large files
 #   BENCH_SWEEP        connection counts to climb instead of BENCH_RUNS, without BLAKE3 and with
 #                      BENCH_SWEEP_PART MiB parts (default 64): the climb stops at the first
 #                      count that gains under 5% on the one before; then the best count runs
 #                      with each of BENCH_SWEEP_PARTS MiB parts, and with BENCH_SWEEP_PROFILE=1
 #                      once more as a -perf run
+#   BENCH_NIC_GBPS     the machine's baseline network bandwidth in whole Gbps (default 100), for
+#                      the gate, the CRT client's target and the results
+#   BENCH_PRICE_PER_HOUR  the machine's most per hour in USD (default 3.21), for the tools'
+#                      cost estimates
+#   BENCH_TOOL_SECS    the most one tool may upload for (default 480); a tool run whose
+#                      estimate (these seconds plus 400 s of machine for its pre-delete,
+#                      verify, delete and cache drop, plus its PUT requests) reaches
+#                      BENCH_TOOL_CAP_USD (default 1) does not start
 #   BENCH_SCALE BENCH_SMALL_FILES BENCH_SPLIT_BYTES  a smaller tree (dry runs)
 #   BENCH_DRY_RUN=1    any directory as SCRATCH and BENCH_S3_ENDPOINT (a local MinIO) allowed
 #   BENCH_S3_ENDPOINT  path-style endpoint, dry runs only
 #   SCRATCH            default /scratch
 #
-# The pool, from `code` (see bench/README.md for the minting and binary upload):
-#   homebased pool create blob-beam-bench --machine-class aws-nvme-NN --max 1 --slots 1 \
-#     --deadline 60m --spend-cap 4 --job-retries 0 --idle-limit 2m --stall-after 15m \
-#     --env-file ~/.config/cloudlease/stage-blob-beam-bench-1.env
+# The pool, from `code` (see bench/README.md for the class, the minting and binary upload):
+#   homebased pool create blob-beam-bench --machine-class <class> --max 1 --slots 1 \
+#     --deadline 50m --spend-cap 2.75 --job-retries 0 --idle-limit 2m --stall-after 15m \
+#     --env-file ~/.config/cloudlease/stage-blob-beam-bench-N.env
 set -euo pipefail
 
 bb_sha256=${1:?usage: p4-job.sh <s3-bench sha256>}
 scratch=${SCRATCH:-/scratch}
 dry=${BENCH_DRY_RUN:-0}
 runs=${BENCH_RUNS:-bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128}
+nic_gbps=${BENCH_NIC_GBPS:-100}
+price_per_hour=${BENCH_PRICE_PER_HOUR:-3.21}
+tool_secs=${BENCH_TOOL_SECS:-480}
+tool_cap=${BENCH_TOOL_CAP_USD:-1}
+if [[ -n ${BENCH_PLAN:-} && $BENCH_PLAN != p4b ]]; then
+	echo "unknown BENCH_PLAN $BENCH_PLAN" >&2
+	exit 2
+fi
+if [[ ! $nic_gbps =~ ^[1-9][0-9]*$ ]]; then
+	echo "BENCH_NIC_GBPS must be a whole number of Gbps" >&2
+	exit 2
+fi
 split_bytes=${BENCH_SPLIT_BYTES:-25769803776}
 region=${STAGE_REGION:-us-east-1}
 root="${STAGE_PREFIX:-staging/}${STAGE_RUN:?STAGE_RUN is required}/"
@@ -115,30 +149,44 @@ mount_scratch() {
 work=$scratch/blob-beam-p4
 bindir=$work/bin
 tree=$work/tree
+large=$work/large
 results=$work/results
 bb=$bindir/s3-bench
 
 # whatever happens, nothing of this run stays in the bucket: stop the uploaders, then delete
-# the whole run root (bin/ included). Installed before anything else, so a failed mount or
-# fetch also ends here; with no s3-bench yet there is nothing it can delete, and the submitter
-# sweeps the run from outside afterwards (bench/README.md), which also aborts multipart
-# uploads a killed uploader left open (the run's credentials cannot list those)
+# the whole run root (bin/ included), then print the results. Installed before anything else,
+# so a failed mount or fetch also ends here; with no s3-bench yet there is nothing it can
+# delete, and the submitter sweeps the run from outside afterwards (bench/README.md), which
+# also aborts multipart uploads a killed uploader left open (the run's credentials cannot list
+# those). The delete has its own time limit, so the results are always printed inside the CI
+# job's --kill-after
 cleanup() {
-	local status=$?
+	local status=$? waited=0
 	trap - EXIT INT TERM
 	if [[ -n ${sampler:-} ]]; then kill "$sampler" 2>/dev/null || true; fi
 	pkill -TERM -f "^$bindir/" 2>/dev/null || true
 	sleep 0.5
 	pkill -KILL -f "^$bindir/" 2>/dev/null || true
+	# no delete while an uploader might still write
+	while pgrep -f "^$bindir/" >/dev/null 2>&1 && ((waited < 20)); do
+		sleep 0.5
+		waited=$((waited + 1))
+	done
 	if [[ -x $bb ]]; then
 		mkdir -p "$results"
 		log "cleanup: deleting everything under $root"
-		if "$bb" delete --prefix "$root" >"$results/final-delete.json"; then
+		if timeout -k 10 150 "$bb" delete --prefix "$root" >"$results/final-delete.json"; then
 			log "cleanup: $(cat "$results/final-delete.json")"
 		else
-			log "cleanup: DELETE FAILED; the bucket's 7-day expiry is the backstop"
+			log "cleanup: DELETE FAILED; the submitter's sweep (bench/README.md) and the bucket's 7-day expiry are the backstops"
 			status=1
 		fi
+	fi
+	if [[ -d $results ]]; then
+		echo "P4 RESULTS BEGIN"
+		tar -C "$results" -czf - . | base64 -w 0
+		echo
+		echo "P4 RESULTS END"
 	fi
 	log "exit $status"
 	exit "$status"
@@ -233,8 +281,9 @@ ulimit -n "$(ulimit -Hn)" || true
 	if token=$(curl -sf -m 2 -X PUT http://169.254.169.254/latest/api/token \
 		-H 'X-aws-ec2-metadata-token-ttl-seconds: 60'); then
 		for item in instance-type placement/availability-zone ami-id; do
-			echo "$item: $(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $token" \
-				"http://169.254.169.254/latest/meta-data/$item")"
+			# the token goes on stdin, never on curl's command line
+			echo "$item: $(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$token" |
+				curl -q -sf -m 2 --config - "http://169.254.169.254/latest/meta-data/$item")"
 		done
 	fi
 	echo "cpus: $(nproc), $(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo)"
@@ -246,7 +295,7 @@ ulimit -n "$(ulimit -Hn)" || true
 	lsblk -dno NAME,SIZE,MODEL | grep 'Instance Storage' | sed 's/^/  /' || true
 	# the NIC's baseline bandwidth is the instance type's (describe-instance-types)
 	nic=$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
-	echo "nic: ${nic:-unknown}, driver $(basename "$(readlink -f "/sys/class/net/$nic/device/driver")")"
+	echo "nic: ${nic:-unknown}, driver $(basename "$(readlink -f "/sys/class/net/$nic/device/driver")"), baseline taken as $nic_gbps Gbps"
 } | tee "$results/machine.txt"
 mem_mib=$(awk '/MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
 
@@ -267,6 +316,12 @@ bg "$bb" gen "${gen_args[@]}" >"$results/gen.json"
 cat "$results/gen.json"
 bg sync
 log "gen: done and synced in $(($(date +%s) - start))s"
+# the large files again under their own root, for runs that upload only them
+bg "$bb" link --manifest "$work/manifest.json" --root "$tree" --files large --out "$large" \
+	>"$results/large.json"
+large_bytes=$(grep -o '"bytes":[0-9]*' "$results/large.json" | cut -d: -f2)
+large_count=$(grep -o '"count":[0-9]*' "$results/large.json" | cut -d: -f2)
+log "large files: $(cat "$results/large.json")"
 
 # a cold-cache read of the split files, all at once, as the disk's own ceiling
 drop_cache
@@ -327,21 +382,58 @@ profile() {
 	as_root rm -f "$data"
 }
 
-# GiB/s of a run that uploaded and verified, else nothing: the manifest's bytes over the
-# uploader's wall time
-total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)
+# GiB/s of a run that uploaded and verified, else nothing: the bytes it uploaded (the whole
+# tree's or the large files') over the uploader's wall time as netsample measured it
+declare -A run_bytes=()
 gib_per_sec() {
 	local wall
 	[[ " ${verified[*]} " == *" $1 "* ]] || return 0
 	wall=$(grep -o '"wall_secs":[0-9.]*' "$results/$1.net.json" 2>/dev/null | cut -d: -f2 || true)
-	[[ -n $wall ]] && awk "BEGIN { printf \"%.3f\", $total_bytes / 1073741824 / $wall }"
+	[[ -n $wall ]] && awk "BEGIN { printf \"%.3f\", ${run_bytes[$1]} / 1073741824 / $wall }"
+}
+
+# the steady phase of a verified blob-beam run, against the NIC's baseline
+steady() {
+	"$bb" steady --upload "$results/$1.upload.json" --nic-gbps "$nic_gbps" \
+		>"$results/$1.steady.json" 2>"$results/$1.steady.err" &&
+		log "run $1: steady $(head -c 600 "$results/$1.steady.json")"
+}
+
+# One LIST of the run's prefix against the manifest, then a HEAD of every split part, every
+# object over 64 MiB and every 40th other object; limited to $2 seconds and to what is left
+# before the final delete needs its minute
+verify_run() {
+	local label=$1 verify_secs
+	verify_secs=$((budget - SECONDS - 60))
+	(($2 < verify_secs)) && verify_secs=$2
+	shift 2
+	((verify_secs < 30)) && verify_secs=30
+	if bg timeout --foreground -s TERM "$verify_secs" "$bb" verify --manifest "$work/manifest.json" \
+		--prefix "${root}$label/" "$@" --out "$results/$label.verify.json" >/dev/null; then
+		log "run $label: verified $(head -c 600 "$results/$label.verify.json")"
+	else
+		log "run $label: VERIFY FAILED $(head -c 2000 "$results/$label.verify.json" 2>/dev/null)"
+		return 1
+	fi
+}
+
+# Empties a run's prefix, limited to 2 minutes; a failure is logged and left to the final
+# delete
+delete_run() {
+	local label=$1 kind=$2
+	if bg timeout -k 10 120 "$bb" delete --prefix "${root}$label/" >"$results/$label.$kind.json"; then
+		log "run $label: $kind $(cat "$results/$label.$kind.json")"
+	else
+		log "run $label: $kind FAILED"
+		return 1
+	fi
 }
 
 failed=()
 verified=()
 started=()
 run_one() {
-	local label=$1 remaining digests conns part hash_ahead memory cmd verify_secs profiler=''
+	local label=$1 remaining digests conns part hash_ahead memory cmd profiler='' dir files
 	remaining=$((budget - SECONDS))
 	if ((remaining < 300)); then
 		log "run $label: SKIPPED, ${remaining}s of the time budget left"
@@ -354,22 +446,31 @@ run_one() {
 		exit 2
 	fi
 	started+=("$label")
-	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-keep)?(-buffered)?(-perf)?$ ]]; then
+	if [[ ! $label =~ ^bb-(nob3-|rb3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-large)?(-keep)?(-buffered)?(-perf)?$ ]]; then
 		echo "unknown run $label" >&2
 		exit 2
 	fi
-	digests=blake3
-	[[ -n ${BASH_REMATCH[1]} ]] && digests=none
+	case ${BASH_REMATCH[1]} in
+	nob3-) digests=none ;;
+	rb3-) digests=report ;;
+	*) digests=blake3 ;;
+	esac
 	conns=${BASH_REMATCH[2]}
 	part=${BASH_REMATCH[3]}
 	hash_ahead=${BASH_REMATCH[5]:-4}
-	local keep=${BASH_REMATCH[6]} buffered=${BASH_REMATCH[7]} profiled=${BASH_REMATCH[8]}
+	dir=$tree files=all
+	[[ -n ${BASH_REMATCH[6]} ]] && dir=$large files=large
+	local keep=${BASH_REMATCH[7]} buffered=${BASH_REMATCH[8]} profiled=${BASH_REMATCH[9]}
 	if [[ -n $profiled ]] && ! perf_ready; then
 		log "run $label: no perf on this machine, running without a profile"
 		profiled=''
 	fi
 	# a fresh run root is empty; this makes sure no earlier object counts as uploaded
-	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
+	# a prefix that could not be emptied might hold an earlier attempt's objects
+	if ! delete_run "$label" pre-delete; then
+		failed+=("$label")
+		return 0
+	fi
 	drop_cache
 	# installing perf, the delete and the cache drop take time, so the upload's limit comes
 	# from what is left now; 120 s stay for verify, delete and the job's cleanup
@@ -385,7 +486,7 @@ run_one() {
 	# than half the machine's memory
 	memory=$((8 * conns * part))
 	((memory > mem_mib / 2)) && memory=$((mem_mib / 2))
-	cmd=("$bb" upload --dir "$tree" --prefix "${root}$label/" --label "$label"
+	cmd=("$bb" upload --dir "$dir" --prefix "${root}$label/" --label "$label"
 		--connections "$conns" --part-size "${part}MiB" --memory "${memory}MiB"
 		--digests "$digests" --hash-ahead "${hash_ahead}GiB" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
 		--out "$results/$label.upload.json")
@@ -396,20 +497,16 @@ run_one() {
 		profiler=$!
 	fi
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
-		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
+		--log "$results/$label.log" -- timeout --foreground -s TERM -k 30 "$((remaining - 120))" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: uploaded"
-		# every object, so each one's CRC-64/NVME is checked against the bytes written; limited
-		# to what is left before the final delete needs its minute
-		verify_secs=$((budget - SECONDS - 60))
-		((verify_secs > 600)) && verify_secs=600
-		((verify_secs < 30)) && verify_secs=30
-		if bg timeout --foreground -s TERM "$verify_secs" "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
-			--sample-every 1 --digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
+		run_bytes[$label]=$(grep -o '"total_bytes":[0-9]*' "$results/$label.upload.json" | cut -d: -f2)
+		local reported=()
+		[[ $digests == report ]] && reported=(--upload "$results/$label.upload.json")
+		if verify_run "$label" 600 --files "$files" --layout staged --digests "$digests" "${reported[@]}"; then
 			verified+=("$label")
-			log "run $label: verified $(head -c 400 "$results/$label.verify.json")"
+			steady "$label" || true
 		else
-			log "run $label: VERIFY FAILED $(head -c 2000 "$results/$label.verify.json" 2>/dev/null)"
 			failed+=("$label")
 		fi
 	else
@@ -421,12 +518,199 @@ run_one() {
 	if [[ -n $profiler ]]; then
 		wait "$profiler" || true
 	fi
-	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.delete.json"
-	log "run $label: $(cat "$results/$label.delete.json")"
+	delete_run "$label" delete || true
 	log "run $label: $(gib_per_sec "$label") GiB/s"
 }
 
-if [[ -n ${BENCH_SWEEP:-} ]]; then
+# The comparison tools, pinned by version and digest and fetched from their publishers only
+# when the gate passes (the AWS CLI zip's GPG signature was checked when it was pinned)
+awscli_version=2.40.4
+awscli_sha256=81f573c2a0ace70cfb97aa4d014c17cbd605cb04cbad09adbc7aaf9c0979ae8e
+s5cmd_version=2.3.0
+s5cmd_sha256=de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4
+aws=$bindir/aws-bin/aws
+s5cmd=$bindir/s5cmd
+
+install_tools() {
+	local dl=$work/dl
+	if [[ $(uname -m) != x86_64 ]]; then
+		log "tools: pinned for x86_64, not $(uname -m)"
+		return 1
+	fi
+	mkdir -p "$dl"
+	curl -q --fail --silent --show-error --retry 5 --output "$dl/awscli.zip" \
+		"https://awscli.amazonaws.com/awscli-exe-linux-x86_64-$awscli_version.zip" &&
+		echo "$awscli_sha256  $dl/awscli.zip" | sha256sum --check --quiet || return 1
+	if ! command -v unzip >/dev/null 2>&1; then
+		{ as_root apt-get update -q >/dev/null &&
+			as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q unzip >/dev/null; } ||
+			return 1
+	fi
+	unzip -q "$dl/awscli.zip" -d "$dl" &&
+		"$dl/aws/install" --install-dir "$bindir/aws-cli" --bin-dir "$bindir/aws-bin" >/dev/null ||
+		return 1
+	curl -q --fail --silent --show-error --retry 5 --location --output "$dl/s5cmd.tar.gz" \
+		"https://github.com/peak/s5cmd/releases/download/v$s5cmd_version/s5cmd_${s5cmd_version}_Linux-64bit.tar.gz" &&
+		echo "$s5cmd_sha256  $dl/s5cmd.tar.gz" | sha256sum --check --quiet &&
+		tar -xzf "$dl/s5cmd.tar.gz" -C "$bindir" s5cmd || return 1
+	{
+		echo "aws: $("$aws" --version 2>&1)"
+		echo "s5cmd: $("$s5cmd" version 2>&1)"
+	} | tee "$results/tools.txt"
+	# the CRT client aimed at the NIC's baseline; credentials and region come from the
+	# environment, never this file
+	{
+		echo "[default]"
+		echo "region = $region"
+		echo "s3 ="
+		echo "  preferred_transfer_client = crt"
+		# in bytes a second: the CLI reads "100Gb/s" with a binary multiplier (107 Gbps)
+		echo "  target_bandwidth = $((nic_gbps * 125000000))"
+		if [[ $dry == 1 ]]; then echo "  addressing_style = path"; fi
+	} >"$work/aws-config"
+	cp "$work/aws-config" "$results/aws-config.txt"
+}
+
+# Uploads the large files with a comparison tool to its own prefix, then verifies (one LIST
+# for sizes, a HEAD of every object for its CRC-64/NVME where the tool stored one) and deletes
+# them. It starts only when its estimate, the machine for its whole run at its limits plus its
+# PUT requests, is under BENCH_TOOL_CAP_USD
+run_tool() {
+	local label=$1 conns=$2 part=$3 remaining secs part_mib parts estimate cmd
+	if [[ " ${started[*]} " == *" $label "* ]]; then
+		echo "run $label is listed twice" >&2
+		exit 2
+	fi
+	started+=("$label")
+	case $label in
+	aws-crt)
+		# the CLI's default multipart_chunksize, which it gives the CRT client as its part size
+		part_mib=8
+		cmd=(env "AWS_CONFIG_FILE=$work/aws-config" AWS_SHARED_CREDENTIALS_FILE=/dev/null
+			"$aws" s3 cp --recursive --only-show-errors)
+		if [[ $dry == 1 ]]; then cmd+=(--endpoint-url "$BENCH_S3_ENDPOINT"); fi
+		cmd+=("$large/" "s3://$STAGE_BUCKET/${root}$label/")
+		;;
+	s5cmd)
+		# s5cmd's advice for a few large files: every file at once, and more parts in flight
+		# per file; here as many as blob-beam's best connection count, at its part size
+		part_mib=$part
+		cmd=(env "AWS_REGION=$region" "$s5cmd" --log error --numworkers "$large_count")
+		if [[ $dry == 1 ]]; then cmd+=(--endpoint-url "$BENCH_S3_ENDPOINT"); fi
+		cmd+=(cp --concurrency "$conns" --part-size "$part_mib" "$large/*" "s3://$STAGE_BUCKET/${root}$label/")
+		;;
+	*)
+		echo "unknown tool run $label" >&2
+		exit 2
+		;;
+	esac
+	# a prefix that could not be emptied might hold an earlier attempt's objects
+	if ! delete_run "$label" pre-delete; then
+		failed+=("$label")
+		return 0
+	fi
+	drop_cache
+	remaining=$((budget - SECONDS))
+	secs=$tool_secs
+	((secs > remaining - 120)) && secs=$((remaining - 120))
+	# every part, a start and a completion per file, and a tenth more for retries
+	parts=$(((large_bytes / (part_mib << 20) + 3 * large_count) * 11 / 10))
+	# the whole run at its limits: upload, verify (120 s), delete (130 s) and the cache drop,
+	# plus 2 minutes already spent on the pre-delete
+	estimate=$(awk "BEGIN { printf \"%.2f\", ($secs + 400) * $price_per_hour / 3600 + $parts * 0.005 / 1000 }")
+	if ((secs < 60)) || awk "BEGIN { exit !($estimate >= $tool_cap) }"; then
+		log "run $label: SKIPPED, ${secs}s left to upload and an estimate of \$$estimate (cap \$$tool_cap)"
+		failed+=("$label")
+		return 0
+	fi
+	log "run $label: start, at most ${secs}s, estimate \$$estimate for the machine and about $parts PUTs"
+	printf '%q ' "${cmd[@]}" >"$results/$label.cmd.txt"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
+		--log "$results/$label.log" -- timeout --foreground -s TERM -k 30 "$secs" "${cmd[@]}"; then
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: uploaded"
+		run_bytes[$label]=$large_bytes
+		if verify_run "$label" 120 --files large --layout whole --digests none; then
+			verified+=("$label")
+		else
+			failed+=("$label")
+		fi
+	else
+		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
+		log "run $label: UPLOAD FAILED; last log lines:"
+		tail -n 40 "$results/$label.log" || true
+		failed+=("$label")
+	fi
+	delete_run "$label" delete || true
+	log "run $label: $(gib_per_sec "$label") GiB/s"
+}
+
+# a field of a steady phase's JSON
+steady_field() {
+	grep -o "\"$2\":[^,}]*" "$results/$1.steady.json" 2>/dev/null | cut -d: -f2
+}
+
+# P4b (see the header): the large-file sweep, the gate, the whole tree, then the tools
+p4b_plan() {
+	local conns label rate prev_rate=0 best_rate=0 best_label='' best_conns='' best_part='' gate=closed
+	for conns in ${P4B_CONNS:-96 192 256}; do
+		label=bb-nob3-c$conns-p64-large
+		run_one "$label"
+		rate=$(gib_per_sec "$label")
+		[[ -n $rate ]] || rate=0
+		if awk "BEGIN { exit !($rate > $best_rate) }"; then
+			best_label=$label best_conns=$conns best_part=64 best_rate=$rate
+		fi
+		# a failed run is no gain, so the climb stops there too
+		if awk "BEGIN { exit !($rate < 1.05 * $prev_rate || $rate == 0) }"; then
+			log "sweep: $conns connections gained under 5% ($rate after $prev_rate GiB/s), stopping"
+			break
+		fi
+		prev_rate=$rate
+	done
+	if [[ -z $best_label ]]; then
+		log "p4b: no sweep run verified, so no best setting; stopping"
+		return 0
+	fi
+	label=bb-nob3-c$best_conns-p128-large
+	run_one "$label"
+	rate=$(gib_per_sec "$label")
+	if [[ -n $rate ]] && awk "BEGIN { exit !($rate > $best_rate) }"; then
+		best_label=$label best_part=128 best_rate=$rate
+	fi
+	log "p4b: best no-hash run $best_label at $best_rate GiB/s"
+	# decided now, before the whole-tree runs, from the best no-hash run alone
+	if [[ -s $results/$best_label.steady.json ]]; then
+		cp "$results/$best_label.steady.json" "$results/gate.json"
+		if grep -q '"saturated":true' "$results/gate.json"; then
+			gate=open
+		fi
+		log "gate: $gate; $best_label moved $(steady_field "$best_label" nic_fraction) of" \
+			"$nic_gbps Gbps over its steady phase (needs 0.85) with" \
+			"$(steady_field "$best_label" streams_fraction_p10) of its connections busy at p10" \
+			"(needs 0.9)"
+	else
+		log "gate: closed; $best_label has no steady phase ($(head -c 300 "$results/$best_label.steady.err" 2>/dev/null))"
+	fi
+	run_one "bb-nob3-c$best_conns-p$best_part"
+	run_one "bb-rb3-c$best_conns-p$best_part"
+	if [[ $gate != open ]]; then
+		log "tools: skipped, the gate is closed"
+	elif [[ ${BENCH_TOOLS:-1} == 0 ]]; then
+		log "tools: skipped, BENCH_TOOLS=0"
+	elif install_tools; then
+		run_tool aws-crt "$best_conns" "$best_part"
+		run_tool s5cmd "$best_conns" "$best_part"
+	else
+		log "tools: install FAILED"
+		failed+=(aws-crt s5cmd)
+	fi
+}
+
+if [[ ${BENCH_PLAN:-} == p4b ]]; then
+	p4b_plan
+elif [[ -n ${BENCH_SWEEP:-} ]]; then
 	sweep_part=${BENCH_SWEEP_PART:-64}
 	best='' best_rate=0 prev_rate=0
 	for conns in $BENCH_SWEEP; do
@@ -464,12 +748,14 @@ fi
 # only runs that uploaded and verified get a throughput; netsample's TCP byte counts are for
 # the network analysis only
 for label in "${verified[@]}"; do
-	log "summary $label: $(gib_per_sec "$label") GiB/s"
+	summary="$(gib_per_sec "$label") GiB/s"
+	if [[ -s $results/$label.steady.json ]]; then
+		summary+=", steady $(steady_field "$label" gbps) Gbps ($(steady_field "$label" nic_fraction) of the NIC),"
+		summary+=" $(steady_field "$label" streams_fraction_p10) of connections busy at p10"
+	fi
+	log "summary $label: $summary"
 done
-echo "P4 RESULTS BEGIN"
-tar -C "$results" -czf - . | base64 -w 0
-echo
-echo "P4 RESULTS END"
+# the exit trap deletes the run root and prints the results
 if ((${#failed[@]} > 0)); then
 	log "failed runs: ${failed[*]}"
 	exit 1
