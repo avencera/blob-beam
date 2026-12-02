@@ -21,12 +21,21 @@ under the run. A file over 24 GiB becomes `<name>.part-NNNN` objects of 24 GiB w
 
 | Run | Settings |
 | --- | --- |
-| `bb-c48-p64` | spark-pm's staged format: `x-amz-meta-blake3` on every object and `whole-blake3` on split parts, hashed ahead of the upload queue (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`); 48 connections, 64 MiB parts, 6 GiB of buffers |
+| `bb-c48-p64` | spark-pm's staged format: `x-amz-meta-blake3` on every object and `whole-blake3` on split parts, hashed ahead of the upload queue (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`); 48 connections, 64 MiB parts, 24 GiB of buffers |
 | `bb-nob3-c48-p64` | the same without BLAKE3 (`ContentDigest::None`, no hash-ahead): S3's full-object CRC-64/NVME is the only check, so this is the transfer alone and the gap to `bb-c48-p64` is the cost of the BLAKE3 metadata |
-| `bb-cN-pM` | BLAKE3 metadata, N connections, M MiB parts and 2 x N x M MiB of buffers |
+| `bb-cN-pM` | BLAKE3 metadata, N connections, M MiB parts and 8 x N x M MiB of buffers |
+| `-hG` suffix | a G GiB BLAKE3 hash-ahead budget instead of 4 GiB |
+| `-perf` suffix | the same run with a system-wide `perf record -e cpu-clock -a -g` of 12 s from its 4th second; the job writes flat, per-binary and call-graph reports and installs `linux-tools` when `perf` is missing |
 
-Buffers never take more than half the machine's memory. The runs go in that order; when time
-runs short the job skips the last ones, so the scaling runs go first.
+Eight parts of buffer per connection is enough that reads never wait on the budget (two
+parts were not: at 96 connections the 12 GiB budget filled while a third of the connections
+sat idle), and buffers never take more than half the machine's memory. The runs go in that
+order; when time runs short the job skips the last ones, so the scaling runs go first.
+
+`BENCH_SWEEP="48 96 192 256 384"` climbs connection counts without BLAKE3 instead (64 MiB
+parts, or `BENCH_SWEEP_PART`) and stops at the first count that gains under 5% on the one
+before; the best count then runs with 32 and 128 MiB parts (`BENCH_SWEEP_PARTS`), and with
+`BENCH_SWEEP_PROFILE=1` once more as a `-perf` run.
 
 spark-pm's own uploader is not run: at spark-harness `5166881` its `put` always hashes a whole
 file and each range before uploading (`put.rs`), so it cannot drop BLAKE3. Its 1.87 GiB/s on a
@@ -56,6 +65,10 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
   `netsample` byte total is a little under the tree size.
 - **Retries and 503s**: blob-beam counts its retry events and those for `503`/`SlowDown`;
   `netsample` also counts retry lines in the log, and those for a `503` or `SlowDown`.
+- **CPU, disk and kernel counters** for the whole job, once a second, in `sys.txt`: the `cpu`
+  line of `/proc/stat` (user, system and softirq time; rustls TLS is user time), sectors read
+  of every md and NVMe disk, page faults and frees from `/proc/vmstat`, TLB shootdown
+  interrupts and TCP retransmits. `runs.txt` holds each run's start and end, to cut its window.
 - **Fresh prefixes**: each run's prefix is emptied before it starts, so no object an earlier
   attempt left can count as uploaded.
 - **Verification** after every run: one `ListObjectsV2` of the run's prefix must hold exactly

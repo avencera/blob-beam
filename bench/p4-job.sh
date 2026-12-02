@@ -15,9 +15,16 @@
 # Optional:
 #   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
 #                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
-#                      N connections, M MiB parts and 2*N*M MiB of buffers (at most half the
-#                      machine's memory); bb-nob3-cN-pM the same without BLAKE3; a -hG suffix
-#                      sets the BLAKE3 hash-ahead budget to G GiB (default 4)
+#                      N connections, M MiB parts and 8*N*M MiB of buffers (at most half the
+#                      machine's memory), so buffers never limit a run; bb-nob3-cN-pM the same
+#                      without BLAKE3; a -hG suffix sets the BLAKE3 hash-ahead budget to G GiB
+#                      (default 4); a -perf suffix also records a system-wide `perf` profile of
+#                      the run's middle (installed with apt when missing)
+#   BENCH_SWEEP        connection counts to climb instead of BENCH_RUNS, without BLAKE3 and with
+#                      BENCH_SWEEP_PART MiB parts (default 64): the climb stops at the first
+#                      count that gains under 5% on the one before; then the best count runs
+#                      with each of BENCH_SWEEP_PARTS MiB parts, and with BENCH_SWEEP_PROFILE=1
+#                      once more as a -perf run
 #   BENCH_SCALE BENCH_SMALL_FILES BENCH_SPLIT_BYTES  a smaller tree (dry runs)
 #   BENCH_DRY_RUN=1    any directory as SCRATCH and BENCH_S3_ENDPOINT (a local MinIO) allowed
 #   BENCH_S3_ENDPOINT  path-style endpoint, dry runs only
@@ -177,13 +184,17 @@ fi
 rm -rf "$work"
 mkdir -p "$bindir" "$results"
 
-# CPU and disk once a second for the whole job, so each run's limit can be read off its window
-# in runs.txt: epoch ms, the `cpu` line of /proc/stat, then name and sectors read of every md
-# and NVMe disk from /proc/diskstats
+# CPU, disk and kernel counters once a second for the whole job, so each run's limit can be read
+# off its window in runs.txt: epoch ms, the `cpu` line of /proc/stat, the name and sectors read
+# of every md and NVMe disk from /proc/diskstats, then after `vm` the page-fault and page-free
+# counters of /proc/vmstat, TLB shootdown interrupts summed over CPUs and TCP retransmits
 (
 	while :; do
 		echo "$(date +%s%3N) $(head -n 1 /proc/stat)" \
-			"$(awk '$3 ~ /^(md|nvme[0-9]+n[0-9]+$)/ { printf "%s %s ", $3, $6 }' /proc/diskstats)"
+			"$(awk '$3 ~ /^(md|nvme[0-9]+n[0-9]+$)/ { printf "%s %s ", $3, $6 }' /proc/diskstats)" \
+			"vm $(awk '$1 ~ /^(pgfault|pgmajfault|pgfree|thp_fault_alloc)$/ { printf "%s %s ", $1, $2 }' /proc/vmstat)" \
+			"$(awk '$1 == "TLB:" { for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) n += $i; printf "tlb %d ", n }' /proc/interrupts)" \
+			"$(awk '$1 == "Tcp:" && $2 ~ /^[0-9-]+$/ { print "retrans", $13 }' /proc/net/snmp)"
 		sleep 1
 	done
 ) >"$results/sys.txt" 2>/dev/null &
@@ -267,21 +278,61 @@ elapsed_ns=$(($(date +%s%N) - start))
 echo "{\"files\":${#pids[@]},\"bytes\":$read_bytes,\"secs\":$(awk "BEGIN { print $elapsed_ns / 1e9 }")}" |
 	tee "$results/disk-read.json"
 
+as_root() {
+	if [[ $EUID -eq 0 ]]; then "$@"; else sudo -n "$@"; fi
+}
+
+# perf for the running kernel, when a run is profiled
+perf_ready() {
+	as_root perf --version >/dev/null 2>&1 && return 0
+	as_root apt-get update -q >/dev/null &&
+		DEBIAN_FRONTEND=noninteractive as_root apt-get install -y -q \
+			"linux-tools-$(uname -r)" linux-tools-common >/dev/null &&
+		as_root perf --version >/dev/null 2>&1
+}
+
+# Samples every CPU for 12 s from the run's 4th second, then writes flat, per-binary and
+# call-graph reports next to the run's results; the raw profile is too big to keep. cpu-clock is
+# a timer, so it works where the instance hides the hardware counters
+profile() {
+	local label=$1 data=$work/$1.perf.data
+	sleep 4
+	if ! as_root perf record -e cpu-clock -a -g -F 99 -o "$data" -- sleep 12 \
+		>/dev/null 2>"$results/$label.perf-record.txt"; then
+		log "run $label: perf record failed: $(tail -n 3 "$results/$label.perf-record.txt" | tr '\n' ' ')"
+		return 0
+	fi
+	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 0.3 \
+		-g none >"$results/$label.perf-flat.txt" 2>/dev/null || true
+	as_root perf report -i "$data" --no-children --sort comm,dso --stdio -g none \
+		>"$results/$label.perf-dso.txt" 2>/dev/null || true
+	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 2 \
+		-g caller,0.5,callee,function,percent --max-stack 24 2>/dev/null |
+		head -n 1500 >"$results/$label.perf-graph.txt" || true
+	as_root rm -f "$data"
+}
+
+# GiB/s of a run that uploaded and verified, else nothing: the manifest's bytes over the
+# uploader's wall time
+total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)
+gib_per_sec() {
+	local wall
+	[[ " ${verified[*]} " == *" $1 "* ]] || return 0
+	wall=$(grep -o '"wall_secs":[0-9.]*' "$results/$1.net.json" 2>/dev/null | cut -d: -f2 || true)
+	[[ -n $wall ]] && awk "BEGIN { printf \"%.3f\", $total_bytes / 1073741824 / $wall }"
+}
+
 failed=()
 verified=()
-for label in $runs; do
+run_one() {
+	local label=$1 remaining digests conns part hash_ahead memory cmd profiler=
 	remaining=$((budget - SECONDS))
 	if ((remaining < 300)); then
 		log "run $label: SKIPPED, ${remaining}s of the time budget left"
 		failed+=("$label")
-		continue
+		return 0
 	fi
-	# a fresh run root is empty; this makes sure no earlier object counts as uploaded
-	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
-	drop_cache
-	log "run $label: start"
-	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
-	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?$ ]]; then
+	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-perf)?$ ]]; then
 		echo "unknown run $label" >&2
 		exit 2
 	fi
@@ -290,13 +341,28 @@ for label in $runs; do
 	conns=${BASH_REMATCH[2]}
 	part=${BASH_REMATCH[3]}
 	hash_ahead=${BASH_REMATCH[5]:-4}
-	# buffers of two parts per connection, but never more than half the machine's memory
-	memory=$((2 * conns * part))
+	local profiled=${BASH_REMATCH[6]}
+	if [[ -n $profiled ]] && ! perf_ready; then
+		log "run $label: no perf on this machine, running without a profile"
+		profiled=''
+	fi
+	# a fresh run root is empty; this makes sure no earlier object counts as uploaded
+	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
+	drop_cache
+	log "run $label: start"
+	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
+	# buffers of eight parts per connection, so reads never wait on the budget, but never more
+	# than half the machine's memory
+	memory=$((8 * conns * part))
 	((memory > mem_mib / 2)) && memory=$((mem_mib / 2))
 	cmd=("$bb" upload --dir "$tree" --prefix "${root}$label/" --label "$label"
 		--connections "$conns" --part-size "${part}MiB" --memory "${memory}MiB"
 		--digests "$digests" --hash-ahead "${hash_ahead}GiB" --split-bytes "$split_bytes" --state-dir "$work/state-$label"
 		--out "$results/$label.upload.json")
+	if [[ -n $profiled ]]; then
+		profile "$label" &
+		profiler=$!
+	fi
 	if bg "$bb" netsample --label "$label" --port "$port" --out "$results/$label.net.json" \
 		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
@@ -316,19 +382,51 @@ for label in $runs; do
 		tail -n 40 "$results/$label.log" || true
 		failed+=("$label")
 	fi
+	if [[ -n $profiler ]]; then
+		wait "$profiler" || true
+	fi
 	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.delete.json"
 	log "run $label: $(cat "$results/$label.delete.json")"
-done
+	log "run $label: $(gib_per_sec "$label") GiB/s"
+}
 
-# throughput is the manifest's bytes over the uploader's wall time; netsample's TCP byte
-# counts are for the network analysis only
-total_bytes=$(grep -o '"total_bytes":[0-9]*' "$results/gen.json" | cut -d: -f2)
-# only runs that uploaded and verified get a throughput
-for label in "${verified[@]}"; do
-	wall=$(grep -o '"wall_secs":[0-9.]*' "$results/$label.net.json" 2>/dev/null | cut -d: -f2 || true)
-	if [[ -n $wall ]]; then
-		log "summary $label: ${wall}s, $(awk "BEGIN { printf \"%.3f GiB/s\", $total_bytes / 1073741824 / $wall }")"
+if [[ -n ${BENCH_SWEEP:-} ]]; then
+	sweep_part=${BENCH_SWEEP_PART:-64}
+	best='' best_rate=0 prev_rate=0
+	for conns in $BENCH_SWEEP; do
+		label=bb-nob3-c$conns-p$sweep_part
+		run_one "$label"
+		rate=$(gib_per_sec "$label")
+		[[ -n $rate ]] || rate=0
+		if awk "BEGIN { exit !($rate > $best_rate) }"; then
+			best=$conns best_rate=$rate
+		fi
+		# a failed run is no gain, so the climb stops there too
+		if awk "BEGIN { exit !($rate < 1.05 * $prev_rate || $rate == 0) }"; then
+			log "sweep: $conns connections gained under 5% ($rate after $prev_rate GiB/s), stopping"
+			break
+		fi
+		prev_rate=$rate
+	done
+	if [[ -n $best ]]; then
+		log "sweep: best $best connections at $best_rate GiB/s"
+		for part in ${BENCH_SWEEP_PARTS-32 128}; do
+			run_one "bb-nob3-c$best-p$part"
+		done
+		if [[ ${BENCH_SWEEP_PROFILE:-0} == 1 ]]; then
+			run_one "bb-nob3-c$best-p$sweep_part-perf"
+		fi
 	fi
+else
+	for label in $runs; do
+		run_one "$label"
+	done
+fi
+
+# only runs that uploaded and verified get a throughput; netsample's TCP byte counts are for
+# the network analysis only
+for label in "${verified[@]}"; do
+	log "summary $label: $(gib_per_sec "$label") GiB/s"
 done
 echo "P4 RESULTS BEGIN"
 tar -C "$results" -czf - . | base64 -w 0
