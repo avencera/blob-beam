@@ -984,6 +984,11 @@ impl Uploader {
     /// left there. A `404 NoSuchKey`, which some S3-compatible stores send for a missing key
     /// (or for a retry whose earlier attempt deleted it), counts as done too; any other status
     /// is an error. On a versioned bucket this adds a delete marker
+    ///
+    /// The delete is unconditional, and so is each retry, as in the AWS SDKs: when a first
+    /// attempt deleted the object but its reply was lost, a retry deletes whatever another
+    /// writer put at the key in between, and on a versioned bucket it adds a second delete
+    /// marker
     pub async fn delete_object(&self, target: &S3ObjectTarget) -> Result<()> {
         let urls = ObjectUrls::new(target)?;
         let notice = |notice: RetryNotice| {

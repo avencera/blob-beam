@@ -9,12 +9,15 @@ All notable changes to blob-beam are listed here. The format follows
 ### Added
 
 - `ObjectReply` (`Found`, `Missing` for `404`, `Forbidden` for `403`) and `StatusError`, the
-  status, redacted URL and message of a failed request. A fatal status from a read,
-  `Uploader::head`, `Uploader::delete_object` or `WriteResponse::into_error` now ends in an
-  `eyre::Report` holding a `StatusError`, so `downcast_ref::<StatusError>()` gives the status
-  without matching on the message.
+  status, redacted URL and message of a failed request. A status that is not retried (any but
+  a redirect, `408`, `429` and `5xx`) from a read, `Uploader::head`, `Uploader::delete_object`
+  or `WriteResponse::into_error` now ends in an `eyre::Report` holding a `StatusError`, so
+  `downcast_ref::<StatusError>()` gives the status without matching on the message.
 - `Uploader::delete_object`: a `DeleteObject` with transient failures retried. A
-  `404 NoSuchKey` counts as deleted.
+  `404 NoSuchKey` counts as deleted. Retries are unconditional, so one after a lost reply can
+  delete an object another writer put at the key in between.
+- The bucket-region hint in an error message is kept only when the `x-amz-bucket-region`
+  header looks like a region.
 - `blob_beam::retry::retry` is public, along with `GaveUp` (which converts into
   `eyre::Report`), `RetryNotice`, `AttemptError::transient` and `AttemptError::fatal`, so
   callers can retry their own `Transport::send_write` requests.

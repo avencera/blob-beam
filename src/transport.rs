@@ -29,10 +29,11 @@ use crate::types::{RedactedUrl, Sha256Hex};
 /// An HTTP status that ended a request, with a message naming the redacted URL, any S3/GCS
 /// error code and the bucket's region when S3 sends it
 ///
-/// A fatal status from a read, [`crate::upload::Uploader::head`],
-/// [`crate::upload::Uploader::delete_object`] or [`WriteResponse::into_error`] carries this
-/// inside its [`eyre::Report`], so `report.downcast_ref::<StatusError>()` gives the status
-/// without matching on its text
+/// A status that is not retried (any but a redirect, `408`, `429` and `5xx`) from a read,
+/// [`crate::upload::Uploader::head`], [`crate::upload::Uploader::delete_object`] or
+/// [`WriteResponse::into_error`] ends in an [`eyre::Report`] carrying this, so
+/// `report.downcast_ref::<StatusError>()` gives the status without matching on its text; a
+/// retried status that runs out of retries ends as text
 #[derive(Clone, Debug)]
 pub struct StatusError {
     status: StatusCode,
@@ -59,7 +60,14 @@ impl StatusError {
         if let Some(detail) = detail {
             message.push_str(&format!(" ({detail})"));
         }
-        if let Some(region) = header("x-amz-bucket-region") {
+        // the header comes from the server, so only a region-shaped value reaches the message
+        if let Some(region) = header("x-amz-bucket-region").filter(|region| {
+            !region.is_empty()
+                && region.len() <= 32
+                && region
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        }) {
             message.push_str(&format!(
                 "; the bucket is in region {region}, pass --region {region}"
             ));
@@ -702,6 +710,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_status_error_keeps_only_a_region_shaped_hint() {
+        let url = RedactedUrl::parse("https://bucket.s3.amazonaws.com/key").unwrap();
+        let message = |region: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-amz-bucket-region", region.parse().unwrap());
+            StatusError::new(
+                StatusCode::MOVED_PERMANENTLY,
+                &url,
+                &headers,
+                None,
+                "GET",
+                SystemTime::now(),
+            )
+            .to_string()
+        };
+        assert!(message("eu-west-2").ends_with("pass --region eu-west-2"));
+        let hostile = message("token=ASIAEXAMPLE secret");
+        assert!(!hostile.contains("ASIA"), "{hostile}");
+        assert!(!hostile.contains("region"), "{hostile}");
+    }
 
     fn held(cap: &LaneCap) -> usize {
         cap.state.lock().unwrap().held

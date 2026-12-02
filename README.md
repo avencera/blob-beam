@@ -125,7 +125,8 @@ usual choice, sends no `HeadObject` before the upload (only resume recovery may 
 
 `Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
 type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` sends a
-`DeleteObject`, retrying transient failures. `Uploader::list_uploads` and
+`DeleteObject`, retrying transient failures (unconditionally, as the AWS SDKs do, so a retry
+after a lost reply can delete an object another writer put there meanwhile). `Uploader::list_uploads` and
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
 `StateDir::journaled_uploads` names the ones a local journal will resume.
 
@@ -134,7 +135,8 @@ type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` 
 retry neither. This lets a caller treat `404` as gone, retry a `403`, or, under a
 prefix-scoped `s3:ListBucket` grant where S3 answers `403` for a missing key, fall back to
 listing the key. `into_found` turns both into errors, and `into_option` turns `404` into
-`None`. Other statuses are errors that carry their `StatusError`:
+`None`. Any other status that is not retried (`408`, `429` and `5xx` are, and end as text
+once retries run out) is an error that carries its `StatusError`:
 
 ```rust
 use blob_beam::transport::{ObjectReply, StatusError};
