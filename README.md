@@ -301,21 +301,21 @@ fn main() -> blob_beam::cli::Result<()> {
    - with `--blake3`, each completed chunk's subtree hash
 
    A joined file (see [Many files](#many-files)) records each of its sources this way. State
-   files from blob-beam 0.2 (version 2) still resume; they hold no chunk hashes, so the file
-   is read back to check it.
+   files from blob-beam 0.2 (version 2) still resume; they hold no chunk hashes.
 
    A later run resumes only unfinished chunks when the fingerprint, size and
    `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
    continues a download of `?id=1`. Otherwise it starts over and says why.
 7. **Finish.** If a digest was given, the file is checked:
-   - `--blake3` merges the chunk hashes into the root hash, so neither a finished nor a
-     resumed download reads its file back. When some finished chunk has no saved hash (a
-     version 2 state), or the chunks are not all subtrees of the file's tree (a joined file
-     with a part that is not a whole number of chunks, other than the last), the part file is
-     mmapped and hashed on every core instead. A resumed
-     download trusts the finished chunks in `<dest>.blob-beam.part` to still hold the bytes
-     their hashes were taken from, as it trusts the state's list of finished chunks; delete
-     the part file to start over if something else may have written to it.
+   - `--blake3` merges the chunk hashes into the root hash, so a fresh download never reads
+     its file back. A resumed download does not trust the hashes in its state: before
+     fetching anything it reads every finished chunk of `<dest>.blob-beam.part` back from
+     disk (a thread per core) and hashes it again. A chunk whose bytes no longer match its
+     saved hash is fetched again; with no saved hash to compare (a version 2 state), the
+     chunk's hash from disk goes into the root hash, so a changed byte fails the check below.
+     When the chunks are not all subtrees of the file's tree (a joined file with a part that
+     is not a whole number of chunks, other than the last), the part file is mmapped and
+     hashed on every core instead.
    - `--sha256` is read sequentially in 4 MiB blocks.
 
    On a mismatch the part file and its state are deleted, and the destination is never
@@ -1067,7 +1067,8 @@ CRC-64/NVME checked from the wire). The suite covers:
 - the part-file lock, and symlinked part files and output paths
 - SHA-256 and BLAKE3 mismatches failing closed
 - direct writes with aligned bodies and unaligned tails, the page cache on tmpfs, BLAKE3
-  hashed in memory and resumed from saved chunk hashes, and version 2 state files read back
+  hashed in memory, resumed chunks hashed again from disk (a changed byte is fetched again
+  with BLAKE3 and refused with SHA-256), and version 2 state files
 - small files keeping their connections beside large ones, largest-first order, split files
   written in place and resumed, and kept parts copied into joins
 - signed queries sent verbatim and redacted everywhere, including CLI output and the state file

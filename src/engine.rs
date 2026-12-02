@@ -8,16 +8,19 @@
 //!
 //! Chunks are written around the page cache by default ([`WriteMode::Direct`]). A file checked
 //! against a BLAKE3 has each chunk hashed in memory as its bytes arrive, as one subtree of the
-//! file's BLAKE3 tree (chunk sizes are powers of two for this), and the chunk hashes are kept
-//! in the resume state, so neither a finished nor a resumed download reads its file back. The
-//! file is read back when a chunk is not one of those subtrees (a joined file whose part, other
-//! than the last, is not a whole number of chunks) or a finished chunk has no saved hash (a
-//! version 2 state)
+//! file's BLAKE3 tree (chunk sizes are powers of two for this), so a fresh download never reads
+//! its file back. A resumed download hashes its finished chunks again from disk rather than
+//! trusting the hashes in the resume state, which only say what arrived: a chunk whose bytes
+//! changed since is fetched again, and the new chunks are hashed as they arrive. The file is
+//! read back when a chunk is not one of those subtrees (a joined file whose part, other than
+//! the last, is not a whole number of chunks)
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +37,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::cache::drop_page_cache;
 use crate::client::{Response, status_error};
-use crate::digest::{PartHash, PartTree, digest_file_like};
+use crate::digest::{HASH_BUFFER, PartHash, PartTree, digest_file_like};
 use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
@@ -1133,6 +1137,47 @@ impl Fetcher {
         None
     }
 
+    /// Hashes every finished chunk of a resumed download again from the part on disk, since a
+    /// saved hash only says what arrived from the network, not what the part holds now. A
+    /// chunk whose bytes no longer match its saved hash is marked unfinished so it is fetched
+    /// again; one without a saved hash (a version 2 state) keeps its hash from disk, which the
+    /// file's digest then judges. Returns how many chunks were marked unfinished
+    async fn rehash_finished(
+        &self,
+        paths: &PartPaths,
+        plan: &ChunkPlan,
+        tree: PartTree,
+        state: &ResumeState,
+        flags: &mut [bool],
+        hashes: &mut [Option<PartHash>],
+    ) -> Result<u64> {
+        let finished: Vec<u64> = (0..plan.count())
+            .filter(|index| flags[*index as usize])
+            .collect();
+        if finished.is_empty() {
+            return Ok(0);
+        }
+        let path = paths.part.clone();
+        let plan = plan.clone();
+        let drop_cache = self.inner.config.drop_page_cache;
+        let on_disk = tokio::task::spawn_blocking(move || {
+            hash_chunks_on_disk(&path, &plan, tree, &finished, drop_cache)
+        })
+        .await??;
+        let mut changed = 0;
+        for (index, hash) in on_disk {
+            let slot = index as usize;
+            match state.chunk_hashes.get(&index) {
+                Some(saved) if *saved != hash => {
+                    flags[slot] = false;
+                    changed += 1;
+                }
+                _ => hashes[slot] = Some(hash),
+            }
+        }
+        Ok(changed)
+    }
+
     /// Downloads every unfinished chunk of `segments` with work-stealing workers
     async fn download_ranges(
         &self,
@@ -1179,7 +1224,7 @@ impl Fetcher {
             None => None,
         };
 
-        let (mut state, plan, flags) = match resumed {
+        let (mut state, plan, mut flags) = match resumed {
             Some(resumed) => resumed,
             None => {
                 remove_if_exists(&paths.state)?;
@@ -1206,6 +1251,26 @@ impl Fetcher {
                 (state, plan, vec![false; count])
             }
         };
+        // a BLAKE3 comes from the chunks' hashes when the chunks are the subtrees of the file's
+        // tree; anything else reads the file back
+        let tree = match verification.digest() {
+            Some(ExpectedDigest::Blake3(_)) => plan.tree(),
+            _ => None,
+        };
+        let mut hashes: Vec<Option<PartHash>> = vec![None; flags.len()];
+        if let Some(tree) = tree {
+            let changed = self
+                .rehash_finished(paths, &plan, tree, &state, &mut flags, &mut hashes)
+                .await?;
+            if changed > 0 {
+                self.emit(FetchEvent::Restarting {
+                    source: source.clone(),
+                    reason: format!(
+                        "{changed} of the finished chunks changed on disk since they were downloaded; fetching them again"
+                    ),
+                });
+            }
+        }
         let already = flags.iter().filter(|done| **done).count() as u64;
         if already > 0 {
             self.emit(FetchEvent::Resuming {
@@ -1215,23 +1280,6 @@ impl Fetcher {
             });
         }
 
-        // a BLAKE3 comes from the chunks' hashes when the chunks are the subtrees of the file's
-        // tree and every finished chunk kept its hash; anything else reads the file back
-        let mut hashes: Vec<Option<PartHash>> = (0..plan.count())
-            .map(|index| state.chunk_hashes.get(&index).copied())
-            .collect();
-        let tree = match verification.digest() {
-            Some(ExpectedDigest::Blake3(_)) => plan.tree().filter(|_| {
-                flags
-                    .iter()
-                    .zip(&hashes)
-                    .all(|(&done, hash)| !done || hash.is_some())
-            }),
-            _ => None,
-        };
-        if tree.is_none() {
-            hashes.iter_mut().for_each(|hash| *hash = None);
-        }
         let reads_back = verification.digest().is_some() && tree.is_none();
         let sink = match (self.inner.config.write_mode, part.direct_align()) {
             (WriteMode::Direct, Some(align))
@@ -1678,6 +1726,63 @@ struct Checkpoint {
 /// Records finished chunks: every `interval`, syncs the `.part` data and then atomically rewrites
 /// the state, so the state never lists a chunk whose bytes might not be on disk; a final
 /// checkpoint runs once every worker has stopped, and the chunk hashes come back
+/// The hash of each chunk in `indices` as the part file at `path` holds it now, read with a
+/// thread per core
+fn hash_chunks_on_disk(
+    path: &Path,
+    plan: &ChunkPlan,
+    tree: PartTree,
+    indices: &[u64],
+    drop_cache: bool,
+) -> Result<Vec<(u64, PartHash)>> {
+    let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let hash_chunk = |index: u64| -> Result<PartHash> {
+        let range = plan.chunk(index).range;
+        let mut hasher = tree.part_hasher(index);
+        let block = usize::try_from(range.len()).map_or(HASH_BUFFER, |len| len.min(HASH_BUFFER));
+        let mut buffer = vec![0u8; block];
+        let mut offset = range.start();
+        while offset <= range.end() {
+            let take =
+                usize::try_from(range.end() - offset + 1).map_or(block, |left| left.min(block));
+            file.read_exact_at(&mut buffer[..take], offset)
+                .wrap_err_with(|| format!("reading {} at byte {offset}", path.display()))?;
+            hasher.update(&buffer[..take]);
+            offset += take as u64;
+        }
+        if drop_cache {
+            drop_page_cache(&file, range.start(), range.len());
+        }
+        Ok(tree.close(&hasher))
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(indices.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let hash_chunk = &hash_chunk;
+                scope.spawn(move || {
+                    indices
+                        .iter()
+                        .skip(worker)
+                        .step_by(workers)
+                        .map(|&index| Ok((index, hash_chunk(index)?)))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut hashes = Vec::with_capacity(indices.len());
+        for handle in handles {
+            let joined = handle
+                .join()
+                .map_err(|_| eyre!("hashing {} panicked", path.display()))?;
+            hashes.extend(joined?);
+        }
+        Ok(hashes)
+    })
+}
+
 async fn checkpoint_loop(
     mut done: mpsc::UnboundedReceiver<(u64, Option<PartHash>)>,
     part: Arc<PartFile>,
