@@ -962,26 +962,33 @@ impl Fetcher {
             }
         }
         let read_back = verification.digest().is_some() && computed.is_none();
-        if drop_cache && !read_back {
-            // nothing read the file back (which drops its pages itself), so its pages (a direct
-            // download's last block, or every page of a buffered one) go once here rather than
-            // chunk by chunk
-            part.drop_cache(0, 0);
-        }
-        std::fs::rename(&paths.part, &paths.dest)
-            .wrap_err_with(|| format!("moving {} into place", paths.part.display()))?;
-        remove_if_exists(&paths.state)?;
-        if let Some(parent) = paths
-            .dest
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            // best effort: make the rename itself durable
-            let _ = dir.sync_all();
-        }
-        drop(part);
-        Ok(())
+        let paths = paths.clone();
+        // the rename and the directory sync wait on the file system's journal, so they run on
+        // the blocking pool rather than stalling a runtime thread that other downloads share
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if drop_cache && !read_back {
+                // nothing read the file back (which drops its pages itself), so its pages (a
+                // direct download's last block, or every page of a buffered one) go once here
+                // rather than chunk by chunk
+                part.drop_cache(0, 0);
+            }
+            std::fs::rename(&paths.part, &paths.dest)
+                .wrap_err_with(|| format!("moving {} into place", paths.part.display()))?;
+            remove_if_exists(&paths.state)?;
+            if let Some(parent) = paths
+                .dest
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                // best effort: make the rename itself durable
+                let _ = dir.sync_all();
+            }
+            // the lock is held until the file is in place
+            drop(part);
+            Ok(())
+        })
+        .await?
     }
 
     /// Streams the whole body from offset 0 (a small file of known size, no range support, no

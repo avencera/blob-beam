@@ -368,9 +368,9 @@ impl TokenBucket {
         self.last = now;
         self.tokens -= bytes as f64;
         if self.tokens < 0.0 {
+            // the debt stays: the next call credits the whole time since `last`, so a sleep
+            // that overshoots (timers under load) is not lost from the rate
             tokio::time::sleep(Duration::from_secs_f64(-self.tokens / self.bytes_per_sec)).await;
-            self.last = Instant::now();
-            self.tokens = 0.0;
         }
     }
 }
