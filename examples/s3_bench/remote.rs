@@ -193,6 +193,10 @@ pub struct VerifyArgs {
     /// HEAD every split part and every object over 64 MiB, and every Nth other object
     #[arg(long, default_value_t = 40)]
     pub sample_every: usize,
+    /// Check the listing's keys and sizes only, with no `HeadObject` (for a source prefix whose
+    /// downloads are then checked against the manifest's BLAKE3)
+    #[arg(long)]
+    pub list_only: bool,
     /// Requests at once
     #[arg(long, default_value_t = 64)]
     pub concurrency: usize,
@@ -527,7 +531,8 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
         .iter()
         .enumerate()
         .filter(|(index, object)| {
-            object.whole_parts.is_some() || object.size > 64 << 20 || index % every == 0
+            !args.list_only
+                && (object.whole_parts.is_some() || object.size > 64 << 20 || index % every == 0)
         })
         .map(|(_, object)| object)
         .collect();

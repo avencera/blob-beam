@@ -20,6 +20,11 @@ All notable changes to blob-beam are listed here. The format follows
   someone with write access to the bucket. Streams and growing files refuse the mode.
 - `UploadOutcome::holds_source`, `BulkUploadReport::already_stored` and
   `UploadEvent::Comparing`.
+- A real-S3 download benchmark: `s3-bench download` fetches a staged prefix as `get`, `sync`
+  or `pull-stage` would (with or without BLAKE3), `check-download` compares the result with
+  the manifest, `netsample --direction receive` samples a downloader's connections, `steady`
+  reads a download's or another tool's steady phase, and `bench/p4-job.sh` runs it all with
+  s5cmd and the AWS CLI (CRT) as `BENCH_PLAN=p4-download`.
 
 ### Changed
 

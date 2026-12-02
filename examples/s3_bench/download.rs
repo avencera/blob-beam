@@ -1,0 +1,838 @@
+//! `download`: a staged prefix back to a fresh local directory through blob-beam's bulk
+//! downloader (`run_bulk`, the engine behind `sync`, `manifest` and `pull-stage`), in one of
+//! three shapes:
+//!
+//! - `get`: every staged object of the run's files, named from the manifest and fetched as it is
+//!   in S3, so a split file stays `<name>.part-NNNN` objects: the same objects s5cmd and the AWS
+//!   CLI fetch
+//! - `sync`: the prefix as `blob-beam sync` fetches it, one `ListObjectsV2` listing and then
+//!   every listed object, with no content digest
+//! - `stage`: `pull-stage`'s plan over SigV4 S3 instead of CloudFront: every object, then each
+//!   split file joined from its parts (which are then removed)
+//!
+//! With `--blake3`, `get` and `stage` check every object, and `stage` every joined file, against
+//! the manifest's BLAKE3 before moving it into place, as `pull-stage` does by default.
+//! `check-download` then compares the directory with the manifest, outside the timed run
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
+use blob_beam::engine::{FetchEvent, Verification};
+use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
+use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync};
+use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
+use blob_beam::upload::walk_tree;
+use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
+use clap::{Args, ValueEnum};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use serde::Serialize;
+
+use crate::remote::S3Args;
+use crate::tree::{ExpectedObject, FileSet, Manifest};
+
+/// How a run fetches the prefix
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Every staged object, named from the manifest, as it is in S3
+    Get,
+    /// One listing of the prefix, then every listed object (no digests, `--files all` only)
+    Sync,
+    /// Every staged object, then each split file joined from its parts
+    Stage,
+}
+
+/// `download` arguments
+#[derive(Args, Debug)]
+pub struct DownloadArgs {
+    /// The manifest `gen` wrote
+    #[arg(long)]
+    pub manifest: PathBuf,
+    #[command(flatten)]
+    pub s3: S3Args,
+    /// The files to fetch
+    #[arg(long, value_enum, default_value_t = FileSet::All)]
+    pub files: FileSet,
+    /// How to fetch them
+    #[arg(long, value_enum)]
+    pub mode: Mode,
+    /// Check every object (and in `stage` every joined file) against the manifest's BLAKE3
+    /// before moving it into place; `sync` takes no digests
+    #[arg(long)]
+    pub blake3: bool,
+    /// The directory to fill (created; must be missing or empty)
+    #[arg(long)]
+    pub dest: PathBuf,
+    /// Name of this run in the results
+    #[arg(long)]
+    pub label: String,
+    /// Requests in flight (the transport's connection budget)
+    #[arg(long, default_value_t = 64)]
+    pub connections: usize,
+    /// Range workers per file [default: --connections, so one large file can fill the budget]
+    #[arg(long)]
+    pub concurrency: Option<usize>,
+    /// The largest range one request covers
+    #[arg(long, default_value = "16MiB")]
+    pub chunk_size: ByteSize,
+    /// Files up to this size download as one stream
+    #[arg(long, default_value = "4MiB")]
+    pub min_parallel_size: ByteSize,
+    /// Files downloaded at once (their range workers share the connection budget)
+    #[arg(long, default_value_t = 32)]
+    pub file_concurrency: usize,
+    /// Where the JSON result goes
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Counter sampling period in milliseconds
+    #[arg(long, default_value_t = 250)]
+    pub sample_ms: u64,
+}
+
+/// The content check a `get` or `stage` run makes as it downloads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Digest {
+    Blake3,
+    None,
+}
+
+/// What one run fetches and checks, parsed from the arguments so `sync` can never carry a
+/// digest or a file subset
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Get(FileSet, Digest),
+    Sync,
+    Stage(FileSet, Digest),
+}
+
+impl Shape {
+    fn of(args: &DownloadArgs) -> Result<Self> {
+        let digest = if args.blake3 {
+            Digest::Blake3
+        } else {
+            Digest::None
+        };
+        Ok(match args.mode {
+            Mode::Get => Self::Get(args.files, digest),
+            Mode::Stage => Self::Stage(args.files, digest),
+            Mode::Sync => {
+                ensure!(!args.blake3, "sync takes no digests; drop --blake3");
+                ensure!(
+                    args.files == FileSet::All,
+                    "sync fetches the whole prefix; use --files all"
+                );
+                Self::Sync
+            }
+        })
+    }
+}
+
+/// The settings a run used
+#[derive(Debug, Serialize)]
+pub struct Settings {
+    connections: usize,
+    concurrency: usize,
+    chunk_size: u64,
+    min_parallel_size: u64,
+    file_concurrency: usize,
+    drop_page_cache: bool,
+    max_retries: u32,
+}
+
+/// One counter sample: milliseconds since start and bytes received
+type Sample = (u64, u64);
+
+/// What one run did
+#[derive(Debug, Serialize)]
+pub struct DownloadResult {
+    label: String,
+    tool: &'static str,
+    version: &'static str,
+    mode: Mode,
+    files: FileSet,
+    blake3: bool,
+    settings: Settings,
+    prefix: String,
+    /// Objects fetched
+    objects: usize,
+    /// Split files joined from their parts (`stage` only)
+    joined: usize,
+    /// Bytes of the objects fetched
+    total_bytes: u64,
+    /// Bytes the fetcher received, retried ranges included
+    fetched_bytes: u64,
+    wall_secs: f64,
+    gb_per_sec: f64,
+    gib_per_sec: f64,
+    objects_per_sec: f64,
+    /// Request retries the reports count
+    retries: u64,
+    /// Retry events seen
+    retry_events: u64,
+    /// Retry events for `503` or `SlowDown`
+    slowdown_503: u64,
+    /// `[ms, bytes received]`
+    timeline: Vec<Sample>,
+}
+
+/// One staged object as a bulk file under `prefix`
+fn bulk_file(
+    resolver: &SourceResolver,
+    bucket: &BucketName,
+    prefix: &str,
+    object: &ExpectedObject,
+    digest: Digest,
+) -> Result<BulkFile> {
+    let key = format!("{prefix}{}", object.key);
+    Ok(BulkFile {
+        object: resolver.resolve(&ObjectSource::S3(S3Object {
+            bucket: bucket.clone(),
+            key: key.parse()?,
+        }))?,
+        rel_path: object.key.parse()?,
+        verification: verification(&object.blake3, digest)?,
+        size: Some(object.size),
+    })
+}
+
+fn verification(blake3: &str, digest: Digest) -> Result<Verification> {
+    Ok(match digest {
+        Digest::Blake3 => Verification::Digest(ExpectedDigest::Blake3(blake3.parse()?)),
+        Digest::None => Verification::None,
+    })
+}
+
+/// Each split file's parts in order and its whole BLAKE3, by path
+fn joins_of(objects: &[&ExpectedObject], digest: Digest) -> Result<Vec<BulkJoin>> {
+    let mut split: BTreeMap<&str, (Vec<&ExpectedObject>, &str, u64)> = BTreeMap::new();
+    for object in objects {
+        if let (Some(whole), Some(parts)) = (&object.whole_blake3, object.whole_parts) {
+            let entry = split
+                .entry(&object.file)
+                .or_insert_with(|| (Vec::new(), whole, parts));
+            entry.0.push(object);
+        }
+    }
+    split
+        .into_iter()
+        .map(|(file, (mut parts, whole, count))| {
+            ensure!(
+                parts.len() as u64 == count,
+                "{file} has {} parts in the manifest, which says {count}",
+                parts.len()
+            );
+            // `.part-NNNN` keys sort in part order
+            parts.sort_by(|a, b| a.key.cmp(&b.key));
+            Ok(BulkJoin {
+                rel_path: file.parse()?,
+                parts: parts
+                    .iter()
+                    .map(|part| part.key.parse())
+                    .collect::<Result<Vec<SafeRelPath>>>()?,
+                verification: verification(whole, digest)?,
+            })
+        })
+        .collect()
+}
+
+/// The bulk plan for `shape`: from the manifest for `get` and `stage`, from one listing for
+/// `sync` (so that run's wall time includes it, as `blob-beam sync`'s does)
+async fn plan(
+    shape: Shape,
+    manifest: &Manifest,
+    fetcher: &Fetcher,
+    args: &S3Args,
+) -> Result<BulkPlan> {
+    let resolver = args.resolver()?;
+    let bucket: BucketName = args.bucket.parse()?;
+    let prefix = args.prefix()?;
+    let from_manifest = |files: FileSet, digest: Digest| -> Result<(BulkPlan, Vec<_>)> {
+        let objects = manifest.objects_in(files)?;
+        let plan = BulkPlan {
+            files: objects
+                .iter()
+                .map(|object| bulk_file(&resolver, &bucket, prefix.as_str(), object, digest))
+                .collect::<Result<_>>()?,
+            joins: Vec::new(),
+        };
+        Ok((plan, objects))
+    };
+    match shape {
+        Shape::Get(files, digest) => Ok(from_manifest(files, digest)?.0),
+        Shape::Stage(files, digest) => {
+            let (mut plan, objects) = from_manifest(files, digest)?;
+            plan.joins = joins_of(&objects, digest)?;
+            Ok(plan)
+        }
+        Shape::Sync => {
+            let target = S3PrefixUrl { bucket, prefix };
+            let filter = SyncFilter::default();
+            let listed = list_objects(fetcher, &resolver, &target, &filter).await?;
+            plan_sync(&resolver, &target, listed, &filter)
+        }
+    }
+}
+
+/// Fails unless `dir` is missing or an empty directory, so every run writes every file anew
+fn fresh_dir(dir: &Path) -> Result<()> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => ensure!(entries.next().is_none(), "{} is not empty", dir.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).wrap_err_with(|| format!("reading {}", dir.display())),
+    }
+    Ok(())
+}
+
+/// Runs the download and writes its result
+pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
+    let shape = Shape::of(args)?;
+    fresh_dir(&args.dest)?;
+    let manifest = Manifest::load(&args.manifest)?;
+    let connections = NonZeroUsize::new(args.connections)
+        .ok_or_else(|| eyre!("--connections must be positive"))?;
+    let concurrency = NonZeroUsize::new(args.concurrency.unwrap_or(args.connections))
+        .ok_or_else(|| eyre!("--concurrency must be positive"))?;
+    let config = FetchConfig {
+        concurrency,
+        chunk_size: NonZeroU64::new(args.chunk_size.0)
+            .ok_or_else(|| eyre!("--chunk-size must be positive"))?,
+        min_parallel_size: args.min_parallel_size.0,
+        ..FetchConfig::default()
+    };
+    let options = BulkOptions {
+        file_concurrency: NonZeroUsize::new(args.file_concurrency)
+            .ok_or_else(|| eyre!("--file-concurrency must be positive"))?,
+        keep_parts: false,
+        force: false,
+    };
+    let settings = Settings {
+        connections: connections.get(),
+        concurrency: concurrency.get(),
+        chunk_size: config.chunk_size.get(),
+        min_parallel_size: config.min_parallel_size,
+        file_concurrency: options.file_concurrency.get(),
+        drop_page_cache: config.drop_page_cache,
+        max_retries: config.retry.max_retries,
+    };
+    let retry_events = Arc::new(AtomicU64::new(0));
+    let slowdowns = Arc::new(AtomicU64::new(0));
+    let events = {
+        let (retry_events, slowdowns) = (retry_events.clone(), slowdowns.clone());
+        Arc::new(move |event: &FetchEvent| {
+            if let FetchEvent::Retrying { reason, .. } = event {
+                retry_events.fetch_add(1, Ordering::Relaxed);
+                // the reason names the object, whose key may hold "503"
+                if reason.contains("returned 503") || reason.contains("SlowDown") {
+                    slowdowns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            eprintln!("download: {event}");
+        })
+    };
+    let transport = Transport::new(TransportConfig {
+        connections,
+        ..TransportConfig::default()
+    })?;
+    let fetcher = Fetcher::with_transport(transport, config, events);
+
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let fetcher = fetcher.clone();
+        let stop = stop.clone();
+        let period = Duration::from_millis(args.sample_ms.max(10));
+        let label = args.label.clone();
+        tokio::spawn(async move {
+            let mut samples: Vec<Sample> = Vec::new();
+            let mut tick = tokio::time::interval(period);
+            let mut last_beat = (Instant::now(), 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                tick.tick().await;
+                let received = fetcher.bytes_received();
+                samples.push((started.elapsed().as_millis() as u64, received));
+                if last_beat.0.elapsed() >= Duration::from_secs(5) {
+                    let rate =
+                        (received - last_beat.1) as f64 / 1e9 / last_beat.0.elapsed().as_secs_f64();
+                    eprintln!(
+                        "download {label}: {:.0}s {:.1} GiB received, {rate:.2} GB/s",
+                        started.elapsed().as_secs_f64(),
+                        received as f64 / (1u64 << 30) as f64,
+                    );
+                    last_beat = (Instant::now(), received);
+                }
+            }
+            samples
+        })
+    };
+    let outcome: Result<(BulkPlanSize, BulkReport)> = async {
+        let plan = plan(shape, &manifest, &fetcher, &args.s3).await?;
+        let size = BulkPlanSize::of(&plan)?;
+        let report = run_bulk(&fetcher, plan, &args.dest, options).await?;
+        Ok((size, report))
+    }
+    .await;
+    let wall_secs = started.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    // a tick that raced the end of the run would add an idle sample after it
+    let end_ms = (wall_secs * 1000.0) as u64;
+    let mut timeline: Vec<Sample> = sampler
+        .await?
+        .into_iter()
+        .filter(|sample| sample.0 <= end_ms)
+        .collect();
+    let (size, report) = outcome?;
+    // the last bytes land between the last tick and the end
+    timeline.push((end_ms, fetcher.bytes_received()));
+    ensure!(
+        report.files.len() == size.objects && report.skipped_parts.is_empty(),
+        "{}: {} of {} objects reported, {} parts skipped; the destination was not fresh",
+        args.label,
+        report.files.len(),
+        size.objects,
+        report.skipped_parts.len()
+    );
+    let (mode, files) = match shape {
+        Shape::Get(files, _) => (Mode::Get, files),
+        Shape::Sync => (Mode::Sync, FileSet::All),
+        Shape::Stage(files, _) => (Mode::Stage, files),
+    };
+    let result = DownloadResult {
+        label: args.label.clone(),
+        tool: "blob-beam",
+        version: env!("CARGO_PKG_VERSION"),
+        mode,
+        files,
+        blake3: args.blake3,
+        settings,
+        prefix: args.s3.prefix.clone(),
+        objects: size.objects,
+        joined: report.joined.iter().filter(|(_, built)| *built).count(),
+        total_bytes: size.bytes,
+        fetched_bytes: report.fetched_bytes(),
+        wall_secs,
+        gb_per_sec: size.bytes as f64 / 1e9 / wall_secs,
+        gib_per_sec: size.bytes as f64 / (1u64 << 30) as f64 / wall_secs,
+        objects_per_sec: size.objects as f64 / wall_secs,
+        retries: report.files.iter().map(|file| file.retries).sum(),
+        retry_events: retry_events.load(Ordering::Relaxed),
+        slowdown_503: slowdowns.load(Ordering::Relaxed),
+        timeline,
+    };
+    std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
+    Ok(result)
+}
+
+/// A plan's object count and bytes
+struct BulkPlanSize {
+    objects: usize,
+    bytes: u64,
+}
+
+impl BulkPlanSize {
+    fn of(plan: &BulkPlan) -> Result<Self> {
+        let mut bytes = 0;
+        for file in &plan.files {
+            bytes += file
+                .size
+                .ok_or_else(|| eyre!("{} has no listed size", file.rel_path))?;
+        }
+        ensure!(!plan.files.is_empty(), "nothing to download");
+        Ok(Self {
+            objects: plan.files.len(),
+            bytes,
+        })
+    }
+}
+
+/// How a downloaded directory is laid out
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layout {
+    /// One file per staged object, split files as `<name>.part-NNNN` (`get`, `sync` and the
+    /// tools)
+    Objects,
+    /// One file per tree file, split files joined (`stage`)
+    Files,
+}
+
+/// Which downloaded files `check-download` hashes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hashing {
+    /// Every file
+    All,
+    /// Every file over 64 MiB and every Nth other file
+    Sample,
+    /// None; names and sizes only
+    None,
+}
+
+/// `check-download` arguments
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// The manifest `gen` wrote
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// The downloaded directory
+    #[arg(long)]
+    pub dir: PathBuf,
+    /// The files the run fetched
+    #[arg(long, value_enum, default_value_t = FileSet::All)]
+    pub files: FileSet,
+    /// How the run laid them out
+    #[arg(long, value_enum)]
+    pub layout: Layout,
+    /// Which files to hash with BLAKE3 against the manifest
+    #[arg(long, value_enum, default_value_t = Hashing::Sample)]
+    pub blake3: Hashing,
+    /// With `--blake3 sample`, hash every Nth file of 64 MiB or less
+    #[arg(long, default_value_t = 40)]
+    pub sample_every: usize,
+    /// Where the JSON result goes (stdout too)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+/// What `check-download` found
+#[derive(Debug, Default, Serialize)]
+pub struct CheckReport {
+    /// The directory checked
+    pub dir: String,
+    /// The files checked
+    pub files: Option<FileSet>,
+    /// Their layout
+    pub layout: Option<Layout>,
+    /// Which were hashed
+    pub blake3: Option<Hashing>,
+    /// Files the manifest expects
+    pub expected: usize,
+    /// Files found
+    pub found: usize,
+    /// Expected bytes
+    pub expected_bytes: u64,
+    /// Bytes found
+    pub found_bytes: u64,
+    /// Expected but not found
+    pub missing: usize,
+    /// Found but not expected (a leftover working file counts)
+    pub extra: usize,
+    /// Found with another size
+    pub size_mismatches: usize,
+    /// Files hashed
+    pub hashed: usize,
+    /// Bytes hashed
+    pub hashed_bytes: u64,
+    /// Hashed files whose BLAKE3 matched
+    pub blake3_ok: usize,
+    /// Seconds the check took
+    pub secs: f64,
+    /// The first problems found
+    pub problems: Vec<String>,
+    /// Whether everything checked out
+    pub ok: bool,
+}
+
+/// Every file `layout` puts in the directory, by relative path: its size and BLAKE3
+fn expected_files(
+    manifest: &Manifest,
+    files: FileSet,
+    layout: Layout,
+) -> Result<BTreeMap<String, (u64, String)>> {
+    let objects = manifest.objects_in(files)?;
+    Ok(match layout {
+        Layout::Objects => objects
+            .iter()
+            .map(|object| (object.key.clone(), (object.size, object.blake3.clone())))
+            .collect(),
+        Layout::Files => {
+            let sizes = manifest.files_in(files);
+            let mut expected = BTreeMap::new();
+            for object in objects {
+                // a split file's BLAKE3 is its parts' whole-blake3; any other file is one object
+                let blake3 = object.whole_blake3.as_ref().unwrap_or(&object.blake3);
+                let size = sizes
+                    .get(object.file.as_str())
+                    .ok_or_else(|| eyre!("{} is not in the manifest's files", object.file))?
+                    .size;
+                expected.insert(object.file.clone(), (size, blake3.clone()));
+            }
+            expected
+        }
+    })
+}
+
+/// The BLAKE3 of a file, read with mmap and hashed on every core
+fn blake3_of(path: &Path) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_mmap_rayon(path)
+        .wrap_err_with(|| format!("hashing {}", path.display()))?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Compares the directory with the manifest: exactly the expected names and sizes, then the
+/// BLAKE3 of the files `--blake3` picks
+pub fn check(args: &CheckArgs) -> Result<CheckReport> {
+    let started = Instant::now();
+    let manifest = Manifest::load(&args.manifest)?;
+    let expected = expected_files(&manifest, args.files, args.layout)?;
+    let found: BTreeMap<String, (PathBuf, u64)> = walk_tree(&args.dir)?
+        .into_iter()
+        .map(|file| {
+            let size = std::fs::metadata(&file.path)
+                .wrap_err_with(|| format!("reading {}", file.path.display()))?
+                .len();
+            Ok((file.rel_path, (file.path, size)))
+        })
+        .collect::<Result<_>>()?;
+    let mut report = CheckReport {
+        dir: args.dir.display().to_string(),
+        files: Some(args.files),
+        layout: Some(args.layout),
+        blake3: Some(args.blake3),
+        expected: expected.len(),
+        found: found.len(),
+        expected_bytes: expected.values().map(|(size, _)| size).sum(),
+        found_bytes: found.values().map(|(_, size)| size).sum(),
+        ..CheckReport::default()
+    };
+    let mut problems = Vec::new();
+    for path in found.keys() {
+        if !expected.contains_key(path) {
+            report.extra += 1;
+            problems.push(format!("{path}: not expected"));
+        }
+    }
+    let every = args.sample_every.max(1);
+    for (index, (path, (size, blake3))) in expected.iter().enumerate() {
+        let Some((on_disk, found_size)) = found.get(path) else {
+            report.missing += 1;
+            problems.push(format!("{path}: missing"));
+            continue;
+        };
+        if found_size != size {
+            report.size_mismatches += 1;
+            problems.push(format!("{path}: {found_size} bytes != {size}"));
+            continue;
+        }
+        let hash = match args.blake3 {
+            Hashing::All => true,
+            Hashing::Sample => *size > 64 << 20 || index % every == 0,
+            Hashing::None => false,
+        };
+        if hash {
+            report.hashed += 1;
+            report.hashed_bytes += size;
+            let actual = blake3_of(on_disk)?;
+            if actual == *blake3 {
+                report.blake3_ok += 1;
+            } else {
+                problems.push(format!("{path}: BLAKE3 {actual} != {blake3}"));
+            }
+        }
+    }
+    report.secs = started.elapsed().as_secs_f64();
+    report.ok = problems.is_empty();
+    problems.truncate(30);
+    report.problems = problems;
+    Ok(report)
+}
+
+/// `keys` arguments
+#[derive(Args, Debug)]
+pub struct KeysArgs {
+    /// The manifest `gen` wrote
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// The files whose staged objects to list
+    #[arg(long, value_enum, default_value_t = FileSet::All)]
+    pub files: FileSet,
+}
+
+/// The staged keys of the files in the set, relative to the prefix, one per line
+pub fn keys(args: &KeysArgs) -> Result<String> {
+    let manifest = Manifest::load(&args.manifest)?;
+    let objects = manifest.objects_in(args.files)?;
+    ensure!(
+        !objects.is_empty(),
+        "the manifest has no {:?} objects",
+        args.files
+    );
+    for object in &objects {
+        // the tools' command lines carry the keys unquoted
+        if !object
+            .key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+        {
+            bail!("{} is not a plain key", object.key);
+        }
+    }
+    Ok(objects
+        .iter()
+        .map(|object| format!("{}\n", object.key))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::ExpectedFile;
+
+    fn manifest() -> Manifest {
+        let object = |key: &str, file: &str, size, blake3: &str, whole: Option<(&str, u64)>| {
+            ExpectedObject {
+                key: key.to_string(),
+                file: file.to_string(),
+                size,
+                blake3: blake3.to_string(),
+                crc64nvme: String::new(),
+                whole_blake3: whole.map(|(hash, _)| hash.to_string()),
+                whole_parts: whole.map(|(_, parts)| parts),
+            }
+        };
+        let file = |path: &str, size, large| ExpectedFile {
+            path: path.to_string(),
+            size,
+            crc64nvme: String::new(),
+            large,
+        };
+        Manifest {
+            seed: 1,
+            split_bytes: 4,
+            files: vec![file("big", 6, true), file("small", 3, false)],
+            total_bytes: 9,
+            objects: vec![
+                // out of order, so the join must sort its parts
+                object("big.part-0001", "big", 2, "p1", Some(("whole", 2))),
+                object("big.part-0000", "big", 4, "p0", Some(("whole", 2))),
+                object("small", "small", 3, "s", None),
+            ],
+        }
+    }
+
+    #[test]
+    fn layouts_expect_objects_or_joined_files() {
+        let manifest = manifest();
+        let objects = expected_files(&manifest, FileSet::All, Layout::Objects).unwrap();
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            ["big.part-0000", "big.part-0001", "small"]
+        );
+        assert_eq!(objects["big.part-0001"], (2, "p1".to_string()));
+        let files = expected_files(&manifest, FileSet::All, Layout::Files).unwrap();
+        assert_eq!(files.len(), 2);
+        // a joined file is checked against its whole BLAKE3 at its whole size
+        assert_eq!(files["big"], (6, "whole".to_string()));
+        assert_eq!(files["small"], (3, "s".to_string()));
+        let large = expected_files(&manifest, FileSet::Large, Layout::Files).unwrap();
+        assert_eq!(large.keys().collect::<Vec<_>>(), ["big"]);
+    }
+
+    #[test]
+    fn joins_list_parts_in_order_and_need_all_of_them() {
+        let manifest = manifest();
+        let objects = manifest.objects_in(FileSet::All).unwrap();
+        let joins = joins_of(&objects, Digest::None).unwrap();
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].rel_path.as_str(), "big");
+        let parts: Vec<&str> = joins[0].parts.iter().map(SafeRelPath::as_str).collect();
+        assert_eq!(parts, ["big.part-0000", "big.part-0001"]);
+        assert_eq!(joins[0].verification, Verification::None);
+        // a manifest that lost a part cannot be joined
+        assert!(joins_of(&objects[1..], Digest::None).is_err());
+    }
+
+    #[test]
+    fn check_finds_missing_extra_resized_and_corrupt_files() {
+        let manifest = manifest();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("manifest.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let dir = work.path().join("out");
+        std::fs::create_dir(&dir).unwrap();
+        let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+        let mut manifest = manifest;
+        manifest.objects[2].blake3 = hash(b"abc");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(dir.join("small"), b"abc").unwrap();
+        std::fs::write(dir.join("big.part-0000"), b"abcd").unwrap();
+        let args = |blake3| CheckArgs {
+            manifest: path.clone(),
+            dir: dir.clone(),
+            files: FileSet::All,
+            layout: Layout::Objects,
+            blake3,
+            sample_every: 40,
+            out: None,
+        };
+        let report = check(&args(Hashing::All)).unwrap();
+        // big.part-0001 is missing, and part 0000's hash is not "p0"
+        assert_eq!(
+            (report.missing, report.extra, report.size_mismatches),
+            (1, 0, 0)
+        );
+        assert_eq!((report.hashed, report.blake3_ok), (2, 1));
+        assert!(!report.ok);
+
+        // a leftover working file is extra, and a resized file is not hashed
+        std::fs::write(dir.join("big.part-0001"), b"abc").unwrap();
+        std::fs::write(dir.join("small.blob-beam.part"), b"").unwrap();
+        let report = check(&args(Hashing::None)).unwrap();
+        assert_eq!(
+            (report.missing, report.extra, report.size_mismatches),
+            (0, 1, 1)
+        );
+        assert_eq!(report.hashed, 0);
+
+        // the right bytes everywhere pass
+        std::fs::remove_file(dir.join("small.blob-beam.part")).unwrap();
+        std::fs::write(dir.join("big.part-0001"), b"ef").unwrap();
+        manifest.objects[0].blake3 = hash(b"ef");
+        manifest.objects[1].blake3 = hash(b"abcd");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let report = check(&args(Hashing::All)).unwrap();
+        assert!(report.ok, "{:?}", report.problems);
+        assert_eq!((report.found, report.found_bytes), (3, 9));
+    }
+
+    #[test]
+    fn sync_takes_no_digest_or_subset() {
+        let args = |mode, files, blake3| DownloadArgs {
+            manifest: PathBuf::new(),
+            s3: S3Args {
+                bucket: "b".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint: None,
+                prefix: "p/".to_string(),
+            },
+            files,
+            mode,
+            blake3,
+            dest: PathBuf::new(),
+            label: "l".to_string(),
+            connections: 1,
+            concurrency: None,
+            chunk_size: ByteSize(1),
+            min_parallel_size: ByteSize(1),
+            file_concurrency: 1,
+            out: PathBuf::new(),
+            sample_ms: 1,
+        };
+        assert_eq!(
+            Shape::of(&args(Mode::Sync, FileSet::All, false)).unwrap(),
+            Shape::Sync
+        );
+        assert!(Shape::of(&args(Mode::Sync, FileSet::All, true)).is_err());
+        assert!(Shape::of(&args(Mode::Sync, FileSet::Large, false)).is_err());
+        assert_eq!(
+            Shape::of(&args(Mode::Stage, FileSet::Large, true)).unwrap(),
+            Shape::Stage(FileSet::Large, Digest::Blake3)
+        );
+    }
+}

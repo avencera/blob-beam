@@ -1,9 +1,10 @@
-//! `netsample`: runs any uploader as a child and samples its TCP connections with `ss`, so the
-//! reference and blob-beam are measured by the same tool-independent counter
+//! `netsample`: runs any uploader or downloader as a child and samples its TCP connections with
+//! `ss`, so the other tools and blob-beam are measured by the same tool-independent counter
 //!
-//! Every period it reads `bytes_acked` of each established connection to `--port` that the
-//! child opened (connections that existed before it started are left out). A connection is
-//! active in a period when its acknowledged bytes grew. Per connection and per peer address it
+//! Every period it reads `bytes_acked` (`--direction send`, uploads) or `bytes_received`
+//! (`--direction receive`, downloads) of each established connection to `--port` that the child
+//! opened (connections that existed before it started are left out). A connection is active in
+//! a period when that count grew. Per connection and per peer address it
 //! reports the rate while active, which shows whether some S3 front ends are slower than
 //! others (what an IP-rotating resolver or hedging would fix)
 
@@ -15,11 +16,32 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail};
 use serde::Serialize;
 
 use crate::stats::{RateStats, StreamStats};
+
+/// Which way the sampled bytes go
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Direction {
+    /// Bytes sent and acknowledged (`bytes_acked`), for uploads
+    #[default]
+    Send,
+    /// Bytes received (`bytes_received`), for downloads
+    Receive,
+}
+
+impl Direction {
+    /// The `ss -i` field that counts this direction's bytes
+    fn field(self) -> &'static str {
+        match self {
+            Self::Send => "bytes_acked:",
+            Self::Receive => "bytes_received:",
+        }
+    }
+}
 
 /// `netsample` arguments
 #[derive(Args, Debug)]
@@ -33,6 +55,9 @@ pub struct NetArgs {
     /// Sampling period in milliseconds
     #[arg(long, default_value_t = 250)]
     pub interval_ms: u64,
+    /// Which bytes to count
+    #[arg(long, value_enum, default_value_t = Direction::Send)]
+    pub direction: Direction,
     /// Where the JSON result goes
     #[arg(long)]
     pub out: PathBuf,
@@ -44,26 +69,26 @@ pub struct NetArgs {
     pub command: Vec<String>,
 }
 
-/// One connection's socket line and its acknowledged bytes
+/// One connection's socket line and its bytes in the sampled direction
 struct Socket {
     key: String,
     peer: String,
-    acked: u64,
+    bytes: u64,
 }
 
 /// Parses `ss -tinH state established` output: a socket line, then its indented info line
-fn parse_ss(text: &str) -> Vec<Socket> {
+fn parse_ss(text: &str, direction: Direction) -> Vec<Socket> {
     let mut sockets = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in text.lines() {
         if line.starts_with(char::is_whitespace) {
             if let Some((key, peer)) = current.take() {
-                let acked = line
+                let bytes = line
                     .split_whitespace()
-                    .find_map(|field| field.strip_prefix("bytes_acked:"))
+                    .find_map(|field| field.strip_prefix(direction.field()))
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0);
-                sockets.push(Socket { key, peer, acked });
+                sockets.push(Socket { key, peer, bytes });
             }
         } else {
             // Recv-Q Send-Q Local:Port Peer:Port
@@ -81,7 +106,7 @@ fn parse_ss(text: &str) -> Vec<Socket> {
     sockets
 }
 
-fn snapshot(port: u16) -> Result<Vec<Socket>> {
+fn snapshot(port: u16, direction: Direction) -> Result<Vec<Socket>> {
     let filter = format!("( dport = :{port} )");
     let output = Command::new("ss")
         .args(["-tinH", "state", "established", &filter])
@@ -90,14 +115,17 @@ fn snapshot(port: u16) -> Result<Vec<Socket>> {
     if !output.status.success() {
         bail!("ss failed: {}", String::from_utf8_lossy(&output.stderr));
     }
-    Ok(parse_ss(&String::from_utf8_lossy(&output.stdout)))
+    Ok(parse_ss(
+        &String::from_utf8_lossy(&output.stdout),
+        direction,
+    ))
 }
 
 #[derive(Default)]
 struct Conn {
     peer: String,
     bytes: u64,
-    /// Seconds between this connection's samples in which its acknowledged bytes grew
+    /// Seconds between this connection's samples in which its bytes grew
     active_secs: f64,
 }
 
@@ -119,14 +147,16 @@ pub struct NetResult {
     pub exit_code: Option<i32>,
     wall_secs: f64,
     interval_ms: u64,
-    /// Bytes acknowledged on the child's connections
-    bytes_acked: u64,
+    /// Which bytes were counted
+    direction: Direction,
+    /// Bytes sent and acknowledged, or received, on the child's connections
+    bytes: u64,
     gb_per_sec: f64,
     /// Connections the child opened
     connections: usize,
     /// Distinct peer addresses
     peers: usize,
-    /// Connections whose acknowledged bytes grew, every sample
+    /// Connections whose bytes grew, every sample
     active_streams: StreamStats,
     /// Established connections of the child, every sample
     established: StreamStats,
@@ -140,13 +170,16 @@ pub struct NetResult {
     retry_lines: usize,
     /// Retry lines for an HTTP `503` or `SlowDown`
     slowdown_lines: usize,
-    /// `[ms, established, active, bytes acked in the period]`
+    /// `[ms, established, active, bytes moved in the period]`
     timeline: Vec<(u64, usize, usize, u64)>,
 }
 
 /// Runs the command, sampling until it exits
 pub fn run(args: &NetArgs) -> Result<NetResult> {
-    let before: HashSet<String> = snapshot(args.port)?.into_iter().map(|s| s.key).collect();
+    let before: HashSet<String> = snapshot(args.port, args.direction)?
+        .into_iter()
+        .map(|s| s.key)
+        .collect();
     let log =
         File::create(&args.log).wrap_err_with(|| format!("creating {}", args.log.display()))?;
     let started = Instant::now();
@@ -190,7 +223,7 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let sockets = match snapshot(args.port) {
+        let sockets = match snapshot(args.port, args.direction) {
             Ok(sockets) => sockets,
             Err(error) => {
                 // a sampler that gives up must not leave the uploader running behind the job
@@ -210,9 +243,9 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
             }
             established += 1;
             let delta = socket
-                .acked
+                .bytes
                 .saturating_sub(last.get(&socket.key).copied().unwrap_or(0));
-            last.insert(socket.key.clone(), socket.acked);
+            last.insert(socket.key.clone(), socket.bytes);
             let conn = conns.entry(socket.key).or_default();
             conn.peer = socket.peer;
             if delta > 0 {
@@ -231,7 +264,7 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
         ));
         if beat.0.elapsed() >= Duration::from_secs(5) {
             eprintln!(
-                "netsample {}: {:.0}s {active} active of {established} connections, {:.2} GB/s, {:.1} GiB acked",
+                "netsample {}: {:.0}s {active} active of {established} connections, {:.2} GB/s, {:.1} GiB moved",
                 args.label,
                 started.elapsed().as_secs_f64(),
                 (total - beat.1) as f64 / 1e9 / beat.0.elapsed().as_secs_f64(),
@@ -308,7 +341,8 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
         exit_code: status.code(),
         wall_secs,
         interval_ms: args.interval_ms,
-        bytes_acked: total,
+        direction: args.direction,
+        bytes: total,
         gb_per_sec: total as f64 / 1e9 / wall_secs,
         connections: conns.len(),
         peers: peers.len(),
@@ -330,12 +364,16 @@ mod tests {
     #[test]
     fn parses_socket_and_info_lines() {
         let text = "0      0     10.0.0.5:51826    52.216.1.2:443\n\t cubic wscale:8,10 bytes_sent:2268 bytes_acked:2269 bytes_received:4275\n0 1234 10.0.0.5:60076 [2600:1f18::1]:443\n\t cubic bytes_acked:697265 delivered:510\n";
-        let sockets = parse_ss(text);
+        let sockets = parse_ss(text, Direction::Send);
         assert_eq!(sockets.len(), 2);
         assert_eq!(sockets[0].peer, "52.216.1.2");
-        assert_eq!(sockets[0].acked, 2269);
+        assert_eq!(sockets[0].bytes, 2269);
         assert_eq!(sockets[1].peer, "2600:1f18::1");
-        assert_eq!(sockets[1].acked, 697_265);
+        assert_eq!(sockets[1].bytes, 697_265);
         assert_eq!(sockets[1].key, "10.0.0.5:60076 [2600:1f18::1]:443");
+        // a download counts received bytes; a socket without the field moved nothing
+        let sockets = parse_ss(text, Direction::Receive);
+        assert_eq!(sockets[0].bytes, 4275);
+        assert_eq!(sockets[1].bytes, 0);
     }
 }
