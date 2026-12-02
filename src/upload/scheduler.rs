@@ -51,7 +51,12 @@
 //! → `Transport`.
 //!
 //! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
-//! their buffer and read) acquire only `Transport`. No holder of `Transport` waits on anything
+//! their buffer and read) acquire only `Transport`. The skip check of
+//! [`crate::upload::Overwrite::IfChecksumDiffers`] sends its `Head` before the session reads
+//! anything, then reads a multipart source's parts as its upload would, through `large_cap` →
+//! `BufferPool` → `spawn_blocking`: several at once, as the cores and the pool allow, each
+//! holding its buffer only until that part is checksummed and hashed, and none taking
+//! `large_requests` or `Transport`. No holder of `Transport` waits on anything
 //! else, a holder of `large_requests` waits only on `Transport`, no holder of `BufferPool`
 //! waits on `large_cap` or `hash_budget`, and changing the `large_requests` cap acquires
 //! nothing, so circular wait is impossible. `Transport` admits waiters in order, and each
@@ -94,7 +99,7 @@ use tokio::task::JoinSet;
 use crate::s3proto::UploadId;
 use crate::transport::LaneCap;
 use crate::types::Blake3Hex;
-use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::digest::{HashRange, PartHash, PartTree, RangeDigest};
 use crate::upload::file::LocalRange;
 use crate::upload::growing::PreparedGrowing;
 use crate::upload::limits::MAX_PARTS;
@@ -108,9 +113,7 @@ use crate::upload::session::{
     GrowingInit, PartAck, PartSpec, Session, SessionInit, SessionRun, run_growing, run_multipart,
     run_single_put,
 };
-use crate::upload::{
-    PreparedUpload, UploadEvent, UploadMethod, UploadOutcome, UploadReport, Uploader,
-};
+use crate::upload::{PreparedUpload, UploadEvent, UploadMethod, UploadReport, Uploader};
 
 /// Per-plan active request counts and peaks (for [`BulkUploadReport`])
 #[derive(Default)]
@@ -509,7 +512,7 @@ struct ReadyJob {
     index: usize,
     prepared: PreparedUpload,
     metadata: ObjectMetadata,
-    precomputed_blake3: Option<Blake3Hex>,
+    hashed_ahead: Option<RangeDigest>,
     whole_tree: Option<PartTree>,
     hash_alloc: Option<HashAllocation>,
 }
@@ -626,25 +629,27 @@ pub(super) async fn run_single(
     // a caller that drops this future stops the hash on the blocking pool
     let _stop = StopOnDrop(signal.clone());
     let mut metadata = prepared.job.metadata.clone();
-    let mut precomputed_blake3 = None;
+    let mut hashed_ahead = None;
     if let Some(key) = prepared.job.digest.metadata_key() {
         let source = prepared.job.source.clone();
         let hash_signal = signal.clone();
+        // a skip check compares this pass's CRC, so the source is not read again for it
+        let crc = prepared.job.overwrite.skips_matching();
         let digest = tokio::task::spawn_blocking(move || {
-            source.blake3_range(Some(hash_signal.stopped_flag()))
+            source.digest_range(crc, Some(hash_signal.stopped_flag()))
         })
         .await
         .map_err(|err| eyre!("the hash task failed: {err}"))??
         .ok_or_else(|| eyre!("the hash task was interrupted"))?;
-        metadata.insert(key.as_str(), &digest.to_string())?;
-        precomputed_blake3 = Some(digest);
+        metadata.insert(key.as_str(), &digest.blake3.to_string())?;
+        hashed_ahead = Some(digest);
     }
 
     let init = SessionInit {
         uploader: uploader.clone(),
         prepared: prepared.clone(),
         metadata,
-        precomputed_blake3,
+        hashed_ahead,
         whole_tree: None,
         activity: None,
         hash_alloc: None,
@@ -657,7 +662,7 @@ pub(super) async fn run_single(
         }
         UploadMethod::Multipart { plan } => {
             on_private_queue(prepared.workers(), &signal, |open_seq, queue| {
-                run_multipart(init, plan, open_seq, queue, signal.clone())
+                run_multipart(init, plan, open_seq, queue, None, signal.clone())
             })
             .await
         }
@@ -878,6 +883,7 @@ pub(super) async fn run_plan(
             results: results.clone(),
             max_open: options.max_open_uploads.get(),
             pending_hash: pending_large_hash.clone(),
+            large_cap: lane.as_ref().and_then(|lane| lane.buffers.clone()),
         };
         top_tasks.spawn(async move {
             driver.run(large_rx).await;
@@ -1180,7 +1186,7 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob
             index,
             prepared: job.clone(),
             metadata: job.job().metadata.clone(),
-            precomputed_blake3: None,
+            hashed_ahead: None,
             whole_tree,
             hash_alloc: None,
         };
@@ -1260,8 +1266,10 @@ async fn run_hash_ahead(
                 let alloc = HashAllocation::new(budget.clone(), bytes);
                 let source = prepared.job().source.clone();
                 let sig = signal.clone();
+                // a skip check compares this pass's CRC, so the source is not read again for it
+                let crc = prepared.job().overwrite.skips_matching();
                 let hashed = tokio::task::spawn_blocking(move || {
-                    source.blake3_range(Some(sig.stopped_flag()))
+                    source.digest_range(crc, Some(sig.stopped_flag()))
                 })
                 .await
                 .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
@@ -1285,7 +1293,7 @@ async fn run_hash_ahead(
                     return;
                 }
                 let mut metadata = prepared.job().metadata.clone();
-                if let Err(err) = metadata.insert(key.as_str(), &digest.to_string()) {
+                if let Err(err) = metadata.insert(key.as_str(), &digest.blake3.to_string()) {
                     signal.trigger(err);
                     return;
                 }
@@ -1294,7 +1302,7 @@ async fn run_hash_ahead(
                     index,
                     prepared: *prepared,
                     metadata,
-                    precomputed_blake3: Some(digest),
+                    hashed_ahead: Some(digest),
                     whole_tree,
                     hash_alloc: Some(alloc),
                 };
@@ -1313,19 +1321,27 @@ async fn run_hash_ahead(
                 // guard the whole allocation until it is split across the group's ReadyJobs
                 let group_guard = HashAllocation::new(budget.clone(), bytes);
                 let first_source = jobs[0].1.job().source.clone();
-                let mut ranges: Vec<LocalRange> = Vec::with_capacity(1 + jobs.len());
-                ranges.push(LocalRange {
-                    offset: 0,
-                    len: bytes,
+                let mut ranges: Vec<HashRange> = Vec::with_capacity(1 + jobs.len());
+                ranges.push(HashRange {
+                    range: LocalRange {
+                        offset: 0,
+                        len: bytes,
+                    },
+                    crc: false,
                 });
                 let mut per_job_slot: Vec<Option<usize>> = Vec::with_capacity(jobs.len());
                 for (_, prepared) in &jobs {
                     if prepared.job().digest.metadata_key().is_some() {
                         per_job_slot.push(Some(ranges.len()));
                         let source = &prepared.job().source;
-                        ranges.push(LocalRange {
-                            offset: source.offset(),
-                            len: source.len(),
+                        ranges.push(HashRange {
+                            range: LocalRange {
+                                offset: source.offset(),
+                                len: source.len(),
+                            },
+                            // a skip check compares this pass's CRC, so the range is not read
+                            // again for it
+                            crc: prepared.job().overwrite.skips_matching(),
                         });
                     } else {
                         per_job_slot.push(None);
@@ -1333,7 +1349,7 @@ async fn run_hash_ahead(
                 }
                 let sig = signal.clone();
                 let hashed = tokio::task::spawn_blocking(move || {
-                    first_source.blake3_file_ranges(&ranges, Some(sig.stopped_flag()))
+                    first_source.digest_file_ranges(&ranges, Some(sig.stopped_flag()))
                 })
                 .await
                 .map_err(|err| eyre!("the hash-ahead task failed: {err}"))
@@ -1356,7 +1372,7 @@ async fn run_hash_ahead(
                 if signal.is_stopped() {
                     return;
                 }
-                let whole_digest = hashes[0];
+                let whole_digest = hashes[0].blake3;
                 group_precomputed.lock().expect("group hashes lock")[group_index] =
                     Some(whole_digest);
 
@@ -1373,7 +1389,8 @@ async fn run_hash_ahead(
                     let obj_digest = slot.map(|pos| hashes[pos]);
                     if let (Some(obj_key), Some(digest)) =
                         (prepared.job().digest.metadata_key(), obj_digest)
-                        && let Err(err) = metadata.insert(obj_key.as_str(), &digest.to_string())
+                        && let Err(err) =
+                            metadata.insert(obj_key.as_str(), &digest.blake3.to_string())
                     {
                         signal.trigger(err);
                         return;
@@ -1386,7 +1403,7 @@ async fn run_hash_ahead(
                             index,
                             prepared,
                             metadata,
-                            precomputed_blake3: obj_digest,
+                            hashed_ahead: obj_digest,
                             whole_tree: None,
                             hash_alloc: Some(HashAllocation::new(budget.clone(), job_bytes)),
                         },
@@ -1458,6 +1475,8 @@ struct LargeDriver {
     results: Arc<Mutex<Vec<Option<SessionOutput>>>>,
     max_open: usize,
     pending_hash: Arc<PendingHashLarge>,
+    /// The large lane's buffer cap, which a session's skip-check reads take like its parts
+    large_cap: Option<Arc<Semaphore>>,
 }
 
 impl LargeDriver {
@@ -1585,7 +1604,7 @@ impl LargeDriver {
                     uploader: self.uploader.clone(),
                     prepared: ready.prepared,
                     metadata: ready.metadata,
-                    precomputed_blake3: ready.precomputed_blake3,
+                    hashed_ahead: ready.hashed_ahead,
                     whole_tree: ready.whole_tree,
                     activity: Some(self.activity.clone()),
                     hash_alloc: ready.hash_alloc,
@@ -1595,6 +1614,7 @@ impl LargeDriver {
                     plan,
                     open_seq,
                     queue.clone(),
+                    self.large_cap.clone(),
                     signal.clone(),
                 ))
             }
@@ -1744,7 +1764,7 @@ fn spawn_small_job(
         uploader,
         prepared: ready.prepared,
         metadata: ready.metadata,
-        precomputed_blake3: ready.precomputed_blake3,
+        hashed_ahead: ready.hashed_ahead,
         whole_tree: ready.whole_tree,
         activity: Some(activity),
         hash_alloc: ready.hash_alloc,
@@ -1769,11 +1789,13 @@ fn build_whole_file_reports(
 ) -> Result<Vec<WholeFileDigestReport>> {
     let mut reports = Vec::with_capacity(prepared.whole_files.len());
     for (group_index, group) in prepared.whole_files.iter().enumerate() {
-        let all_uploaded = group
+        // a skipped object's file-relative hashes come from the read that compared its CRC, so
+        // a group of skipped and uploaded ranges still has every part hash
+        let all_stored = group
             .jobs
             .iter()
-            .all(|&idx| matches!(outputs[idx].report.outcome, UploadOutcome::Uploaded { .. }));
-        let blake3 = if !all_uploaded {
+            .all(|&idx| outputs[idx].report.outcome.holds_source());
+        let blake3 = if !all_stored {
             None
         } else {
             match &group.mode {

@@ -6,6 +6,27 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Overwrite::IfChecksumDiffers` and `--skip-existing checksum` on `put` and `put-tree`: one
+  checksum-mode `HeadObject` before the upload, and when the stored object has the source's
+  size, a full-object CRC-64/NVME and the upload's metadata, one read of the source (with any
+  BLAKE3 report hashed in the same pass) decides whether to skip it. A skipped object is
+  `UploadOutcome::Skipped` with exact `UploadReport::blake3` and whole-file BLAKE3 reports,
+  also for split files mixing skipped and uploaded ranges. A missing object, another size or
+  a store that keeps no CRC-64/NVME uploads without a comparison read, and the hash of a
+  `ContentDigest::Metadata` digest takes the CRC in the same pass, so a skip reads the file
+  once (unless a whole-file BLAKE3 report needs another pass). CRC-64/NVME guards against accidental mismatches and partial writes, not against
+  someone with write access to the bucket. Streams and growing files refuse the mode.
+- `UploadOutcome::holds_source`, `BulkUploadReport::already_stored` and
+  `UploadEvent::Comparing`.
+
+### Changed
+
+- `UploadOutcome` and `UploadEvent` have new variants, and `Overwrite::is_conditional` is false
+  for `IfChecksumDiffers`, which sends no condition. `BulkUploadReport::has_unsettled` and
+  `WholeFileDigestReport::blake3` count skipped objects as settled.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

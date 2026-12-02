@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use blob_beam::upload::{
     ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, StateDir,
-    UploadConfig, UploadJob, UploadMethod, UploadSource, Uploader,
+    UploadConfig, UploadJob, UploadMethod, UploadOutcome, UploadSource, Uploader,
 };
 use serde_json::Value;
 
@@ -768,5 +768,62 @@ async fn a_whole_file_that_grew_finds_and_aborts_its_old_upload() {
     assert_eq!(mock.open_uploads(), 0);
     let events = joined(&events);
     assert!(events.contains("since the journaled run"), "{events}");
+    setup.assert_no_journal();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_stored_meanwhile_is_skipped_and_its_journaled_upload_aborted() {
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let setup = Setup::new();
+    let len = 5 * POW2_PART + 3 * MIB + 1;
+    let (path, bytes) = source(&setup.files, "six.bin", len, 81);
+    hold_parts(&mock, 4, 6);
+    let (uploader, _) = setup.uploader(POW2_PART);
+    interrupt(
+        &uploader,
+        &setup,
+        report_job(&path, &mock, "six"),
+        |journal| {
+            stage_of(journal) == "initiated"
+                && journaled_parts(journal) == 3
+                && held_arrived(&mock, 4, 6)
+        },
+    )
+    .await;
+    drop(uploader);
+    assert_eq!(mock.open_uploads(), 1);
+    // meanwhile another machine stored the same bytes
+    let stored = mock.put_object("/bucket/six", &bytes);
+
+    let mark = mock.mark();
+    let (uploader, events) = setup.uploader(POW2_PART);
+    let skipping = UploadJob {
+        overwrite: Overwrite::IfChecksumDiffers,
+        ..report_job(&path, &mock, "six")
+    };
+    let report = run(&uploader, skipping).await;
+    let UploadOutcome::Skipped { etag, .. } = &report.outcome else {
+        panic!("expected Skipped, got {:?}", report.outcome);
+    };
+    assert_eq!(etag.as_str(), stored.etag);
+    assert_eq!(
+        report.blake3.unwrap().to_string(),
+        blake3::hash(&bytes).to_hex().as_str()
+    );
+    assert_eq!((report.sent_bytes, report.parts_resumed), (0, 0));
+    // one HEAD and the abort of the upload the journal held; no part, no Complete
+    let ops: Vec<Op> = mock.requests()[mark..]
+        .iter()
+        .filter_map(|request| request.op)
+        .collect();
+    assert_eq!(ops, [Op::HeadObject, Op::AbortMultipartUpload]);
+    assert_eq!(mock.open_uploads(), 0);
+    assert_eq!(mock.object("/bucket/six").unwrap().etag, stored.etag);
+    let events = joined(&events);
+    assert!(
+        events.contains("journaled multipart upload was aborted"),
+        "{events}"
+    );
+    assert_no_upload_id(&events);
     setup.assert_no_journal();
 }

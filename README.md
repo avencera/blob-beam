@@ -12,8 +12,9 @@ Resumable, parallel blob downloads and checksummed S3 uploads, as a Rust library
 Uploads (`put`, `put-tree`) send one local file, a byte range of one, or a whole directory
 tree to S3 or S3-compatible objects under one global scheduler, with CRC-64/NVME checked end
 to end on AWS and conditional writes (`--if-absent`, `--if-match`). Interrupted multipart
-uploads resume on the next run, `--blake3` reports each object's BLAKE3 from the upload's own
-reads, and library plans support concurrent split ranges with whole-file BLAKE3 and bounded
+uploads resume on the next run, `--skip-existing checksum` skips objects the store already
+holds (same size and full-object CRC-64/NVME), `--blake3` reports each object's BLAKE3 from the
+upload's own reads, and library plans support concurrent split ranges with whole-file BLAKE3 and bounded
 hash-ahead metadata digests.
 
 It has no AWS SDK: SigV4 and CloudFront RSA signing are pure Rust (`ring`, `sha2`). It runs on
@@ -111,10 +112,16 @@ match report.outcome {
     UploadOutcome::Uploaded { etag, crc64nvme, .. } => {
         println!("{etag} {crc64nvme:?} BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed)
     }
+    UploadOutcome::Skipped { etag, .. } => println!("{etag} already held these bytes"),
     UploadOutcome::Conflict => println!("the key already exists; nothing was written"),
     UploadOutcome::Unknown { reason } => println!("a reply was lost and HEAD could not settle it: {reason}"),
 }
 ```
+
+`Overwrite::IfChecksumDiffers` replaces the object unless it already holds the source's bytes,
+in which case nothing is sent and the outcome is `UploadOutcome::Skipped` (see
+[Skipping objects already stored](#skipping-objects-already-stored)). `Overwrite::Always`, the
+usual choice, sends no `HeadObject` before the upload (only resume recovery may send one).
 
 `Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
 type, version ID, user metadata), or `None`. `Uploader::list_uploads` and
@@ -366,6 +373,9 @@ request budget. It is the building block for S3 uploads, and it differs from the
    the next whole MiB when 10,000 would not cover the file), all the same size but the last.
    With `--blake3` the part size is rounded up to a power of two (doubled again while 10,000
    parts would not cover the file), so each part is one subtree of the object's BLAKE3 tree.
+
+   With `--skip-existing checksum` (`Overwrite::IfChecksumDiffers`) the upload may stop before
+   sending anything; see [Skipping objects already stored](#skipping-objects-already-stored).
 2. **Read.** The file is opened once, and every part is read with `pread` from that descriptor,
    so a path renamed or replaced mid-upload cannot mix two files. Multipart parts skip the page
    cache: on Linux the descriptor is reopened with `O_DIRECT` (through `/proc/self/fd`, so it is
@@ -471,6 +481,10 @@ The next `put` of the same file to the same key picks it up:
 
 Single `PutObject` uploads keep no journal; a killed one is simply sent again.
 
+With `--skip-existing checksum`, a run whose object turns out to be stored already aborts the
+upload its journal held (and any a lost Create reply may have left) and removes the journal; if
+that abort fails, the journal stays so the next run tries again.
+
 Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket anyway (for example,
 7 days): it removes uploads whose journal was deleted or whose machine is gone.
 
@@ -536,6 +550,53 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    `active_puts`, `bytes_sent` and `bytes_confirmed` cheaply via atomics; setting
    `BulkUploadOptions::progress_interval` also emits periodic `UploadEvent::Progress` events,
    and `BulkUploadReport` records `peak_active_parts` and `peak_active_puts`.
+
+### Skipping objects already stored
+
+`--skip-existing checksum` on `put` and `put-tree` (`Overwrite::IfChecksumDiffers` in the
+library) re-runs an upload without sending bytes the bucket already has, with no journal or
+`x-amz-meta-*` digest needed: a retry from another machine, or an idempotent re-sync of large
+objects over a slow link. Each object takes one more request first, and the default
+(`Overwrite::Always`) adds none.
+
+1. **HEAD.** Before any `PutObject` or `CreateMultipartUpload`, one `HeadObject` with
+   `x-amz-checksum-mode: ENABLED`, under the same connection budget as every other request and
+   retried like any other on a transient failure.
+2. **Upload at once** when the key is missing (`404`, or a `403` for a caller without
+   `s3:ListBucket`, which hides whether it exists), the stored size differs, the store returns
+   no full-object CRC-64/NVME (R2, MinIO and other stores that keep none, or an object written
+   without one), the object lacks one of the upload's metadata entries (`--meta` and
+   `--blake3-meta` digests; entries only the stored object has are not compared), or the HEAD
+   fails. The file has not been read yet, except by the hash a `--blake3-meta` digest
+   (`ContentDigest::Metadata`) needs whatever the HEAD finds, which runs first.
+3. **Compare** otherwise. When a `--blake3-meta` hash ran first, it took the CRC-64/NVME in
+   the same pass, so nothing is read again, unless the range is in a whole-file
+   `WholeFileDigestMode::Report` group, whose file-relative hashes that pass does not keep.
+   Otherwise (a `comparing` line on stderr) the file is read once, the way the upload would
+   read it (pool buffers, direct reads for multipart parts where the filesystem allows), and
+   checksummed with CRC-64/NVME on the blocking pool, with the BLAKE3 report of `--blake3`
+   (and a whole-file `WholeFileDigestMode::Report`) hashed in the same pass. The file's
+   identity is checked again afterwards.
+4. **Skip** when the CRCs match: no `PutObject`, `CreateMultipartUpload` or `UploadPart`, and
+   the outcome is `skipped` (`already stored` in text output) with the stored ETag, CRC and
+   version ID, plus the BLAKE3 from that read. A whole-file BLAKE3 over split ranges stays
+   exact when some ranges were skipped and others uploaded.
+5. **Upload** when they differ. A single `PutObject` that compared its own read sends the
+   buffer it just compared, so the file is still read once; a multipart upload, or an upload
+   whose CRC came from the `--blake3-meta` hash, reads the file again to send it.
+
+The comparison works with `--checksum none` too: the CRC is computed only to compare, and the
+upload that follows sends none. Whether the next run can skip the object it writes depends on
+the store: S3 adds a full-object CRC-64/NVME of its own to an object uploaded without a
+checksum, and stores that keep none make the next run upload again.
+`--skip-existing checksum` conflicts with `--if-absent` and `--if-match`, and `put -` refuses
+it, since a stream's bytes are not known before they are sent. No condition rides on the
+upload, so a write landing between the HEAD and the upload is replaced, as without the flag.
+
+CRC-64/NVME guards against accidental differences and partial writes. It is not a
+cryptographic hash: someone with write access to the bucket could store different bytes with
+the same size and CRC on purpose, and the upload would skip them. Use `--if-match` or a
+BLAKE3 check of the stored object where that matters.
 
 ### BLAKE3
 
@@ -671,6 +732,7 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 |---|---|---|
 | `--if-absent` | off | `If-None-Match: *` on the `PutObject` or `CompleteMultipartUpload` |
 | `--if-match <etag>` | off | `If-Match`; quotes are added when missing |
+| `--skip-existing checksum` | off | HEAD first and skip the upload when the object already holds the file's bytes ([details](#skipping-objects-already-stored)) |
 | `--meta name=value` | none | user metadata (repeatable), lowercase names of `[a-z0-9._-]`, printable ASCII values, 2 KB in all |
 | `--part-size` | `64MiB` | multipart part size, 5 MiB to 5 GiB |
 | `--memory` | `4GiB` | part buffer memory; at least one part |
@@ -685,8 +747,8 @@ blob-beam put ./x.bin s3://bucket/x.bin --endpoint-url https://<account>.r2.clou
 
 The S3 endpoint, region, profile, path-style, `--connections`, `--stall-timeout`,
 `--max-retries`, `--drop-page-cache`, `--json` and `-q` flags work as for `get`. The report
-gives the outcome (`uploaded`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3 (with
-`--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
+gives the outcome (`uploaded`, `skipped`, `conflict` or `unknown`), ETag, CRC64NVME, BLAKE3
+(with `--blake3`), version ID, how success was confirmed (`reply` or `head`), bytes sent and
 acknowledged, parts, parts resumed from an earlier run, retries, restarts and resent parts.
 `conflict` and `unknown` print the report, then exit with status 1.
 
@@ -705,7 +767,7 @@ zstd -c big.log | blob-beam put - s3://my-bucket/logs/big.log.zst --part-size 12
 reach 10,000 parts of `--part-size` (625 GiB at 64 MiB; `--blake3` first rounds the part
 size up to a power of two). A stream that ends within one part is
 one `PutObject`. `--if-absent`, `--if-match`, `--meta`, `--blake3`, `--json`, `-q` and the
-transport and S3 flags work as for files; `--blake3-meta` is refused. Nothing is journaled:
+transport and S3 flags work as for files; `--blake3-meta` and `--skip-existing` are refused. Nothing is journaled:
 if reading stdin fails, or the upload fails while stdin is still open, the upload is aborted
 and `put -` exits with the error at once. A `put -` killed before the store accepted its
 `PutObject` or `CompleteMultipartUpload` completes nothing (its multipart upload is left for
@@ -728,6 +790,10 @@ blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --connections 48
 # skip files that already exist remotely with the same size (one ListObjectsV2, no per-file HEAD)
 blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --skip-existing size --blake3 --json
 
+# skip files whose remote object holds the same bytes (one HEAD per file; same-size files are
+# read once to compare their CRC-64/NVME), replacing the rest
+blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --skip-existing checksum
+
 # refuse to overwrite any existing key
 blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --if-absent
 ```
@@ -739,6 +805,7 @@ opened lazily as they run so trees of thousands of files stay well under `RLIMIT
 | Flag | Default | Meaning |
 |---|---|---|
 | `--skip-existing size` | off | one `ListObjectsV2` of the prefix; skip files whose remote size matches |
+| `--skip-existing checksum` | off | one `HeadObject` per file; skip files the object already holds byte for byte, by size and full-object CRC-64/NVME ([details](#skipping-objects-already-stored)); conflicts with `--if-absent` |
 | `--if-absent` | off | `If-None-Match: *` per object |
 | `--blake3` | off | compute each object's BLAKE3 in a single pass (`Report` mode; shown in `--json`) |
 | `--blake3-meta[=KEY]` | off | pre-hash each object (bounded by `--hash-ahead`) and attach `x-amz-meta-KEY` (default `blake3`) |
@@ -749,7 +816,9 @@ opened lazily as they run so trees of thousands of files stay well under `RLIMIT
 All `put` upload flags (`--part-size`, `--memory`, `--single-put-max`, `--checksum`,
 `--provider`, `--signed-payload`, `--meta`, `--state-dir`), transport flags (`--connections`,
 `--stall-timeout`, `--max-retries`, `--drop-page-cache`) and S3 flags apply. Progress lines go
-to stderr every 10 s (`-q` silences them); `--json` prints the `BulkUploadReport`. Splitting
+to stderr every 10 s (`-q` silences them); `--json` prints the `BulkUploadReport`, whose
+`skipped` counts files `--skip-existing size` left out and whose objects show `skipped` for
+those `--skip-existing checksum` found already stored. Splitting
 huge files into multiple range objects is a library `UploadPlan` feature, not a CLI flag.
 
 ### Open uploads: `uploads`

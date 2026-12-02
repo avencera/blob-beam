@@ -25,6 +25,18 @@ use crate::sigv4::PayloadHash;
 use crate::source::{Auth, RemoteObject};
 use crate::types::{RedactedUrl, Sha256Hex};
 
+/// What one `HEAD` found
+#[derive(Debug)]
+pub(crate) enum HeadReply {
+    /// A `2xx`, with its headers
+    Found(HeaderMap),
+    /// `404`
+    Missing,
+    /// `403`, which S3 also answers for a missing key when the caller may not `s3:ListBucket`,
+    /// so it does not show whether the object exists; the report says what the store answered
+    Forbidden(eyre::Report),
+}
+
 /// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportConfig {
@@ -156,19 +168,24 @@ impl Transport {
         }
     }
 
-    /// One `HEAD` under a budget permit: `None` for `404`, the headers for any `2xx`, and any
-    /// other status classified as the read path does
+    /// One `HEAD` under a budget permit: the headers for any `2xx`, [`HeadReply::Missing`] for
+    /// `404`, [`HeadReply::Forbidden`] for `403`, and any other status classified as the read
+    /// path does
     pub(crate) async fn head(
         &self,
         object: &RemoteObject,
         headers: &HeaderMap,
-    ) -> Result<Option<HeaderMap>, AttemptError> {
+    ) -> Result<HeadReply, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         let client = self.client();
         let response = client.send(Method::HEAD, object, headers).await?;
         match response.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            status if status.is_success() => Ok(Some(response.inner.headers().clone())),
+            StatusCode::NOT_FOUND => Ok(HeadReply::Missing),
+            StatusCode::FORBIDDEN => Ok(HeadReply::Forbidden(
+                // a 403 is never transient, so this is the fatal report the read path gives
+                status_error(client, response, "HEAD").await.into_report(1),
+            )),
+            status if status.is_success() => Ok(HeadReply::Found(response.inner.headers().clone())),
             _ => Err(status_error(client, response, "HEAD").await),
         }
     }

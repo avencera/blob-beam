@@ -33,8 +33,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::drop_page_cache;
-use crate::types::Blake3Hex;
-use crate::upload::digest::ChunkedHash;
+use crate::upload::digest::{ChunkedHash, HashRange, RangeDigest};
 use crate::upload::pool::PoolBuffer;
 
 /// The largest single `pread`; big parts are read in slices so one read never pins the kernel
@@ -329,15 +328,15 @@ impl UploadSource {
         Ok(ActiveFile { source, reads })
     }
 
-    /// The BLAKE3 of each file-relative range of this source's file, hashed in parallel
-    /// chunks ([`ChunkedHash::UPLOAD`]) through the descriptor checked against the recorded
-    /// identity, and checked again afterwards; returns `Ok(None)` once `stopped` is set, which
-    /// is checked before every chunk
-    pub(crate) fn blake3_file_ranges(
+    /// The BLAKE3 (and the CRC-64/NVME, where asked) of each file-relative range of this
+    /// source's file, hashed in parallel chunks ([`ChunkedHash::UPLOAD`]) through the
+    /// descriptor checked against the recorded identity, and checked again afterwards; returns
+    /// `Ok(None)` once `stopped` is set, which is checked before every chunk
+    pub(crate) fn digest_file_ranges(
         &self,
-        ranges: &[LocalRange],
+        ranges: &[HashRange],
         stopped: Option<&AtomicBool>,
-    ) -> Result<Option<Vec<Blake3Hex>>> {
+    ) -> Result<Option<Vec<RangeDigest>>> {
         let is_stopped = || stopped.is_some_and(|flag| flag.load(Ordering::Acquire));
         if is_stopped() {
             return Ok(None);
@@ -359,15 +358,23 @@ impl UploadSource {
         Ok(Some(hashes))
     }
 
-    /// The BLAKE3 of this source's own range, as [`UploadSource::blake3_file_ranges`] hashes it
-    pub(crate) fn blake3_range(&self, stopped: Option<&AtomicBool>) -> Result<Option<Blake3Hex>> {
-        let range = LocalRange {
-            offset: self.offset,
-            len: self.len,
+    /// The BLAKE3 of this source's own range, and its CRC-64/NVME when `crc` asks, as
+    /// [`UploadSource::digest_file_ranges`] hashes them
+    pub(crate) fn digest_range(
+        &self,
+        crc: bool,
+        stopped: Option<&AtomicBool>,
+    ) -> Result<Option<RangeDigest>> {
+        let range = HashRange {
+            range: LocalRange {
+                offset: self.offset,
+                len: self.len,
+            },
+            crc,
         };
         Ok(self
-            .blake3_file_ranges(&[range], stopped)?
-            .map(|hashes| hashes[0]))
+            .digest_file_ranges(&[range], stopped)?
+            .map(|digests| digests[0]))
     }
 }
 
@@ -733,14 +740,15 @@ mod tests {
         let source = UploadSource::open(&path).unwrap();
         let len = source.len();
         let split = len.div_ceil(3).next_multiple_of(16 << 20);
-        let mut group = vec![LocalRange { offset: 0, len }];
+        let whole = |range| HashRange { range, crc: false };
+        let mut group = vec![whole(LocalRange { offset: 0, len })];
         let mut offset = 0;
         while offset < len {
             let range_len = split.min(len - offset);
-            group.push(LocalRange {
+            group.push(whole(LocalRange {
                 offset,
                 len: range_len,
-            });
+            }));
             offset += range_len;
         }
         let gib = len as f64 / f64::from(1u32 << 30);
@@ -750,9 +758,9 @@ mod tests {
                     drop_page_cache(source.open_file().unwrap(), 0, 0);
                 }
                 let started = Instant::now();
-                let hashes = source.blake3_file_ranges(ranges, None).unwrap().unwrap();
+                let hashes = source.digest_file_ranges(ranges, None).unwrap().unwrap();
                 let secs = started.elapsed().as_secs_f64();
-                let first = hashes[0];
+                let first = hashes[0].blake3;
                 println!(
                     "{shape:>5} {cache:>6}: {gib:.2} GiB in {secs:.2}s = {:.2} GiB/s, {} hashes, whole {first}",
                     gib / secs,

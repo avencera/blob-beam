@@ -9,7 +9,8 @@
 //! [`WholeFileDigest`] groups included) before any byte is sent. [`Uploader::upload`] and
 //! [`Uploader::upload_plan`] both run on the same global scheduler and report each object's
 //! [`UploadOutcome`]: an upload whose reply was lost is proved with `HeadObject` before it
-//! counts as done.
+//! counts as done. With [`Overwrite::IfChecksumDiffers`], an object the store already holds
+//! (same size, full-object CRC-64/NVME and metadata) is skipped after one local read instead.
 //!
 //! A part is read with `pread` from the source's one descriptor into a buffer from a pool sized
 //! by the [`UploadBudget`] (around the page cache for multipart parts by default; see
@@ -65,6 +66,7 @@
 //! println!("BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed);
 //! match report.outcome {
 //!     UploadOutcome::Uploaded { etag, .. } => println!("uploaded, ETag {etag}"),
+//!     UploadOutcome::Skipped { etag, .. } => println!("already stored, ETag {etag}"),
 //!     UploadOutcome::Conflict => println!("the key already exists"),
 //!     UploadOutcome::Unknown { reason } => println!("could not tell: {reason}"),
 //! }
@@ -88,6 +90,10 @@
 //! | `UploadPart` | `x-amz-checksum-crc64nvme: <b64 of the part>` | the part |
 //! | `CompleteMultipartUpload` | `x-amz-checksum-crc64nvme: <b64 of the whole object>`, `x-amz-checksum-type: FULL_OBJECT` | `<Part><ChecksumCRC64NVME>…</ChecksumCRC64NVME><ETag>…</ETag><PartNumber>…</PartNumber></Part>` per part |
 //! | `HeadObject` | `x-amz-checksum-mode: ENABLED` | — |
+//!
+//! With [`Overwrite::IfChecksumDiffers`], one checksum-mode `HeadObject` goes before the
+//! `PutObject` or `CreateMultipartUpload` (whatever the [`ChecksumMode`]), and none with any
+//! other [`Overwrite`].
 //!
 //! `<b64>` is standard base64 of the 8 checksum bytes, big-endian. `x-amz-sdk-checksum-algorithm`
 //! is never sent (it is for SDKs). Per-part `<ChecksumCRC64NVME>` in the Complete body is
@@ -139,9 +145,9 @@ use eyre::{Result, bail};
 use serde::Serialize;
 
 use crate::checksum::Crc64Nvme;
-use crate::retry::{GaveUp, RetryPolicy, retry};
+use crate::retry::{GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::s3proto::{ETag, UploadId, VersionId};
-use crate::transport::{Transport, TransportConfig};
+use crate::transport::{HeadReply, Transport, TransportConfig};
 use crate::types::{Blake3Hex, RedactedUrl};
 
 mod digest;
@@ -342,6 +348,17 @@ pub enum UploadOutcome {
         /// What showed it landed
         confirmed_by: Confirmation,
     },
+    /// [`Overwrite::IfChecksumDiffers`] found the source's bytes already stored (same size,
+    /// full-object CRC-64/NVME and metadata), so nothing was sent and the object was left as it
+    /// is
+    Skipped {
+        /// The stored object's ETag
+        etag: ETag,
+        /// The stored full-object CRC-64/NVME, equal to the source's
+        crc64nvme: Crc64Nvme,
+        /// The stored version's ID, on a versioned bucket
+        version_id: Option<VersionId>,
+    },
     /// The condition (`If-None-Match: *` or `If-Match`) failed: the object exists, or is not the
     /// one named, so nothing was written
     Conflict,
@@ -350,6 +367,14 @@ pub enum UploadOutcome {
         /// What was seen
         reason: String,
     },
+}
+
+impl UploadOutcome {
+    /// Whether the object now holds exactly the source bytes: [`UploadOutcome::Uploaded`] or
+    /// [`UploadOutcome::Skipped`]
+    pub fn holds_source(&self) -> bool {
+        matches!(self, Self::Uploaded { .. } | Self::Skipped { .. })
+    }
 }
 
 /// What one upload did
@@ -387,7 +412,9 @@ pub struct UploadReport {
     /// Parts a journaled earlier run had sent and `ListParts` still shows, so this run did not
     /// send them
     pub parts_resumed: u32,
-    /// The object's BLAKE3, with [`ContentDigest::Report`] and an `Uploaded` outcome
+    /// The object's BLAKE3, with [`ContentDigest::Report`] or [`ContentDigest::Metadata`] and
+    /// an outcome that [holds the source](UploadOutcome::holds_source); a skipped object's
+    /// comes from the read that compared its CRC
     pub blake3: Option<Blake3Hex>,
 }
 
@@ -448,6 +475,16 @@ pub enum UploadEvent {
         /// Parts in all
         parts_total: u32,
     },
+    /// [`Overwrite::IfChecksumDiffers`] found an object of the source's size with a
+    /// full-object CRC-64/NVME and this upload's metadata, so the source is read once to
+    /// compare its CRC before anything is sent. Not sent when the pass that hashed the source
+    /// ahead for a [`ContentDigest::Metadata`] digest already took its CRC
+    Comparing {
+        /// The object
+        target: RedactedUrl,
+        /// Bytes read to compare
+        bytes: u64,
+    },
     /// Something about the journal or an old upload could not be done; the upload goes on
     Notice {
         /// The object
@@ -495,6 +532,11 @@ impl fmt::Display for UploadEvent {
             } => write!(
                 f,
                 "resuming {target}: {parts_done} of {parts_total} parts already stored"
+            ),
+            Self::Comparing { target, bytes } => write!(
+                f,
+                "comparing {target}: the stored object has the same size and a CRC64NVME, reading {:.1} MB to compare",
+                *bytes as f64 / 1e6
             ),
             Self::Notice { target, message } => write!(f, "{target}: {message}"),
             Self::Progress {
@@ -588,6 +630,21 @@ impl fmt::Debug for UploadLeftOpen {
 }
 
 impl std::error::Error for UploadLeftOpen {}
+
+/// Refuses [`Overwrite::IfChecksumDiffers`] for bytes not known before they are sent, which
+/// cannot be compared with the stored object up front
+fn check_streamed_overwrite(
+    target: &S3ObjectTarget,
+    overwrite: &Overwrite,
+    what: &str,
+) -> Result<()> {
+    if overwrite.skips_matching() {
+        bail!(
+            "{target}: skipping an object the store already holds needs the source's bytes before the upload starts, which {what} cannot give; upload it as a closed file instead"
+        );
+    }
+    Ok(())
+}
 
 /// Refuses a condition the provider is not known to honor, which would silently overwrite
 fn check_condition(target: &S3ObjectTarget, overwrite: &Overwrite) -> Result<()> {
@@ -768,7 +825,8 @@ impl Uploader {
     }
 
     /// Checks that a stream can run and starts its [`UploadWriter`]: refuses a condition the
-    /// provider does not honor and a part size outside the provider's limits or the memory
+    /// provider does not honor, [`Overwrite::IfChecksumDiffers`] (a stream's bytes are not
+    /// known before they are sent), and a part size outside the provider's limits or the memory
     /// budget. Must be called inside a Tokio runtime, which runs the writer's parts (and its
     /// abort, if the writer is dropped unfinished)
     pub fn writer(&self, job: WriterJob) -> Result<UploadWriter> {
@@ -779,6 +837,7 @@ impl Uploader {
     /// with a few parts
     #[doc(hidden)]
     pub fn writer_with_max_parts(&self, job: WriterJob, max_parts: u16) -> Result<UploadWriter> {
+        check_streamed_overwrite(&job.target, &job.overwrite, "a stream")?;
         check_condition(&job.target, &job.overwrite)?;
         let config = &self.inner.config;
         let provider = job.target.provider;
@@ -810,9 +869,12 @@ impl Uploader {
         ))
     }
 
-    /// Checks that a growing-file upload can run: the condition, and a part size (from its
-    /// expected length) within the provider's limits and the memory budget
+    /// Checks that a growing-file upload can run: the condition (not
+    /// [`Overwrite::IfChecksumDiffers`], since the file's bytes are not all known before the
+    /// upload starts), and a part size (from its expected length) within the provider's limits
+    /// and the memory budget
     pub fn prepare_growing(&self, job: GrowingJob) -> Result<PreparedGrowing> {
+        check_streamed_overwrite(&job.target, &job.overwrite, "a growing file")?;
         check_condition(&job.target, &job.overwrite)?;
         let config = &self.inner.config;
         let provider = job.target.provider;
@@ -897,28 +959,38 @@ impl Uploader {
     }
 
     async fn head_at(&self, urls: &ObjectUrls) -> Result<Option<RemoteObjectInfo>> {
+        let notice = |notice: RetryNotice| {
+            self.emit(UploadEvent::Retrying {
+                target: urls.object.clone(),
+                attempt: notice.attempt,
+                delay: notice.delay,
+                reason: format!("HeadObject: {}", notice.reason),
+            });
+        };
+        match self.head_reply(urls, notice).await? {
+            HeadReply::Found(headers) => RemoteObjectInfo::from_headers(&headers).map(Some),
+            HeadReply::Missing => Ok(None),
+            HeadReply::Forbidden(error) => Err(error),
+        }
+    }
+
+    /// One checksum-mode `HeadObject` of `urls`, with retries told to `notice`, under the
+    /// shared transport's request budget
+    async fn head_reply(
+        &self,
+        urls: &ObjectUrls,
+        notice: impl FnMut(RetryNotice),
+    ) -> Result<HeadReply> {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-checksum-mode",
             http::HeaderValue::from_static("ENABLED"),
         );
         let object = urls.remote();
-        let found = retry(
-            &self.inner.config.retry,
-            |notice| {
-                self.emit(UploadEvent::Retrying {
-                    target: urls.object.clone(),
-                    attempt: notice.attempt,
-                    delay: notice.delay,
-                    reason: format!("HeadObject: {}", notice.reason),
-                });
-            },
-            |_| self.inner.transport.head(&object, &headers),
-        )
+        retry(&self.inner.config.retry, notice, |_| {
+            self.inner.transport.head(&object, &headers)
+        })
         .await
-        .map_err(GaveUp::into_report)?;
-        found
-            .map(|headers| RemoteObjectInfo::from_headers(&headers))
-            .transpose()
+        .map_err(GaveUp::into_report)
     }
 }

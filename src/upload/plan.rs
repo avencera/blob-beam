@@ -125,8 +125,9 @@ pub struct WholeFileDigestReport {
     pub size: u64,
     /// Indices into [`BulkUploadReport::objects`] (matching the plan's job order)
     pub jobs: Vec<usize>,
-    /// The whole-file BLAKE3, when every object in the group reached
-    /// [`UploadOutcome::Uploaded`]
+    /// The whole-file BLAKE3, when every object in the group
+    /// [holds the source](UploadOutcome::holds_source): uploaded, or skipped because the store
+    /// already held it
     pub blake3: Option<Blake3Hex>,
 }
 
@@ -140,7 +141,9 @@ pub struct BulkUploadReport {
     pub whole_files: Vec<WholeFileDigestReport>,
     /// Wall time for the whole plan
     pub elapsed_secs: f64,
-    /// Objects skipped before uploading (for example by `put-tree --skip-existing size`)
+    /// Objects left out of the plan before uploading (for example by `put-tree --skip-existing
+    /// size`); objects the upload itself skipped are [`UploadOutcome::Skipped`] in
+    /// [`BulkUploadReport::objects`] (see [`BulkUploadReport::already_stored`])
     pub skipped: usize,
     /// Peak concurrent `UploadPart` requests observed on the wire during this run
     pub peak_active_parts: usize,
@@ -180,7 +183,17 @@ impl BulkUploadReport {
     pub fn has_unsettled(&self) -> bool {
         self.objects
             .iter()
-            .any(|object| !matches!(object.outcome, UploadOutcome::Uploaded { .. }))
+            .any(|object| !object.outcome.holds_source())
+    }
+
+    /// Objects [`crate::upload::Overwrite::IfChecksumDiffers`] found already stored
+    /// ([`UploadOutcome::Skipped`]), which are in [`BulkUploadReport::objects`]; unlike
+    /// [`BulkUploadReport::skipped`], which counts objects left out of the plan
+    pub fn already_stored(&self) -> usize {
+        self.objects
+            .iter()
+            .filter(|object| matches!(object.outcome, UploadOutcome::Skipped { .. }))
+            .count()
     }
 }
 

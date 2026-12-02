@@ -322,6 +322,17 @@ impl StateDirArg {
 enum SkipExisting {
     /// One `ListObjectsV2` of the prefix; skip files whose remote object has the same size
     Size,
+    /// One HEAD per file; skip files whose remote object has the same size, metadata and
+    /// full-object CRC64NVME, read once to compare, and replace the others
+    Checksum,
+}
+
+/// How `put` decides whether an object already in the bucket is skipped
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PutSkipExisting {
+    /// One HEAD; skip the file if the remote object has the same size, metadata and
+    /// full-object CRC64NVME (the file is read once to compare), and replace it otherwise
+    Checksum,
 }
 
 #[derive(Args)]
@@ -419,13 +430,18 @@ struct PutArgs {
     /// Only replace the object with this ETag (If-Match); quotes are added when missing
     #[arg(long, value_name = "ETAG", value_parser = parse_etag_arg)]
     if_match: Option<ETag>,
+    /// Skip the upload when the object already holds the file's bytes (`checksum`: HEAD, then
+    /// compare the full-object CRC64NVME; not for `put -`)
+    #[arg(long, value_enum, conflicts_with_all = ["if_absent", "if_match"])]
+    skip_existing: Option<PutSkipExisting>,
     #[command(flatten)]
     shared: UploadSharedArgs,
 }
 
 #[derive(Args)]
 struct PutTreeArgs {
-    /// Skip objects already in the prefix (`size` lists the prefix once and skips size matches)
+    /// Skip objects already in the prefix (`size` lists the prefix once and skips size matches;
+    /// `checksum` HEADs each object and skips CRC64NVME matches, replacing the others)
     #[arg(long, value_enum)]
     skip_existing: Option<SkipExisting>,
     /// Only create each object; existing keys are not overwritten (If-None-Match: *)
@@ -455,10 +471,24 @@ fn parse_etag_arg(text: &str) -> Result<ETag> {
 
 impl PutArgs {
     fn overwrite(&self) -> Overwrite {
-        match (&self.if_match, self.if_absent) {
-            (Some(etag), _) => Overwrite::IfMatch(etag.clone()),
-            (None, true) => Overwrite::IfAbsent,
-            (None, false) => Overwrite::Always,
+        match (&self.if_match, self.if_absent, self.skip_existing) {
+            (Some(etag), _, _) => Overwrite::IfMatch(etag.clone()),
+            (None, true, _) => Overwrite::IfAbsent,
+            (None, false, Some(PutSkipExisting::Checksum)) => Overwrite::IfChecksumDiffers,
+            (None, false, None) => Overwrite::Always,
+        }
+    }
+}
+
+impl PutTreeArgs {
+    fn overwrite(&self) -> Result<Overwrite> {
+        match (self.skip_existing, self.if_absent) {
+            (Some(SkipExisting::Checksum), true) => bail!(
+                "--skip-existing checksum replaces objects whose bytes differ, which --if-absent never does; pick one"
+            ),
+            (Some(SkipExisting::Checksum), false) => Ok(Overwrite::IfChecksumDiffers),
+            (_, true) => Ok(Overwrite::IfAbsent),
+            (_, false) => Ok(Overwrite::Always),
         }
     }
 }
@@ -727,6 +757,17 @@ fn print_upload(report: &UploadReport) {
                 report.retries
             )
         }
+        UploadOutcome::Skipped {
+            etag, crc64nvme, ..
+        } => {
+            let blake3 = report
+                .blake3
+                .map_or(String::new(), |hash| format!(", BLAKE3 {hash}"));
+            format!(
+                "already stored: {object}, ETag {etag}, CRC64NVME {crc64nvme}{blake3}, checked in {:.2}s",
+                report.elapsed_secs
+            )
+        }
         UploadOutcome::Conflict => format!("conflict: {object} was not written"),
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
@@ -991,9 +1032,11 @@ fn print_bulk_upload(report: &BulkUploadReport, json: bool, place: &str) -> Resu
     }
     let sent = report.sent_bytes() as f64 / 1e6;
     let secs = report.elapsed_secs;
-    let skipped = match report.skipped {
-        0 => String::new(),
-        n => format!(" ({n} skipped)"),
+    let skipped = match (report.skipped, report.already_stored()) {
+        (0, 0) => String::new(),
+        (n, 0) => format!(" ({n} skipped)"),
+        (0, stored) => format!(" ({stored} already stored)"),
+        (n, stored) => format!(" ({n} skipped, {stored} already stored)"),
     };
     println!(
         "uploaded to {place}: {} files{skipped}, {sent:.1} MB sent in {secs:.2}s ({:.1} MB/s)",
@@ -1187,7 +1230,7 @@ impl Cli {
                     print_upload(&report);
                 }
                 match &report.outcome {
-                    UploadOutcome::Uploaded { .. } => {}
+                    UploadOutcome::Uploaded { .. } | UploadOutcome::Skipped { .. } => {}
                     UploadOutcome::Conflict => {
                         bail!("{display}: the write condition failed; nothing was written")
                     }
@@ -1229,14 +1272,10 @@ impl Cli {
                             .filter_map(|object| Some((object.key, object.size?)))
                             .collect()
                     }
-                    None => HashMap::new(),
+                    Some(SkipExisting::Checksum) | None => HashMap::new(),
                 };
                 let metadata = tree.shared.metadata()?;
-                let overwrite = if tree.if_absent {
-                    Overwrite::IfAbsent
-                } else {
-                    Overwrite::Always
-                };
+                let overwrite = tree.overwrite()?;
                 let digest = tree.shared.digest()?;
                 let mut plan = UploadPlan::default();
                 let mut skipped = 0usize;
