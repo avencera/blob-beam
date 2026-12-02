@@ -176,6 +176,10 @@ split, into 3, 2 and 2 parts.
 
 blob-beam wrote with `WriteMode::Direct`, 16 MiB ranges and 64 small streams.
 
+Each configuration ran once, one after another in the table's order, between 10:42 and
+10:56 UTC. So the ratios between tools come from single runs a few minutes apart, and they
+would also absorb any drift in S3 or the network during the job.
+
 ### Headline
 
 | Run | Connections | Bytes | Time | GiB/s | Steady | CPU (cores) |
