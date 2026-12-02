@@ -20,6 +20,7 @@ use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{HttpClient, failure, read_status_error, status_error};
+use crate::dns::{DnsMode, HostLookup};
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::s3proto::{S3Error, S3Reply};
 use crate::sigv4::PayloadHash;
@@ -175,6 +176,14 @@ pub struct TransportConfig {
     pub stall_timeout: Duration,
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per request (needs the `http2` feature)
     pub http2: bool,
+    /// How host names resolve: the system resolver per connection, or a rotating address pool
+    /// that spreads connections across more of a host's front ends ([`DnsMode::Pool`])
+    pub dns: DnsMode,
+    /// Replace the connection pool once it is this old, so a long-lived transport reconnects
+    /// (through [`TransportConfig::dns`], onto fresh addresses) instead of keeping its first
+    /// connections for as long as they stay busy; requests in flight finish on the old
+    /// connections. `None` keeps connections until they idle out or fail
+    pub max_connection_age: Option<Duration>,
 }
 
 impl Default for TransportConfig {
@@ -183,6 +192,8 @@ impl Default for TransportConfig {
             connections: NonZeroUsize::new(16).expect("non-zero"),
             stall_timeout: Duration::from_secs(45),
             http2: false,
+            dns: DnsMode::System,
+            max_connection_age: None,
         }
     }
 }
@@ -208,11 +219,22 @@ impl fmt::Debug for Transport {
 }
 
 impl Transport {
-    /// Builds the client; fails if `http2` is asked for without the `http2` feature
+    /// Builds the client; fails if `http2` is asked for without the `http2` feature, or the
+    /// max connection age is zero
     pub fn new(config: TransportConfig) -> Result<Self> {
+        Self::build(config, None)
+    }
+
+    /// Builds the client looking hosts up with `lookup` instead of the system resolver, for
+    /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike
+    pub fn with_lookup(config: TransportConfig, lookup: Arc<dyn HostLookup>) -> Result<Self> {
+        Self::build(config, Some(lookup))
+    }
+
+    fn build(config: TransportConfig, lookup: Option<Arc<dyn HostLookup>>) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(Inner {
-                client: HttpClient::new(&config)?,
+                client: HttpClient::new(&config, lookup)?,
                 budget: Arc::new(Semaphore::new(config.connections.get())),
                 config,
             }),

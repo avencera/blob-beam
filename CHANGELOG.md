@@ -6,6 +6,24 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A rotating DNS pool, opt-in with `--dns-pool` or `TransportConfig::dns =
+  DnsMode::Pool(..)`: each host's distinct addresses from several lookups accumulate in a
+  bounded pool (`--dns-pool-size`, 32), refreshed after `--dns-refresh` (10 s) or a reported
+  TTL, and each new connection starts one address further round it. An address that answered
+  `5xx` or stalled a body is skipped by new connections for 30 seconds.
+- `--max-connection-age` (`TransportConfig::max_connection_age`): replaces the HTTP client's
+  connection pool once it is that old, so long-lived transports reconnect onto fresh
+  addresses.
+- `Transport::with_lookup` and the `dns::HostLookup` trait, for a custom resolver such as a
+  TTL-aware DNS client.
+
+### Changed
+
+- `TransportConfig` has two new fields, `dns` and `max_connection_age`; a struct literal needs
+  them or `..TransportConfig::default()`.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed

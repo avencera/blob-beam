@@ -65,6 +65,7 @@ pub mod client;
 pub mod cloudfront;
 pub mod digest;
 mod direct;
+pub mod dns;
 pub mod engine;
 pub mod manifest;
 mod pool;

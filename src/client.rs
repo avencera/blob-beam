@@ -6,9 +6,10 @@
 //! Writes take a separate path that never follows redirects and watches body progress; see
 //! [`crate::transport::Transport::send_write`]
 
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +22,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
+use crate::dns::{AddrPool, DnsMode, HostLookup, LookupResolver, SystemLookup};
 use crate::retry::AttemptError;
 use crate::sigv4::{AmzDate, PayloadHash};
 use crate::source::{Auth, RemoteObject, StoredCoding};
@@ -43,10 +45,41 @@ const CROSS_ORIGIN_STRIP: [&str; 4] = [
 const WRITE_SLICE: usize = 64 * 1024;
 
 /// The shared HTTP client, owned by a [`crate::transport::Transport`]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct HttpClient {
-    client: reqwest::Client,
+    inner: Arc<ClientInner>,
     stall_timeout: Duration,
+}
+
+struct ClientInner {
+    config: TransportConfig,
+    resolver: Resolver,
+    /// The client new requests use, replaced once it is older than the max connection age
+    current: Mutex<Generation>,
+}
+
+/// How a client resolves hosts; every generation shares it, so a pool's rotation carries on
+#[derive(Clone)]
+enum Resolver {
+    /// reqwest's own system resolver
+    System,
+    /// A custom lookup, one per connection
+    Lookup(Arc<LookupResolver>),
+    /// The rotating address pool
+    Pool(AddrPool),
+}
+
+struct Generation {
+    client: reqwest::Client,
+    born: Instant,
+}
+
+impl std::fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A response with the redacted URL of the hop that produced it
@@ -83,32 +116,66 @@ pub(crate) fn describe_reqwest(err: reqwest::Error) -> String {
 }
 
 impl HttpClient {
-    /// Builds the client for `options`
-    pub(crate) fn new(options: &TransportConfig) -> Result<Self> {
-        let builder = reqwest::Client::builder()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(options.connections.get().max(32))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(concat!("blob-beam/", env!("CARGO_PKG_VERSION")));
-        let builder = if options.http2 {
-            if !cfg!(feature = "http2") {
-                eyre::bail!("--http2 needs blob-beam built with `--features http2`");
-            }
-            builder
-        } else {
-            builder.http1_only()
+    /// Builds the client for `options`, looking hosts up with `lookup` (the system resolver
+    /// when `None`)
+    pub(crate) fn new(
+        options: &TransportConfig,
+        lookup: Option<Arc<dyn HostLookup>>,
+    ) -> Result<Self> {
+        let resolver = match (options.dns, lookup) {
+            (DnsMode::System, None) => Resolver::System,
+            (DnsMode::System, Some(lookup)) => Resolver::Lookup(Arc::new(LookupResolver(lookup))),
+            (DnsMode::Pool(pool), lookup) => Resolver::Pool(AddrPool::new(
+                lookup.unwrap_or_else(|| Arc::new(SystemLookup)),
+                pool,
+            )),
         };
+        if options.max_connection_age.is_some_and(|age| age.is_zero()) {
+            bail!("the max connection age must be above zero");
+        }
+        let client = build_client(options, &resolver)?;
         Ok(Self {
-            client: builder.build().wrap_err("building the HTTP client")?,
+            inner: Arc::new(ClientInner {
+                config: *options,
+                resolver,
+                current: Mutex::new(Generation {
+                    client,
+                    born: Instant::now(),
+                }),
+            }),
             stall_timeout: options.stall_timeout,
         })
+    }
+
+    /// The client for a new request: once the current one is older than the max connection
+    /// age, a new one with an empty connection pool replaces it, so new requests open fresh
+    /// connections (through the resolver, onto fresh addresses) while requests in flight finish
+    /// on the old ones, which close as they end
+    fn client(&self) -> reqwest::Client {
+        let mut current = self
+            .inner
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(max_age) = self.inner.config.max_connection_age
+            && current.born.elapsed() >= max_age
+        {
+            // the settings built a client once already, so this fails only on resource
+            // exhaustion; keep the working client then and try again after another max age
+            if let Ok(client) = build_client(&self.inner.config, &self.inner.resolver) {
+                current.client = client;
+            }
+            current.born = Instant::now();
+        }
+        current.client.clone()
+    }
+
+    /// Skips the peer that sent `response` for new connections when the transport pools
+    /// addresses
+    fn penalize(&self, peer: Option<SocketAddr>) {
+        if let (Resolver::Pool(pool), Some(peer)) = (&self.inner.resolver, peer) {
+            pool.penalize(peer);
+        }
     }
 
     /// Sends `method` to `target` with `headers`, following up to [`MAX_REDIRECTS`] redirects
@@ -155,7 +222,7 @@ impl HttpClient {
                 }
             }
             let request = self
-                .client
+                .client()
                 .request(method.clone(), url.expose().clone())
                 .headers(hop_headers);
             let response = match tokio::time::timeout(self.stall_timeout, request.send()).await {
@@ -177,6 +244,9 @@ impl HttpClient {
                 Ok(Ok(response)) => response,
             };
             let status = response.status();
+            if status.is_server_error() {
+                self.penalize(response.remote_addr());
+            }
             if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
                 let Some(location) = response
                     .headers()
@@ -244,7 +314,7 @@ impl HttpClient {
             progress,
         };
         let send = self
-            .client
+            .client()
             .request(method.clone(), url.expose().clone())
             .headers(headers)
             .body(reqwest::Body::wrap(counting))
@@ -287,6 +357,9 @@ impl HttpClient {
             }
         };
         let status = response.status();
+        if status.is_server_error() {
+            self.penalize(response.remote_addr());
+        }
         if status.is_redirection() {
             return Err(AttemptError::fatal(eyre!(
                 "{method} {url} returned {status}; writes never follow redirects"
@@ -328,7 +401,7 @@ impl HttpClient {
         &self,
         response: &mut Response,
     ) -> Result<Option<Bytes>, AttemptError> {
-        match tokio::time::timeout(self.stall_timeout, response.inner.chunk()).await {
+        let result = match tokio::time::timeout(self.stall_timeout, response.inner.chunk()).await {
             Err(_) => Err(AttemptError::transient(format!(
                 "body from {} stalled for {:?}",
                 response.url, self.stall_timeout
@@ -339,7 +412,11 @@ impl HttpClient {
                 describe_reqwest(err)
             ))),
             Ok(Ok(chunk)) => Ok(chunk),
+        };
+        if result.is_err() {
+            self.penalize(response.inner.remote_addr());
         }
+        result
     }
 
     /// Reads a whole body of at most `limit` bytes
@@ -360,6 +437,36 @@ impl HttpClient {
         }
         Ok(Bytes::from(body))
     }
+}
+
+/// Builds one reqwest client for `options` resolving through `resolver`
+fn build_client(options: &TransportConfig, resolver: &Resolver) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(options.connections.get().max(32))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("blob-beam/", env!("CARGO_PKG_VERSION")));
+    let builder = match resolver {
+        Resolver::System => builder,
+        Resolver::Lookup(lookup) => builder.dns_resolver(lookup.clone()),
+        Resolver::Pool(pool) => builder.dns_resolver(Arc::new(pool.clone())),
+    };
+    let builder = if options.http2 {
+        if !cfg!(feature = "http2") {
+            bail!("--http2 needs blob-beam built with `--features http2`");
+        }
+        builder
+    } else {
+        builder.http1_only()
+    };
+    builder.build().wrap_err("building the HTTP client")
 }
 
 /// When a write body last moved: the stall timer runs from the last slice handed to the
