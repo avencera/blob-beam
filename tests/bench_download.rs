@@ -247,7 +247,8 @@ impl DoneTimes {
 
 #[derive(Clone, Copy)]
 struct ServeOptions {
-    per_conn_bps: u64,
+    /// Each connection's rate cap, in bytes per second
+    per_conn_bytes_per_sec: u64,
     latency: Duration,
 }
 
@@ -405,7 +406,7 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
 impl Conn {
     async fn serve(&self, stream: TcpStream) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream);
-        let mut bucket = TokenBucket::new(self.options.per_conn_bps);
+        let mut bucket = TokenBucket::new(self.options.per_conn_bytes_per_sec);
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).await? == 0 {
@@ -537,7 +538,7 @@ struct DownloadRun {
     per_file: usize,
     file_concurrency: usize,
     chunk_mib: u64,
-    conn_mb_per_sec: u64,
+    conn_mbit_per_sec: u64,
     latency_ms: u64,
     blake3: bool,
     join: bool,
@@ -632,7 +633,8 @@ async fn bench_download() {
         &tree,
         pattern.clone(),
         ServeOptions {
-            per_conn_bps: conn_mbps * 1_000_000,
+            // megabits to bytes
+            per_conn_bytes_per_sec: conn_mbps * 1_000_000 / 8,
             latency: Duration::from_millis(latency_ms),
         },
     )
@@ -766,7 +768,7 @@ async fn bench_download() {
         per_file,
         file_concurrency,
         chunk_mib,
-        conn_mb_per_sec: conn_mbps,
+        conn_mbit_per_sec: conn_mbps,
         latency_ms,
         blake3,
         join,

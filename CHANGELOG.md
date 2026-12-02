@@ -49,12 +49,16 @@ All notable changes to blob-beam are listed here. The format follows
   remote object) and `chunk_hashes` instead of a single source and validator. Version 2 state
   files still resume, reading the file back to check it.
 - `run_bulk` downloads large files largest first, `file_concurrency` at a time, and keeps
-  `min(small_streams, connections / 4)` connections for small files while any remain. A file
+  `min(small_streams, connections / 4)` connections for small files while any remain; every
+  large-file request (probes, ranges and whole-body `GET`s) counts against that share. A file
   of known size at or below `min_parallel_size` takes one `GET` without a `HEAD`.
 - A split file is downloaded straight into its joined file at each part's offset, with one
   resume state and no part files, unless `keep_parts` is set or a part is shared, repeated or
-  already on disk. The joins that still copy parts run in parallel through `copy_file_range`.
+  already on disk; only the joined file's digest is checked then. The joins that still copy
+  parts run in parallel through `copy_file_range`, opening each part only while copying it.
 - `drop_page_cache` drops a download's pages once when it finishes instead of once per chunk.
+- A download refuses a plan of more than 2^24 chunks (a server reporting an impossible size)
+  instead of allocating for it, and sizes its part file before planning.
 - `BulkOptions` has a `small_streams` field and implements `Default`; build it with
   `..BulkOptions::default()` or set the field.
 

@@ -30,6 +30,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use blake3::Hasher;
 use bytes::Bytes;
@@ -56,6 +57,8 @@ pub(crate) struct PartFile {
     pool: BufferPool,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,
+    /// Whether any write has gone around the page cache
+    wrote_direct: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -86,7 +89,13 @@ impl PartFile {
             direct,
             pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
+            wrote_direct: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Whether any write to this file has gone around the page cache
+    pub(crate) fn wrote_direct(&self) -> bool {
+        self.wrote_direct.load(Ordering::Relaxed)
     }
 
     /// The alignment of direct writes, when this file has a direct descriptor
@@ -288,6 +297,7 @@ impl ChunkWriter<'_> {
             }
         };
         let buffered = self.part.file.clone();
+        let wrote_direct = self.part.wrote_direct.clone();
         let direct = match sink {
             Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
             Sink::Buffered => None,
@@ -300,13 +310,17 @@ impl ChunkWriter<'_> {
             }
             let result = match &direct {
                 Some(direct) => match direct.write_all_at(&data, offset) {
+                    Ok(()) => {
+                        wrote_direct.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
                     // a file system that refuses this direct write takes it through the cache;
                     // no direct write ever covers these bytes again unless this range is
                     // fetched again, and a direct write first drops any cached page it covers
                     Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
                         buffered.write_all_at(&data, offset)
                     }
-                    other => other,
+                    Err(err) => Err(err),
                 },
                 None => buffered.write_all_at(&data, offset),
             };

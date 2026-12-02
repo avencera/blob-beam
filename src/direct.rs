@@ -12,10 +12,11 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// The largest offset alignment used; one direct I/O never needs more than a few MiB
-pub(crate) const MAX_ALIGN: u64 = 8 << 20;
+#[cfg(target_os = "linux")]
+const MAX_ALIGN: u64 = 8 << 20;
 
 /// The file-offset (and length) alignment of a direct read or write; a power of two no larger
-/// than [`MAX_ALIGN`]
+/// than 8 MiB
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectAlign(pub(crate) u64);
 

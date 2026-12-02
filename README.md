@@ -308,7 +308,10 @@ fn main() -> blob_beam::cli::Result<()> {
 7. **Finish.** If a digest was given, the file is checked:
    - `--blake3` merges the chunk hashes into the root hash, so neither a finished nor a
      resumed download reads its file back. When some finished chunk has no saved hash (a
-     version 2 state), the part file is mmapped and hashed on every core instead.
+     version 2 state), the part file is mmapped and hashed on every core instead. A resumed
+     download trusts the finished chunks in `<dest>.blob-beam.part` to still hold the bytes
+     their hashes were taken from, as it trusts the state's list of finished chunks; delete
+     the part file to start over if something else may have written to it.
    - `--sha256` is read sequentially in 4 MiB blocks.
 
    On a mismatch the part file and its state are deleted, and the destination is never
@@ -334,15 +337,17 @@ connection budget in two lanes:
   first, at the same concurrency, and then join the lane their size picks. An existing
   destination goes through the small lane, which only checks it.
 - **Large files** download `--file-concurrency` at a time, largest first, so the biggest file
-  does not start last and set the run's tail. While small files remain, the large lane holds
+  does not start last and set the run's tail. A file probed for its size joins the queue when
+  its probe returns, and each free slot takes the largest file queued by then. While small files remain, the large lane holds
   at most `connections - min(small_streams, connections / 4)` requests, so small files always
   have connections; it gets them back once the small lane is done.
 - **Joins.** A file split into parts (an `ASSEMBLE` line, a manifest `assemble` entry) is
   downloaded straight into `<base>.blob-beam.part` at each part's offset, as one download of
   several sources with one resume state, and checked from its chunk hashes, so the parts never
-  touch the disk and nothing is copied. It falls back to downloading the parts as files and
-  copying them in when `--keep-parts` is set, when a part belongs to more than one join or is
-  listed twice, when only some parts carry a digest and the join has none, or when a part or
+  touch the disk and nothing is copied. Only the joined file's digest is checked then, since
+  no part is ever a file of its own. The parts are downloaded as files and copied in instead
+  when `--keep-parts` is set, when a part belongs to more than one join or is listed twice,
+  when the join has no digest but a part does (so that part is checked), or when a part or
   its `.blob-beam.part` is already on disk. Those copies run four joins at a time, each on up
   to 8 threads using `copy_file_range` (a reflink on XFS and Btrfs), and the joined file is
   hashed once after.

@@ -1,7 +1,8 @@
 //! Many-file downloads under one connection budget, plus split-file joins, shared by
 //! `manifest`, `pull-stage` and `sync`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroUsize;
@@ -460,8 +461,6 @@ async fn run_lanes(fetcher: &Fetcher, work: Vec<Work<'_>>, options: BulkOptions)
             Lane::Unknown => unknown.push(unit),
         }
     }
-    // largest first, so the biggest file never starts last
-    large.sort_by_key(|(size, _)| std::cmp::Reverse(size.unwrap_or(u64::MAX)));
 
     let connections = fetcher.transport().config().connections.get();
     let reserve = options.small_streams.get().min(connections / 4);
@@ -471,41 +470,49 @@ async fn run_lanes(fetcher: &Fetcher, work: Vec<Work<'_>>, options: BulkOptions)
         cap.set_limit(connections - reserve);
     }
 
-    let (large_tx, large_rx) = futures::channel::mpsc::unbounded::<Work<'_>>();
-    let (small_tx, small_rx) = futures::channel::mpsc::unbounded::<Work<'_>>();
-    for (_, unit) in large {
-        let _ = large_tx.unbounded_send(unit);
+    // largest first, so the biggest file never starts last: the large lane takes the largest
+    // unit queued when a slot frees, including files whose probes have finished by then
+    let queue = LargeQueue::default();
+    for (size, unit) in large {
+        queue.push(size, unit);
     }
+    let (small_tx, small_rx) = futures::channel::mpsc::unbounded::<Work<'_>>();
     for unit in small {
         let _ = small_tx.unbounded_send(unit);
     }
 
-    // a file of unknown size is probed (one HEAD, which download would send anyway) and joins
-    // the lane its size calls for; a probe that fails sends it on to report the failure
+    // a file of unknown size is probed (one HEAD) and joins the lane its size calls for; a
+    // small one then takes one GET with the size it was seen at, and a large one is probed
+    // again by its download, since the probe only orders it; a probe that fails sends the
+    // unit on to report the failure
     let probe = {
-        let (large_tx, small_tx) = (large_tx, small_tx);
-        futures::stream::iter(unknown)
-            .map(|unit| async move {
-                let size = match &unit {
-                    Work::File { job, .. } => fetcher.probe_size(&job.object).await,
-                    Work::Joined { .. } => None,
-                };
-                (unit, size)
-            })
-            .buffer_unordered(options.small_streams.get())
-            .for_each(move |(mut unit, size)| {
-                let to = match size {
-                    Some(size) if size <= small_max => &small_tx,
-                    _ => &large_tx,
-                };
-                if let (Work::File { job, .. }, Some(size)) = (&mut unit, size) {
-                    job.size = Some(size);
-                }
-                let _ = to.unbounded_send(unit);
-                futures::future::ready(())
-            })
+        let (queue, small_tx) = (&queue, small_tx);
+        async move {
+            futures::stream::iter(unknown)
+                .map(|unit| async move {
+                    let size = match &unit {
+                        Work::File { job, .. } => fetcher.probe_size(&job.object).await,
+                        Work::Joined { .. } => None,
+                    };
+                    (unit, size)
+                })
+                .buffer_unordered(options.small_streams.get())
+                .for_each(|(mut unit, size)| {
+                    match (&mut unit, size) {
+                        (Work::File { job, .. }, Some(size)) if size <= small_max => {
+                            job.size = Some(size);
+                            let _ = small_tx.unbounded_send(unit);
+                        }
+                        _ => queue.push(size, unit),
+                    }
+                    futures::future::ready(())
+                })
+                .await;
+            queue.close();
+        }
     };
-    let large_lane = large_rx
+    let large_lane = queue
+        .stream()
         .map(|unit| unit.run(fetcher, Some(&cap)))
         .buffer_unordered(options.file_concurrency.get())
         .collect::<Vec<_>>();
@@ -523,6 +530,92 @@ async fn run_lanes(fetcher: &Fetcher, work: Vec<Work<'_>>, options: BulkOptions)
     large_done.into_iter().chain(small_done).flatten().collect()
 }
 
+/// The large lane's queue: the largest unit first (unknown sizes before all), in the order
+/// queued among equals, until closed and empty
+#[derive(Default)]
+struct LargeQueue<'a> {
+    inner: std::sync::Mutex<LargeQueueInner<'a>>,
+    ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct LargeQueueInner<'a> {
+    heap: BinaryHeap<Queued<'a>>,
+    queued: usize,
+    closed: bool,
+}
+
+struct Queued<'a> {
+    size: u64,
+    seq: usize,
+    unit: Work<'a>,
+}
+
+impl Queued<'_> {
+    fn key(&self) -> (u64, Reverse<usize>) {
+        (self.size, Reverse(self.seq))
+    }
+}
+
+impl PartialEq for Queued<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Queued<'_> {}
+
+impl PartialOrd for Queued<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Queued<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl<'a> LargeQueue<'a> {
+    fn push(&self, size: Option<u64>, unit: Work<'a>) {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let seq = inner.queued;
+        inner.queued += 1;
+        inner.heap.push(Queued {
+            size: size.unwrap_or(u64::MAX),
+            seq,
+            unit,
+        });
+        // one consumer, and a stored permit covers a push before it waits
+        self.ready.notify_one();
+    }
+
+    /// No more units come
+    fn close(&self) {
+        self.inner.lock().expect("queue lock").closed = true;
+        self.ready.notify_one();
+    }
+
+    /// The units, largest first as of each pull
+    fn stream(&self) -> impl futures::Stream<Item = Work<'a>> + '_ {
+        futures::stream::unfold(self, |queue| async move {
+            loop {
+                {
+                    let mut inner = queue.inner.lock().expect("queue lock");
+                    if let Some(next) = inner.heap.pop() {
+                        return Some((next.unit, queue));
+                    }
+                    if inner.closed {
+                        return None;
+                    }
+                }
+                queue.ready.notified().await;
+            }
+        })
+    }
+}
+
 /// Downloads a joined file straight from its parts; when a part cannot be fetched in ranges
 /// safely, downloads the parts as files instead, for the copy that follows
 async fn join_in_place(
@@ -535,7 +628,9 @@ async fn join_in_place(
 ) -> Vec<Outcome> {
     let probed: Vec<Result<Option<ProbedSource>>> = futures::stream::iter(parts)
         .map(|part| async {
-            let probed = fetcher.probe_part(&part.object, &join.verification).await?;
+            let probed = fetcher
+                .probe_part(&part.object, &join.verification, lane)
+                .await?;
             if let (Some(probed), Some(expected)) = (&probed, part.size)
                 && probed.meta.total() != expected
             {
@@ -578,7 +673,7 @@ async fn join_in_place(
                     let result = fetcher.download_in(&job, lane).await.map(Finished::File);
                     (part.rel_path.clone(), result)
                 })
-                .buffer_unordered(parts.len())
+                .buffer_unordered(PART_DOWNLOADS)
                 .collect()
                 .await
         }
@@ -587,6 +682,8 @@ async fn join_in_place(
 
 /// Parts of one joined file probed at once
 const PROBE_CONCURRENCY: usize = 8;
+/// Parts of one joined file downloaded at once when they cannot be written in place
+const PART_DOWNLOADS: usize = 8;
 
 async fn joined_file_ok(
     dest: &Path,
@@ -626,26 +723,36 @@ pub fn join_parts(
     // held until the rename, so two joins of the same file never write one partial
     let out = open_locked(&partial, "download of the same file")?;
     out.set_len(0)?;
+    // parts are opened by the copy threads, so a join holds at most one descriptor per thread
+    // however many parts it has
     let mut inputs = Vec::with_capacity(parts.len());
     let mut offset = 0u64;
     for part in parts {
-        let input =
-            File::open(part).wrap_err_with(|| format!("opening part {}", part.display()))?;
-        let len = input
-            .metadata()
-            .wrap_err_with(|| format!("reading {}", part.display()))?
+        let len = std::fs::metadata(part)
+            .wrap_err_with(|| format!("reading part {}", part.display()))?
             .len();
-        inputs.push((part.as_path(), input, offset, len));
-        offset += len;
+        inputs.push((part.as_path(), offset, len));
+        offset = offset
+            .checked_add(len)
+            .ok_or_else(|| eyre!("the parts of {} overflow a file", dest.display()))?;
     }
     out.set_len(offset)?;
     let next = AtomicUsize::new(0);
     let copy = || -> Result<()> {
-        while let Some((path, input, at, len)) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
-            copy_range(input, &out, *at, *len)
+        while let Some(&(path, at, len)) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let input =
+                File::open(path).wrap_err_with(|| format!("opening part {}", path.display()))?;
+            let now = input
+                .metadata()
+                .wrap_err_with(|| format!("reading part {}", path.display()))?
+                .len();
+            if now != len {
+                bail!("part {} changed size while joining", path.display());
+            }
+            copy_range(&input, &out, at, len)
                 .wrap_err_with(|| format!("copying {}", path.display()))?;
             if drop_cache {
-                drop_page_cache(input, 0, 0);
+                drop_page_cache(&input, 0, 0);
             }
         }
         Ok(())

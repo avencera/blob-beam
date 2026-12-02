@@ -10,6 +10,7 @@ use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, run_bulk};
 use blob_beam::engine::{Verification, WriteMode};
 use blob_beam::source::RemoteObject;
 use blob_beam::state::ResumeState;
+use blob_beam::transport::TransportConfig;
 use blob_beam::types::{Blake3Hex, ExpectedDigest, RedactedUrl, SafeRelPath, Sha256Hex};
 
 use crate::server::{Fault, TestServer};
@@ -64,6 +65,30 @@ async fn direct_writes_land_aligned_bodies_and_unaligned_tails() {
         let (part, state) = part_paths(&dest);
         assert!(!part.exists() && !state.exists());
     }
+
+    // a file shorter than one aligned block is written whole through the cache on Linux
+    let mut ranged = config();
+    ranged.min_parallel_size = 0;
+    let (tiny_fetcher, _) = fetcher(ranged);
+    let body = data(100, 6);
+    server.put("/bucket/tiny.bin", body.clone(), Some(ETAG));
+    let dest = dir.path().join("tiny.bin");
+    let report = tiny_fetcher
+        .download(&job(
+            &server.url("/bucket/tiny.bin"),
+            &dest,
+            Verification::None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(report.chunks_total, 1);
+    let tiny_mode = if cfg!(target_os = "linux") {
+        WriteMode::Buffered
+    } else {
+        direct_where_supported()
+    };
+    assert_eq!(report.write_mode, Some(tiny_mode));
 
     // asked for buffered writes, a download writes through the page cache
     let mut buffered = config();
@@ -367,49 +392,116 @@ async fn small_files_keep_reserved_connections_under_concurrent_large_downloads(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn large_files_start_largest_first() {
+async fn large_files_start_largest_first_whether_sizes_are_listed_or_probed() {
+    let largest_first = [
+        "/bucket/l1.bin",
+        "/bucket/l2.bin",
+        "/bucket/l3.bin",
+        "/bucket/l0.bin",
+    ];
+    for listed in [true, false] {
+        let server = TestServer::start().await;
+        let mut files = Vec::new();
+        for (index, chunks) in [2u64, 6, 4, 3].into_iter().enumerate() {
+            let path = format!("/bucket/l{index}.bin");
+            server.put(
+                &path,
+                data((chunks * CHUNK) as usize, index as u64),
+                Some(ETAG),
+            );
+            files.push(BulkFile {
+                object: object(&server, &path),
+                rel_path: rel(&format!("l{index}.bin")),
+                verification: Verification::None,
+                size: listed.then_some(chunks * CHUNK),
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (fetcher, _) = fetcher(config());
+        let options = BulkOptions {
+            file_concurrency: NonZeroUsize::new(1).unwrap(),
+            ..BulkOptions::default()
+        };
+        let plan = BulkPlan {
+            files,
+            joins: Vec::new(),
+        };
+        run_bulk(&fetcher, plan, dir.path(), options).await.unwrap();
+        let mut order: Vec<String> = Vec::new();
+        for req in server.requests() {
+            if req.method == "GET" && !order.iter().any(|path| path == req.path()) {
+                order.push(req.path().to_string());
+            }
+        }
+        if listed {
+            assert_eq!(order, largest_first);
+        } else {
+            // the first probe back starts at once; the rest wait and go largest first
+            let rest: Vec<&str> = largest_first
+                .into_iter()
+                .filter(|path| *path != order[0])
+                .collect();
+            assert_eq!(order[1..], rest, "{order:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whole_body_downloads_of_large_files_keep_to_their_lane() {
     let server = TestServer::start().await;
+    server.track("/bucket/large/");
     let mut files = Vec::new();
-    for (index, chunks) in [2u64, 6, 4, 3].into_iter().enumerate() {
-        let path = format!("/bucket/l{index}.bin");
-        server.put(
-            &path,
-            data((chunks * CHUNK) as usize, index as u64),
-            Some(ETAG),
-        );
+    // no ETag and no digest: each large file is one whole-body GET held for its whole body
+    for index in 0..4u64 {
+        let path = format!("/bucket/large/w{index}.bin");
+        server.put(&path, data(4 * CHUNK as usize, 200 + index), None);
+        server.fault(&path, None, Fault::Delay(Duration::from_millis(300)), 1);
         files.push(BulkFile {
             object: object(&server, &path),
-            rel_path: rel(&format!("l{index}.bin")),
+            rel_path: rel(&format!("large/w{index}.bin")),
             verification: Verification::None,
-            size: Some(chunks * CHUNK),
+            size: Some(4 * CHUNK),
         });
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (fetcher, _) = fetcher(config());
+    for index in 0..8u64 {
+        let path = format!("/bucket/small/s{index}.bin");
+        server.put(&path, data(500, 300 + index), Some(ETAG));
+        server.fault(&path, None, Fault::Delay(Duration::from_millis(300)), 1);
+        files.push(BulkFile {
+            object: object(&server, &path),
+            rel_path: rel(&format!("small/s{index}.bin")),
+            verification: Verification::None,
+            size: Some(500),
+        });
+    }
+    // 4 connections, one kept for small files: at most 3 large requests at once
+    let transport = TransportConfig {
+        connections: NonZeroUsize::new(4).unwrap(),
+        ..transport_config()
+    };
+    let (fetcher, _) = fetcher_on(transport, config());
     let options = BulkOptions {
-        file_concurrency: NonZeroUsize::new(1).unwrap(),
-        ..BulkOptions::default()
+        file_concurrency: NonZeroUsize::new(4).unwrap(),
+        small_streams: NonZeroUsize::new(4).unwrap(),
+        keep_parts: false,
+        force: false,
     };
     let plan = BulkPlan {
         files,
         joins: Vec::new(),
     };
-    run_bulk(&fetcher, plan, dir.path(), options).await.unwrap();
-    let mut order: Vec<String> = Vec::new();
-    for req in server.requests() {
-        if !order.iter().any(|path| path == req.path()) {
-            order.push(req.path().to_string());
-        }
-    }
-    assert_eq!(
-        order,
-        [
-            "/bucket/l1.bin",
-            "/bucket/l2.bin",
-            "/bucket/l3.bin",
-            "/bucket/l0.bin"
-        ]
+    let dir = tempfile::tempdir().unwrap();
+    let report = run_bulk(&fetcher, plan, dir.path(), options).await.unwrap();
+    assert_eq!(report.files.len(), 12);
+    assert!(
+        report
+            .files
+            .iter()
+            .filter(|file| file.dest.starts_with(dir.path().join("large")))
+            .all(|file| file.chunks_total == 0),
+        "the large files were each one whole-body GET"
     );
+    assert!(server.max_inflight_under("/bucket/large/") <= 3);
 }
 
 /// A split file served as `parts` parts of the given sizes, and its plan

@@ -13,6 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -27,7 +28,7 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::client::{Response, status_error};
@@ -36,7 +37,7 @@ use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
 use crate::state::{ResumeState, SourceRecord, Validator};
-use crate::transport::{LaneCap, Transport, TransportConfig};
+use crate::transport::{LaneCap, RequestSlot, Transport, TransportConfig};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
 use crate::writer::{ChunkWriter, PartFile, Sink};
 
@@ -381,7 +382,7 @@ enum Probe {
     /// The server answered the range probe with the whole body (`200`); stream it as is
     Streaming {
         response: Response,
-        permit: OwnedSemaphorePermit,
+        slot: RequestSlot,
         total: Option<u64>,
     },
 }
@@ -535,10 +536,6 @@ impl Fetcher {
         (self.inner.events)(&event);
     }
 
-    async fn connection(&self) -> Result<OwnedSemaphorePermit> {
-        self.inner.transport.request_permit().await
-    }
-
     /// Runs `attempt` until it succeeds, fails fatally, or exhausts retries
     async fn with_retries<T, F, Fut>(
         &self,
@@ -576,15 +573,16 @@ impl Fetcher {
         .await
     }
 
-    async fn probe(&self, object: &RemoteObject) -> Result<Probe> {
-        self.with_retries(&object.url, None, || self.probe_once(object))
+    /// Probes `object`, holding each request's slot under `lane` as well as the budget
+    async fn probe(&self, object: &RemoteObject, lane: Option<&Arc<LaneCap>>) -> Result<Probe> {
+        self.with_retries(&object.url, None, || self.probe_once(object, lane))
             .await
     }
 
     /// The size a probe of `object` finds, if it finds one; a failed probe is `None`, and the
     /// download that follows reports why
     pub(crate) async fn probe_size(&self, object: &RemoteObject) -> Option<u64> {
-        match self.probe(object).await {
+        match self.probe(object, None).await {
             Ok(Probe::Known(meta)) => Some(meta.total),
             Ok(Probe::Streaming { total, .. }) => total,
             Err(_) => None,
@@ -598,8 +596,9 @@ impl Fetcher {
         &self,
         object: &RemoteObject,
         verification: &Verification,
+        lane: Option<&Arc<LaneCap>>,
     ) -> Result<Option<ProbedSource>> {
-        Ok(match self.probe(object).await? {
+        Ok(match self.probe(object, lane).await? {
             Probe::Known(meta) if meta.ranges_are_safe(verification) => Some(ProbedSource {
                 object: object.clone(),
                 meta,
@@ -608,9 +607,18 @@ impl Fetcher {
         })
     }
 
-    async fn probe_once(&self, object: &RemoteObject) -> Result<Probe, AttemptError> {
+    async fn probe_once(
+        &self,
+        object: &RemoteObject,
+        lane: Option<&Arc<LaneCap>>,
+    ) -> Result<Probe, AttemptError> {
         let client = self.inner.transport.client();
-        let permit = self.connection().await.map_err(AttemptError::Fatal)?;
+        let slot = self
+            .inner
+            .transport
+            .request_slot(lane)
+            .await
+            .map_err(AttemptError::Fatal)?;
         let head = client.send(Method::HEAD, object, &HeaderMap::new()).await?;
         match head.status() {
             status if status.is_success() => {
@@ -676,7 +684,7 @@ impl Fetcher {
                 let total = header_u64(&response, CONTENT_LENGTH.as_str());
                 Ok(Probe::Streaming {
                     response,
-                    permit,
+                    slot,
                     total,
                 })
             }
@@ -737,7 +745,7 @@ impl Fetcher {
         // a small file of known size is one GET: no probe, no ranges, nothing to resume
         let probe = match job.size {
             Some(size) if size <= self.inner.config.min_parallel_size => None,
-            _ => Some(self.probe(&job.object).await?),
+            _ => Some(self.probe(&job.object, lane).await?),
         };
         let remote_total = match &probe {
             None => job.size,
@@ -764,17 +772,17 @@ impl Fetcher {
         let (size, outcome) = match probe {
             None => {
                 let size = self
-                    .stream_whole(job, &paths, &part, None, job.size, &stats)
+                    .stream_whole(job, &part, None, job.size, lane, &stats)
                     .await?;
                 (size, RangeOutcome::streamed())
             }
             Some(Probe::Streaming {
                 response,
-                permit,
+                slot,
                 total,
             }) => {
                 let size = self
-                    .stream_whole(job, &paths, &part, Some((response, permit)), total, &stats)
+                    .stream_whole(job, &part, Some((response, slot)), total, lane, &stats)
                     .await?;
                 (size, RangeOutcome::streamed())
             }
@@ -785,7 +793,7 @@ impl Fetcher {
             }
             Some(Probe::Known(meta)) if !meta.ranges_are_safe(&job.verification) => {
                 let size = self
-                    .stream_whole(job, &paths, &part, None, Some(meta.total), &stats)
+                    .stream_whole(job, &part, None, Some(meta.total), lane, &stats)
                     .await?;
                 (size, RangeOutcome::streamed())
             }
@@ -857,19 +865,21 @@ impl Fetcher {
         let stats = Arc::new(RunStats::default());
         let count = job.sources.len();
         let mut offset = 0u64;
-        let segments: Vec<Segment> = job
-            .sources
-            .into_iter()
-            .map(|source| {
-                let segment = Segment {
-                    object: source.object,
-                    offset,
-                    meta: source.meta,
-                };
-                offset += segment.meta.total;
-                segment
-            })
-            .collect();
+        let mut segments = Vec::with_capacity(count);
+        for source in job.sources {
+            let next = offset.checked_add(source.meta.total).ok_or_else(|| {
+                eyre!(
+                    "the parts of {} add up to more bytes than a file holds",
+                    job.dest.display()
+                )
+            })?;
+            segments.push(Segment {
+                object: source.object,
+                offset,
+                meta: source.meta,
+            });
+            offset = next;
+        }
         let size = offset;
         let part = Arc::new(self.lock_part(&paths)?);
         let outcome = if size == 0 {
@@ -980,28 +990,34 @@ impl Fetcher {
     async fn stream_whole(
         &self,
         job: &DownloadJob,
-        paths: &PartPaths,
         part: &PartFile,
-        mut first: Option<(Response, OwnedSemaphorePermit)>,
+        mut first: Option<(Response, RequestSlot)>,
         total: Option<u64>,
+        lane: Option<&Arc<LaneCap>>,
         stats: &RunStats,
     ) -> Result<u64> {
-        remove_if_exists(&paths.state)?;
+        // a stream is never resumed, so no state may outlive it
+        remove_if_exists(&PartPaths::for_dest(&job.dest).state)?;
         let client = self.inner.transport.client();
         self.with_retries(&job.object.url, Some(stats), || {
             let first = first.take();
             async move {
-                let (mut response, _permit) = match first {
+                let (mut response, _slot) = match first {
                     Some(pair) => pair,
                     None => {
-                        let permit = self.connection().await.map_err(AttemptError::Fatal)?;
+                        let slot = self
+                            .inner
+                            .transport
+                            .request_slot(lane)
+                            .await
+                            .map_err(AttemptError::Fatal)?;
                         let response = client
                             .send(Method::GET, &job.object, &HeaderMap::new())
                             .await?;
                         if response.status() != StatusCode::OK {
                             return Err(status_error(client, response, "GET").await);
                         }
-                        (response, permit)
+                        (response, slot)
                     }
                 };
                 let length = header_u64(&response, CONTENT_LENGTH.as_str());
@@ -1106,15 +1122,17 @@ impl Fetcher {
         stats: &Arc<RunStats>,
     ) -> Result<RangeOutcome> {
         let source = segments[0].object.url.clone();
-        let total: u64 = segments.iter().map(|segment| segment.meta.total).sum();
+        // segment offsets were checked when the segments were laid out
+        let total = segments
+            .last()
+            .map_or(0, |segment| segment.offset + segment.meta.total);
         let fresh_chunk = self.inner.config.chunk_size_for(total);
 
         let resumed = match ResumeState::load(&paths.state) {
             Some(state) => {
-                let plan =
-                    (state.chunk_size > 0).then(|| ChunkPlan::new(&segments, state.chunk_size));
+                let plan = ChunkPlan::new(&segments, state.chunk_size);
                 match (Self::resume_mismatch(&state, &segments), plan) {
-                    (None, Some(plan)) => {
+                    (None, Ok(plan)) => {
                         let flags = state.completed_flags(plan.count());
                         match flags.filter(|_| part.len().is_ok_and(|len| len == total)) {
                             Some(flags) => Some((state, plan, flags)),
@@ -1127,11 +1145,10 @@ impl Fetcher {
                             }
                         }
                     }
-                    (reason, _) => {
+                    (Some(reason), _) | (None, Err(reason)) => {
                         self.emit(FetchEvent::Restarting {
                             source: source.clone(),
-                            reason: reason
-                                .unwrap_or_else(|| "the saved chunk size is invalid".into()),
+                            reason,
                         });
                         None
                     }
@@ -1144,8 +1161,12 @@ impl Fetcher {
             Some(resumed) => resumed,
             None => {
                 remove_if_exists(&paths.state)?;
-                let plan = ChunkPlan::new(&segments, fresh_chunk);
-                part.reset(Some(total))?;
+                // sized first: a size no file can have fails here rather than in the plan
+                part.reset(Some(total)).wrap_err_with(|| {
+                    format!("sizing {} to {total} bytes", paths.part.display())
+                })?;
+                let plan = ChunkPlan::new(&segments, fresh_chunk)
+                    .map_err(|reason| eyre!("{source} cannot be downloaded in chunks: {reason}"))?;
                 let state = ResumeState::new(
                     segments
                         .iter()
@@ -1206,7 +1227,15 @@ impl Fetcher {
         {
             let state = state.clone();
             let path = paths.state.clone();
-            tokio::task::spawn_blocking(move || state.save_atomic(&path)).await??;
+            // the save keeps the part locked, so a download dropped while it runs cannot let
+            // another reset the part before this state lands
+            let locked = part.clone();
+            tokio::task::spawn_blocking(move || {
+                let saved = state.save_atomic(&path);
+                drop(locked);
+                saved
+            })
+            .await??;
         }
 
         let pending: VecDeque<u64> = (0..plan.count())
@@ -1283,9 +1312,11 @@ impl Fetcher {
             chunks_total: plan.count(),
             chunks_resumed: already,
             digest,
-            write_mode: match sink {
-                Sink::Direct(_) => WriteMode::Direct,
-                Sink::Buffered => WriteMode::Buffered,
+            // a file shorter than one aligned block is written whole through the cache
+            write_mode: if part.wrote_direct() {
+                WriteMode::Direct
+            } else {
+                WriteMode::Buffered
             },
         })
     }
@@ -1332,9 +1363,27 @@ struct ChunkPlan {
     chunks: Arc<[PlannedChunk]>,
 }
 
+/// The most chunks one download plans; past it the per-chunk records (plan, flags, hashes)
+/// would take more memory than a download should, about 1 GiB
+const MAX_CHUNKS: u64 = 1 << 24;
+
 impl ChunkPlan {
-    fn new(segments: &[Segment], chunk_size: u64) -> Self {
-        let mut chunks = Vec::new();
+    /// The chunks of `segments`, laid end to end, or why there can be none: a zero chunk size
+    /// (a damaged state), or more than [`MAX_CHUNKS`]
+    fn new(segments: &[Segment], chunk_size: u64) -> Result<Self, String> {
+        if chunk_size == 0 {
+            return Err("the saved chunk size is invalid".into());
+        }
+        let count: u64 = segments
+            .iter()
+            .map(|segment| segment.meta.total.div_ceil(chunk_size))
+            .fold(0, u64::saturating_add);
+        if count > MAX_CHUNKS {
+            return Err(format!(
+                "{count} chunks of {chunk_size} bytes is more than {MAX_CHUNKS}; use a larger chunk size"
+            ));
+        }
+        let mut chunks = Vec::with_capacity(count as usize);
         for (index, segment) in segments.iter().enumerate() {
             let end = segment.offset + segment.meta.total;
             let mut start = segment.offset;
@@ -1347,13 +1396,13 @@ impl ChunkPlan {
                 start = last + 1;
             }
         }
-        Self {
+        Ok(Self {
             total: segments
                 .last()
                 .map_or(0, |segment| segment.offset + segment.meta.total),
             chunk_size,
             chunks: chunks.into(),
-        }
+        })
     }
 
     fn count(&self) -> u64 {
@@ -1448,7 +1497,7 @@ impl RangeTask {
                 let fetched = self.fetch_range(segment, remaining, &mut writer).await;
                 // the buffer goes to a write before the connection goes back
                 let parked = writer.park().await;
-                fetched.and(parked.map_err(AttemptError::from))
+                attempt_outcome(fetched, parked)
             };
             match result {
                 Ok(()) => break,
@@ -1572,6 +1621,18 @@ impl RangeTask {
                 Err(err) => return Err(err),
             }
         }
+    }
+}
+
+/// One range request's outcome: a failed write wins over whatever the network did, since a
+/// retry resumes after the bytes that write held and would leave them unwritten
+fn attempt_outcome(
+    fetched: Result<(), AttemptError>,
+    parked: io::Result<()>,
+) -> Result<(), AttemptError> {
+    match parked {
+        Err(err) => Err(AttemptError::from(err)),
+        Ok(()) => fetched,
     }
 }
 
@@ -1714,7 +1775,7 @@ mod tests {
             assert!(odd.chunk_size_for(total).is_power_of_two(), "{total}");
         }
 
-        let plan = ChunkPlan::new(&segments(&[10]), 4);
+        let plan = ChunkPlan::new(&segments(&[10]), 4).unwrap();
         assert_eq!(plan.count(), 3);
         assert_eq!(plan.chunk(2).range, ByteRange::new(8, 9).unwrap());
     }
@@ -1723,7 +1784,7 @@ mod tests {
     fn chunks_never_span_two_segments_and_merge_into_the_files_blake3() {
         let data: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
         // parts that are whole chunks: the chunks are the subtrees of the joined file's tree
-        let plan = ChunkPlan::new(&segments(&[8192, 4096, 7712]), 2048);
+        let plan = ChunkPlan::new(&segments(&[8192, 4096, 7712]), 2048).unwrap();
         assert_eq!(plan.count(), 10);
         assert_eq!(plan.chunk(4).segment, 1);
         assert_eq!(plan.chunk(4).range, ByteRange::new(8192, 10_239).unwrap());
@@ -1732,14 +1793,42 @@ mod tests {
 
         // a part off the chunk size leaves a short chunk in the middle: no tree, and no direct
         // writes on an alignment it breaks
-        let plan = ChunkPlan::new(&segments(&[5000, 15_000]), 2048);
+        let plan = ChunkPlan::new(&segments(&[5000, 15_000]), 2048).unwrap();
         assert_eq!(plan.chunk(2).range, ByteRange::new(4096, 4999).unwrap());
         assert_eq!(plan.chunk(3).range, ByteRange::new(5000, 7047).unwrap());
         assert!(plan.tree().is_none());
         assert!(!plan.aligned_to(512) && plan.aligned_to(8));
 
         // a chunk size that is no power of two (from an old resume state) has no tree either
-        assert!(ChunkPlan::new(&segments(&[20_000]), 3000).tree().is_none());
+        assert!(
+            ChunkPlan::new(&segments(&[20_000]), 3000)
+                .unwrap()
+                .tree()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_plan_refuses_more_chunks_than_it_can_hold_and_a_zero_chunk_size() {
+        // a server claiming 2^62 bytes would need 2^46 chunks of 64 KiB
+        assert!(ChunkPlan::new(&segments(&[1 << 62]), 64 << 10).is_err());
+        // one chunk past the limit, counted across segments
+        let half = MAX_CHUNKS / 2 * 4096;
+        assert!(ChunkPlan::new(&segments(&[half, half + 1]), 4096).is_err());
+        assert!(ChunkPlan::new(&segments(&[100]), 0).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_outranks_the_network_error_of_its_attempt() {
+        let eio = || io::Error::from_raw_os_error(libc::EIO);
+        // a retry would resume past the bytes the failed write held
+        let outcome = attempt_outcome(Err(AttemptError::transient("reset")), Err(eio()));
+        assert!(matches!(outcome, Err(AttemptError::Fatal(_))));
+        let outcome = attempt_outcome(Ok(()), Err(eio()));
+        assert!(matches!(outcome, Err(AttemptError::Fatal(_))));
+        let outcome = attempt_outcome(Err(AttemptError::transient("reset")), Ok(()));
+        assert!(matches!(outcome, Err(AttemptError::Transient { .. })));
+        assert!(attempt_outcome(Ok(()), Ok(())).is_ok());
     }
 
     #[test]
