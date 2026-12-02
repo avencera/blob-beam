@@ -8,6 +8,7 @@ mod download;
 mod growing;
 mod manifest;
 mod mock_s3;
+mod object_reply;
 mod resume;
 mod s3;
 mod server;

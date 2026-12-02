@@ -11,6 +11,7 @@ use quick_xml::events::Event;
 use crate::bulk::{BulkFile, BulkPlan};
 use crate::engine::{Fetcher, Verification};
 use crate::source::{BucketName, RemoteObject, S3Key, S3Object, S3Prefix, SourceResolver};
+use crate::transport::ObjectReply;
 use crate::types::{SafeRelPath, parse_decimal};
 
 /// The largest listing page read into memory
@@ -186,6 +187,7 @@ pub async fn list_objects(
         let body = fetcher
             .fetch_bytes(&object, MAX_PAGE_BYTES)
             .await
+            .and_then(ObjectReply::into_found)
             .wrap_err_with(|| {
                 format!("listing s3://{}/{}", target.bucket, target.prefix.as_str())
             })?;

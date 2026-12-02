@@ -15,16 +15,16 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use eyre::{Result, WrapErr, bail, eyre};
 use http::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, HOST, LOCATION, RETRY_AFTER, TRANSFER_ENCODING,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, HOST, LOCATION, TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
-use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
+use crate::retry::AttemptError;
 use crate::sigv4::{AmzDate, PayloadHash};
 use crate::source::{Auth, RemoteObject, StoredCoding};
-use crate::transport::{SendProgress, TransportConfig, WriteRequest, WriteResponse};
+use crate::transport::{SendProgress, StatusError, TransportConfig, WriteRequest, WriteResponse};
 use crate::types::RedactedUrl;
 
 /// Redirect hops followed before giving up
@@ -504,6 +504,15 @@ pub(crate) async fn status_error(
     response: Response,
     context: &str,
 ) -> AttemptError {
+    read_status_error(client, response, context).await.into()
+}
+
+/// The [`StatusError`] of an unexpected response, reading a short body for S3/GCS error codes
+pub(crate) async fn read_status_error(
+    client: &HttpClient,
+    response: Response,
+    context: &str,
+) -> StatusError {
     let status = response.status();
     let url = response.url.clone();
     let headers = response.inner.headers().clone();
@@ -512,7 +521,7 @@ pub(crate) async fn status_error(
         .read_body(response, 16 * 1024)
         .await
         .unwrap_or_default();
-    failure(
+    StatusError::new(
         status,
         &url,
         &headers,
@@ -533,25 +542,7 @@ pub(crate) fn failure(
     context: &str,
     now: SystemTime,
 ) -> AttemptError {
-    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    let retry_after = header(RETRY_AFTER.as_str()).and_then(|value| parse_retry_after(value, now));
-    let mut message = format!("{context}: {url} returned {status}");
-    if let Some(detail) = detail {
-        message.push_str(&format!(" ({detail})"));
-    }
-    if let Some(region) = header("x-amz-bucket-region") {
-        message.push_str(&format!(
-            "; the bucket is in region {region}, pass --region {region}"
-        ));
-    }
-    if is_retryable_status(status) {
-        AttemptError::Transient {
-            reason: message,
-            retry_after,
-        }
-    } else {
-        AttemptError::Fatal(eyre!(message))
-    }
+    StatusError::new(status, url, headers, detail, context, now).into()
 }
 
 /// Pulls `Code` and `Message` out of an S3/GCS XML error body; never echoes anything else, since

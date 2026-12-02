@@ -6,20 +6,47 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-02
+## [0.4.1] - 2026-12-02
 
 ### Fixed
 
 - A resumed download checked against a BLAKE3 no longer trusts the chunk hashes in its resume
-  state. 0.3.0 merged the saved hashes of finished chunks without reading them, so a byte
-  changed in `<dest>.blob-beam.part` between runs passed the check and was renamed onto the
-  destination. A resumed BLAKE3 download whose chunks are subtrees of the file's tree now
+  state. 0.3.0 and 0.4.0 merged the saved hashes of finished chunks without reading them, so a
+  byte changed in `<dest>.blob-beam.part` between runs passed the check and was renamed onto
+  the destination. A resumed BLAKE3 download whose chunks are subtrees of the file's tree now
   reads every finished chunk back from disk and hashes it again before fetching the rest; a
   chunk that no longer matches its saved hash is fetched again, and a chunk with no saved hash
   (a version 2 state) is judged by the file's BLAKE3, which fails closed and removes the part
   file and its state. Fresh downloads with such chunks still hash them in memory with no extra
   read. Other digest-checked downloads (SHA-256, a whole-body response, or a joined file whose
   parts are not whole chunks) read the whole file back, as before.
+
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- `ObjectReply` (`Found`, `Missing` for `404`, `Forbidden` for `403`) and `StatusError`, the
+  status, redacted URL and message of a failed request. When a status fails a read,
+  `Uploader::head`, `Uploader::delete_object` or `WriteResponse::into_error`, the
+  `eyre::Report` now holds a `StatusError`, so `downcast_ref::<StatusError>()` gives the status
+  without matching on the message. Redirects, and `408`, `429` and `5xx` once retries run out,
+  still end as text.
+- `Uploader::delete_object`: a `DeleteObject` with transient failures retried. A
+  `404 NoSuchKey` counts as deleted. Retries are unconditional, so one after a lost reply can
+  delete an object another writer put at the key in between.
+- The bucket-region hint in an error message is kept only when the `x-amz-bucket-region`
+  header looks like a region.
+- `blob_beam::retry::retry` is public, along with `GaveUp` (which converts into
+  `eyre::Report`), `RetryNotice`, `AttemptError::transient` and `AttemptError::fatal`, so
+  callers can retry their own `Transport::send_write` requests.
+
+### Changed
+
+- `Fetcher::fetch_bytes` returns `ObjectReply<Bytes>` and `Uploader::head` returns
+  `ObjectReply<RemoteObjectInfo>`, so a `404` and a `403` (which S3 also sends for a missing key
+  under a prefix-scoped `s3:ListBucket` grant) are typed instead of errors whose text the
+  caller had to match. Neither is retried. `ObjectReply::into_found` restores the old
+  `fetch_bytes` behavior, and `ObjectReply::into_option` the old `head` behavior.
 
 ## [0.3.0] - 2026-12-02
 
@@ -164,8 +191,9 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.3.1...HEAD
-[0.3.1]: https://github.com/avencera/blob-beam/compare/v0.3.0...v0.3.1
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/avencera/blob-beam/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/avencera/blob-beam/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/avencera/blob-beam/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/avencera/blob-beam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/avencera/blob-beam/releases/tag/v0.1.0
