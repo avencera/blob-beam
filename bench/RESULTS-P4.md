@@ -17,11 +17,11 @@ Without BLAKE3, which is the transfer alone (hashing is a separate step):
 
 | | GiB/s | Share of the 100 Gbps NIC |
 | --- | --- | --- |
-| blob-beam defaults: 48 connections, 64 MiB parts | **3.79** | 33% |
+| the benchmark driver's defaults: 48 connections, 64 MiB parts | **3.79** | 33% |
 | best with blob-beam's page-cache drop: 96 connections, 64 or 128 MiB parts | **5.52 to 6.38** | 47 to 55% |
 | 192 connections with the page-cache drop | **4.82 to 5.06** | 41 to 44% |
 | best with the page cache kept: 96 or 192 connections, 64 MiB parts | **6.48 / 6.50** | 56% |
-| steady phase of that best run (1 s windows, 190 requests on the wire) | 10 to 11 GB/s | 80 to 90% |
+| steady phase of that best run (1 s windows, 190 requests on the wire) | 10 to 11.5 GB/s | 80 to 92% |
 
 **The ceiling is in blob-beam's read path.** blob-beam reads each part with a buffered `pread`
 from up to 2 x N workers, and drops it from the page cache with `posix_fadvise(DONTNEED)` once S3
@@ -31,18 +31,26 @@ acknowledges it. Those workers contend for the page-cache lock of the few large 
   `posix_fadvise` → `generic_fadvise` → `mapping_try_invalidate` → `__remove_mapping` spinning
   on the file mapping's lock. Meanwhile system CPU ran at 66 to 76% and only 21 to 38 of 96
   parts were on the wire.
-- Turning the drop off (`--keep-page-cache`) took 192 connections from 4.82 to 5.06 GiB/s up
-  to **6.50 GiB/s (+29 to +35%)**. With 96 connections and 64 MiB parts, the same change went
-  from 5.52 to 6.38 GiB/s up to 6.21 to 6.48 GiB/s. It did nothing for 128 MiB parts.
-- With the drop off, system CPU is still 39 to 67%. 30% of samples land at the end of an
-  interrupts-off lock section (`_raw_spin_unlock_irq`), alongside `__filemap_add_folio`. That
-  fits the same page-cache lock taken to *insert* the pages being read. The call graph for that
-  profile was not captured, so the insert side is likely but not confirmed.
+- Turning the drop off (`--keep-page-cache`) gave 192 connections **6.50 GiB/s**, against 4.82
+  to 5.06 GiB/s with the drop (+29 to +35%).
+  - With 96 connections and 64 MiB parts it gave 6.21 to 6.48 GiB/s, against 5.52 to 6.38.
+  - It did nothing for 128 MiB parts.
+  - The keep runs ran on a different machine (same type) from the drop runs, so this compares
+    hosts as well as settings. A same-host A/B is still to do.
+- With the drop off, system CPU is still 39 to 67%, and 30% of profile samples land at the end
+  of an interrupts-off lock section (`_raw_spin_unlock_irq`), alongside `__filemap_add_folio`.
+  That fits the same page-cache lock taken to *insert* the pages being read. The keep profile's
+  call graph was not captured, though, so how much of the system CPU is page-cache insertion is
+  not established.
 
 **Not the ceiling:**
 
-- **S3:** no 503s in any of the 26 runs, and 1 retry in all. Per-peer rates are uniform.
-- **The NIC:** 56% at most over a whole run, and 80 to 90% in the best steady phase.
+- **S3 throttling:** no 503s in any of the 26 runs, and 1 retry in all. Per-peer rates are
+  mostly within 0.1 to 0.2 of each other (coefficient of variation). One run's slowest peer
+  averaged 10 MB/s against a median of 67 (`bb-nob3-c96-p64-keep`). The sampler cannot tell a
+  slow S3 front end from a connection the uploader left underfed, so slow front ends are not
+  ruled out, only not seen to matter.
+- **The NIC:** 56% at most over a whole run, and 80 to 92% in the best steady phase.
 - **TLS:** user CPU, which includes rustls, is 3 to 9%. AES-GCM is 0.9 to 2.3% of samples and
   CRC-64 0.9 to 1.9%.
 - **Disks:** RAID reads peak at 17.8 GB/s against a 22 GB/s direct-read ceiling.
@@ -61,9 +69,9 @@ In order of payoff; each line gives the evidence.
 
 1. **Read large parts without the page cache.** Use `O_DIRECT` into aligned pool buffers, which
    removes the page-cache insert, the `fadvise` drop and the copy, or `RWF_DONTCACHE` where the
-   kernel has it. Removing only the drop already gives +29 to +35% at 192 connections, and the
-   insert side still costs 39 to 67% system CPU. The disks give 22 GB/s to direct reads, which
-   is more than the NIC. This is the change to make and then measure; it was not tried here.
+   kernel has it. Without the drop, 192 connections ran 29 to 35% faster (on another host), and
+   system CPU stayed at 39 to 67% with page-cache insertion the likely remaining cost. The disks
+   give 22 GB/s to direct reads, which is more than the NIC. This is the change to make and then measure; it was not tried here.
    Until then, `drop_page_cache: false` is the cheap win on a dedicated machine with free
    memory.
 2. **Give the small lane its own connections.** Both lanes queue on one FIFO semaphore of N
@@ -77,9 +85,10 @@ In order of payoff; each line gives the evidence.
    - Faulting in fresh buffers explains only the first 2 s, at 4.5 M page faults/s.
    - From the 4th second, faults are near zero while system CPU stays high. That looks like
      the read-path contention, with the largest files read first, but it was not profiled.
-4. **Not memory.** `large_workers = min(buffers, 2 x connections, parts)`
-   (`src/upload/scheduler.rs:957`), so peak buffered bytes are always 2 x N x part size. A 4x
-   larger budget went unused.
+4. **Not memory.** The scheduler caps large-part workers at `min(buffers, 2 x connections,
+   parts)` (`src/upload/scheduler.rs:957`), and each worker holds one part buffer. So large-part
+   buffers never exceed 2 x N x part size, and peak buffered bytes stayed within 2% of that,
+   small PUTs included. The other three quarters of the 8 x N x part size budget went unused.
 5. **Not 32 MiB parts.** They run at half the speed of 64 MiB (2.82 to 3.03 GiB/s), with 68
    to 86% system CPU and only 34 to 40 parts on the wire, even with the page cache kept
    (337k TLB shootdowns/s there). The cause is not established. Use 64 to 128 MiB.
@@ -157,38 +166,39 @@ contended phase: 11 s, then 0 s, in the two job 4 runs. The profiler (12 s of `p
 
 ### Timelines
 
-Each cell: second of the run, requests on the wire, GB/s acknowledged in that second, and system
-CPU.
+Each cell: second of the run, requests on the wire, GB/s of parts and objects S3 acknowledged
+over that second (whole parts are counted when accepted, so single seconds are lumpy), and
+system CPU.
 
 `bb-nob3-c96-p64` (job 4, drop): a contended phase, then a clean one.
 
 ```
-  1s  74  0.1  50%     2s  64  1.4  94%     3s  37  5.8  74%     4s  87  4.5  65%
-  5s  19  7.0  66%     6s  68  3.5  66%     7s  58  6.5  46%     8s  52  5.6  54%
-  9s  52  5.5  53%    10s  53  4.9  54%    11s  58  6.6  51%    12s  93  5.9  46%
- 13s  96  8.9  16%    14s  96  9.2  13%    15s  79  9.0  18%    16s  96  7.7  30%
- 18s  96  8.9  16%    19s  96  9.1  16%    20s  95  9.0  13%    21s  96  9.1  12%
- 22s  95  8.8  14%    23s  96 11.5  14%    24s  94  8.9   9%    25s  64  4.0   2%
+  1s  74  0.1  50%     2s  64  1.6  94%     3s  37  5.0  74%     4s  87  4.6  65%
+  5s  19  7.3  66%     6s  68  3.7  66%     7s  58  6.7  46%     8s  52  5.7  54%
+  9s  52  5.6  53%    10s  53  5.0  54%    11s  58  5.5  51%    12s  93  6.1  46%
+ 13s  96  9.1  16%    14s  96  9.4  13%    15s  79  9.2  18%    16s  96  7.9  30%
+ 18s  96  9.1  16%    19s  96  9.3  16%    20s  95  9.2  13%    21s  96  9.4  12%
+ 22s  95  9.1  14%    23s  96  9.4  14%    24s  94  9.1   9%    25s  64  4.1   2%
  26s  63  0.1   1%    27s  64  0.1   1%
 ```
 
-`bb-nob3-c192-p64-keep` (job 6, keep): a 10 s start-up, then 10 to 11 GB/s.
+`bb-nob3-c192-p64-keep` (job 6, keep): a 10 s start-up, then 10 to 11.5 GB/s.
 
 ```
-  4s  51  1.0  97%     5s 124  2.3  92%     6s 145  5.3  87%     7s 136  4.8  88%
-  8s 113  8.6  87%     9s 108  3.1  92%    10s 179  7.2  78%    11s 191 12.2  66%
- 13s 125 10.2  81%    14s 191 11.1  72%    15s 190 10.4  66%    16s 190 10.9  74%
- 17s 192 11.2  83%    18s 191  9.9  63%    19s 186 10.4  67%    20s 192 10.4  31%
- 21s 192 14.9   6%
+  4s  51  0.9  97%     5s 124  2.4  92%     6s 145  5.0  87%     7s 136  5.7  88%
+  8s 113  7.6  87%     9s 108  3.5  92%    10s 179  7.8  78%    11s 191 10.5  66%
+ 13s 125 11.4  81%    14s 191 10.1  72%    15s 190 10.9  66%    16s 190 11.5  74%
+ 17s 192 10.2  83%    18s 191 10.3  63%    19s 186 11.2  67%    20s 192 11.2  31%
+ 21s 192 12.2   6%
 ```
 
 `bb-nob3-c96-p32` (job 4, drop): contended throughout, about 30 of 96 on the wire.
 
 ```
-  1s  82  0.9  61%     2s  82  4.5  79%     3s  22  4.0  87%     4s  56  0.7  88%
-  5s  29  3.6  65%     6s  32  2.6  78%     7s  33  2.5  78%     8s  33  3.4  74%
- ...  (24 to 59 on the wire, 2.2 to 4.4 GB/s, 59 to 82% system CPU, through 48 s)
- 49s  78  0.9  90%    50s  60  6.6  73%    51s  94  4.2  66%    52s  63  9.8  31%
+  1s  82  0.9  61%     2s  82  3.9  79%     3s  22  4.1  87%     4s  56  0.8  88%
+  5s  29  3.7  65%     6s  32  2.7  78%     7s  33  2.6  78%     8s  33  2.8  74%
+ ...  (10 to 81 on the wire, 1.9 to 5.3 GB/s, 59 to 82% system CPU, through 48 s)
+ 49s  78  0.9  90%    50s  60  6.8  73%    51s  94  4.4  66%    52s  63  8.2  31%
  53s  63  0.1   1%    54s  63  0.1   0%
 ```
 
@@ -227,11 +237,15 @@ Hashing is the next step after the transfer. These runs show where it stands tod
 Job 2 for the first four rows and `bb-nob3-c48-p64` (job 1 repeated them within 1%); job 3 for
 the rest. These jobs used 2 x N x part size of buffers.
 
-- **Hashing limits every BLAKE3 run.** blob-beam hashes one split unit (24 GiB) at a time
-  through mmap from a cold page cache, at about 2 GB/s on about 12 cores, while the disks give
-  22 GB/s to parallel direct reads.
-- **Hashing and upload take turns.** Every split unit is larger than the 4 GiB hash-ahead
-  budget, so a unit is admitted only when nothing hashed waits to upload
+- **Hashing limits every BLAKE3 run.** blob-beam hashes a file with one thread issuing
+  sequential 16 MiB buffered `pread`s from a cold page cache, with rayon spreading each chunk's
+  BLAKE3 over the cores (`src/upload/file.rs:296`). For a split file one hash unit covers the
+  whole original file (up to 55.8 GiB), giving the whole-file and per-object digests in one pass
+  (`src/upload/scheduler.rs:1008`). That runs at about 2 GB/s on about 12 cores, while the disks
+  give 22 GB/s to parallel direct reads. (The doc comments in `src/upload/digest.rs:37` and
+  `src/upload/plan.rs:46` still say mmap.)
+- **Hashing and upload take turns.** Every split file is larger than the 4 GiB hash-ahead
+  budget, so its unit is admitted only when nothing hashed waits to upload
   (`src/upload/scheduler.rs:219`). In `bb-c48-p64` nothing is on the wire for 79 of its 124 s;
   during those seconds user CPU was 12.5%, system CPU 3.1% and disk reads 1.93 GB/s.
 - **A 96 GiB budget barely helps.** It overlaps the two, but adds only 14%, because one hash
@@ -252,8 +266,9 @@ around the read-path contention, which grows with connections. Fix the read path
    then give the small lane its own connections.
 2. **Re-run this sweep** on the same class, climbing past 192 connections, to find where the
    transfer stops, and set the default connection count from it.
-3. **Hashing**, as a separate step:
-   - hash large units with parallel large `pread`s or `O_DIRECT` instead of mmap page faults
+3. **Hashing**, as a separate step, changing the existing `pread` + rayon path:
+   - keep several reads in flight per file (or read with `O_DIRECT`) instead of one sequential
+     buffered reader
    - hash several units at once
    - overlap hashing with upload for units over the budget
 
@@ -281,8 +296,8 @@ and each step shown faster.
 
   A first run of job 5 on pool 4 finished, but its log, and with it the results, went with the
   machine when the pool was released; job 5 is its rerun.
-- **Verification:** after every run, one `ListObjectsV2` held exactly the manifest's 9,217 keys
-  and sizes.
+- **Verification:** after every run, a complete `ListObjectsV2` listing of the run's prefix
+  (paginated) held exactly the manifest's 9,217 keys and sizes.
   - `HeadObject` checked every object from job 3 on, and 251 sampled objects, including every
     split part, in jobs 1 and 2.
   - The CRC-64/NVME that S3 stored matched the CRC of the bytes written on every HEAD, and BLAKE3
@@ -317,8 +332,11 @@ and each step shown faster.
   - `ss` sampling can miss connections that open and close within 250 ms.
   - Jobs 1 to 3 computed per-connection rates over nominal 250 ms periods. Jobs 4 to 6 used the
     measured time between samples.
-- **Budget:** blob-beam's buffers are capped at 2 x N parts whatever the budget, so the larger
-  budgets of jobs 4 to 6 changed nothing.
+- **Budget:** blob-beam's large-part workers are capped at 2 x N, each holding one buffer,
+  whatever the budget, so the larger budgets of jobs 4 to 6 changed nothing.
+- **Hosts:** jobs 4, 5 and 6 each ran on a fresh machine of the same type, so comparisons across
+  jobs include host-to-host variation; the disk probe gave 22 GB/s on job 4's machine and
+  15 GB/s on job 6's.
 
 ## Cost
 

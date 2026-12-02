@@ -28,14 +28,18 @@ under the run. A file over 24 GiB becomes `<name>.part-NNNN` objects of 24 GiB w
 | `-keep` suffix | the same run without blob-beam's page-cache drop (`posix_fadvise(DONTNEED)` on each acknowledged part), to measure what the drop costs |
 | `-perf` suffix | the same run with a system-wide `perf record -e cpu-clock -a -g` of 12 s from its 4th second; the job writes flat, per-binary and call-graph reports and installs `linux-tools` when `perf` is missing |
 
-Eight parts of buffer per connection is enough that reads never wait on the budget (two
-parts were not: at 96 connections the 12 GiB budget filled while a third of the connections
-sat idle), and buffers never take more than half the machine's memory. The runs go in that
-order; when time runs short the job skips the last ones, so the scaling runs go first.
+The budget of eight parts per connection is never what limits a run: blob-beam caps its
+large-part workers at two per connection, each holding one part buffer, so large-part buffers
+stay under 2 x N x M MiB whatever the budget. The budget never takes more than half the
+machine's memory. The runs go in that order; a repeated label is refused, and when time runs
+short the job skips the last runs, so the scaling runs go first. Each upload's time limit is
+set just before it starts, and verification has its own limit, so the final delete always
+has time to run.
 
 `BENCH_SWEEP="48 96 192 256 384"` climbs connection counts without BLAKE3 instead (64 MiB
 parts, or `BENCH_SWEEP_PART`) and stops at the first count that gains under 5% on the one
-before; the best count then runs with 32 and 128 MiB parts (`BENCH_SWEEP_PARTS`), and with
+before; the best count then runs with 32 and 128 MiB parts (`BENCH_SWEEP_PARTS`, skipping
+the sweep's own part size), and with
 `BENCH_SWEEP_PROFILE=1` once more as a `-perf` run.
 
 spark-pm's own uploader is not run: at spark-harness `5166881` its `put` always hashes a whole
@@ -66,13 +70,17 @@ BLAKE3 and CRC-64/NVME of every object come from the bytes as written, with no r
   `netsample` byte total is a little under the tree size.
 - **Retries and 503s**: blob-beam counts its retry events and those for `503`/`SlowDown`;
   `netsample` also counts retry lines in the log, and those for a `503` or `SlowDown`.
+- **Stopping**: `netsample` runs the uploader in its own process group; if sampling fails, it
+  kills the whole group (the `timeout` wrapper and the uploader behind it) and waits for it to
+  exit before returning, so the job never deletes a prefix an uploader is still writing.
 - **CPU, disk and kernel counters** for the whole job, once a second, in `sys.txt`: the `cpu`
   line of `/proc/stat` (user, system and softirq time; rustls TLS is user time), sectors read
   of every md and NVMe disk, page faults and frees from `/proc/vmstat`, TLB shootdown
   interrupts and TCP retransmits. `runs.txt` holds each run's start and end, to cut its window.
 - **Fresh prefixes**: each run's prefix is emptied before it starts, so no object an earlier
   attempt left can count as uploaded.
-- **Verification** after every run: one `ListObjectsV2` of the run's prefix must hold exactly
+- **Verification** after every run: a complete (paginated) `ListObjectsV2` listing of the run's
+  prefix must hold exactly
   the manifest's keys and sizes, and `HeadObject` on every object (the job passes
   `--sample-every 1`; `verify` alone checks every split part, every object over 64 MiB and
   every 40th other one) must show the manifest's `whole-parts`, and on BLAKE3 runs its

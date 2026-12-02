@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -149,14 +150,35 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
     let log =
         File::create(&args.log).wrap_err_with(|| format!("creating {}", args.log.display()))?;
     let started = Instant::now();
+    // its own process group, so a sampler that gives up can stop the uploader behind a wrapper
+    // such as `timeout`, not just the wrapper
     let mut child = Command::new(&args.command[0])
         .args(&args.command[1..])
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()
         .wrap_err_with(|| format!("starting {:?}", args.command))?;
     let period = Duration::from_millis(args.interval_ms.max(10));
+    // Kills the command's whole process group and waits, up to 10 s, until none of it is left
+    fn stop_group(child: &mut std::process::Child) {
+        let Ok(group) = libc::pid_t::try_from(child.id()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        // SAFETY: kill only sends a signal; a negative pid names the group the child leads
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks whether any process of the group still exists
+        while unsafe { libc::kill(-group, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let mut conns: HashMap<String, Conn> = HashMap::new();
     let mut last: HashMap<String, u64> = HashMap::new();
     let mut timeline = Vec::new();
@@ -172,8 +194,7 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
             Ok(sockets) => sockets,
             Err(error) => {
                 // a sampler that gives up must not leave the uploader running behind the job
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_group(&mut child);
                 return Err(error);
             }
         };

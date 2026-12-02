@@ -44,7 +44,12 @@ runs=${BENCH_RUNS:-bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128
 split_bytes=${BENCH_SPLIT_BYTES:-25769803776}
 region=${STAGE_REGION:-us-east-1}
 root="${STAGE_PREFIX:-staging/}${STAGE_RUN:?STAGE_RUN is required}/"
-: "${STAGE_BUCKET:?STAGE_BUCKET is required}" "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}"
+: "${STAGE_BUCKET:?STAGE_BUCKET is required}"
+# checked without expanding the values, so a traced run (bash -x) never prints them
+if [[ ${AWS_ACCESS_KEY_ID:+x}${AWS_SECRET_ACCESS_KEY:+x} != xx ]]; then
+	echo "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required" >&2
+	exit 2
+fi
 export STAGE_REGION=$region
 
 log() { echo "p4: $(date -u +%H:%M:%S) $*"; }
@@ -303,13 +308,19 @@ profile() {
 		log "run $label: perf record failed: $(tail -n 3 "$results/$label.perf-record.txt" | tr '\n' ' ')"
 		return 0
 	fi
+	# each report's errors are kept next to it, and a report without samples is logged
 	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 0.3 \
-		-g none >"$results/$label.perf-flat.txt" 2>/dev/null || true
+		-g none >"$results/$label.perf-flat.txt" 2>"$results/$label.perf-flat.err" || true
 	as_root perf report -i "$data" --no-children --sort comm,dso --stdio -g none \
-		>"$results/$label.perf-dso.txt" 2>/dev/null || true
+		>"$results/$label.perf-dso.txt" 2>"$results/$label.perf-dso.err" || true
 	as_root perf report -i "$data" --no-children --sort sym --stdio --percent-limit 0.5 \
-		-g caller,0.5,callee,function,percent --max-stack 24 2>/dev/null |
+		-g caller,0.5,callee,function,percent --max-stack 24 2>"$results/$label.perf-graph.err" |
 		head -n 6000 >"$results/$label.perf-graph.txt" || true
+	for report in flat dso graph; do
+		if ! grep -q '%' "$results/$label.perf-$report.txt"; then
+			log "run $label: perf $report report has no samples: $(tail -n 3 "$results/$label.perf-$report.err" | tr '\n' ' ')"
+		fi
+	done
 	as_root rm -f "$data"
 }
 
@@ -325,14 +336,21 @@ gib_per_sec() {
 
 failed=()
 verified=()
+started=()
 run_one() {
-	local label=$1 remaining digests conns part hash_ahead memory cmd profiler=
+	local label=$1 remaining digests conns part hash_ahead memory cmd verify_secs profiler=''
 	remaining=$((budget - SECONDS))
 	if ((remaining < 300)); then
 		log "run $label: SKIPPED, ${remaining}s of the time budget left"
 		failed+=("$label")
 		return 0
 	fi
+	# a repeated label would overwrite the first run's results and keep its verified status
+	if [[ " ${started[*]} " == *" $label "* ]]; then
+		echo "run $label is listed twice" >&2
+		exit 2
+	fi
+	started+=("$label")
 	if [[ ! $label =~ ^bb-(nob3-)?c([0-9]+)-p([0-9]+)(-h([0-9]+))?(-keep)?(-perf)?$ ]]; then
 		echo "unknown run $label" >&2
 		exit 2
@@ -350,6 +368,14 @@ run_one() {
 	# a fresh run root is empty; this makes sure no earlier object counts as uploaded
 	bg "$bb" delete --prefix "${root}$label/" >"$results/$label.pre-delete.json"
 	drop_cache
+	# installing perf, the delete and the cache drop take time, so the upload's limit comes
+	# from what is left now; 120 s stay for verify, delete and the job's cleanup
+	remaining=$((budget - SECONDS))
+	if ((remaining < 240)); then
+		log "run $label: SKIPPED, ${remaining}s of the time budget left"
+		failed+=("$label")
+		return 0
+	fi
 	log "run $label: start"
 	echo "$label start $(date +%s%3N)" >>"$results/runs.txt"
 	# buffers of eight parts per connection, so reads never wait on the budget, but never more
@@ -369,8 +395,12 @@ run_one() {
 		--log "$results/$label.log" -- timeout --foreground -s TERM "$((remaining - 120))" "${cmd[@]}"; then
 		echo "$label end $(date +%s%3N)" >>"$results/runs.txt"
 		log "run $label: uploaded"
-		# every object, so each one's CRC-64/NVME is checked against the bytes written
-		if bg "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
+		# every object, so each one's CRC-64/NVME is checked against the bytes written; limited
+		# to what is left before the final delete needs its minute
+		verify_secs=$((budget - SECONDS - 60))
+		((verify_secs > 600)) && verify_secs=600
+		((verify_secs < 30)) && verify_secs=30
+		if bg timeout --foreground -s TERM "$verify_secs" "$bb" verify --manifest "$work/manifest.json" --prefix "${root}$label/" \
 			--sample-every 1 --digests "$digests" --out "$results/$label.verify.json" >/dev/null; then
 			verified+=("$label")
 			log "run $label: verified $(head -c 400 "$results/$label.verify.json")"
@@ -413,6 +443,8 @@ if [[ -n ${BENCH_SWEEP:-} ]]; then
 	if [[ -n $best ]]; then
 		log "sweep: best $best connections at $best_rate GiB/s"
 		for part in ${BENCH_SWEEP_PARTS-32 128}; do
+			# the sweep's own part size already ran at this count
+			[[ $part == "$sweep_part" ]] && continue
 			run_one "bb-nob3-c$best-p$part"
 		done
 		if [[ ${BENCH_SWEEP_PROFILE:-0} == 1 ]]; then
