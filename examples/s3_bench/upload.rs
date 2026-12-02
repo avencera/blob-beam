@@ -87,8 +87,9 @@ pub struct UploadArgs {
     /// Bytes hashed ahead of the upload queue for metadata digests (0 with `--digests none`)
     #[arg(long, default_value = "4GiB")]
     pub hash_ahead: ByteSize,
-    /// Leave read bytes in the page cache instead of dropping each acknowledged part with
-    /// `posix_fadvise(DONTNEED)`, to measure what the drop costs
+    /// Leave read bytes in the page cache instead of dropping each buffered upload's range with
+    /// `posix_fadvise(DONTNEED)` when it ends, to measure what the drop costs; direct reads
+    /// never fill the cache, so this changes only buffered ones
     #[arg(long)]
     pub keep_page_cache: bool,
     /// How multipart parts are read
@@ -145,7 +146,9 @@ pub struct UploadResult {
     peak_active_parts: usize,
     peak_active_puts: usize,
     peak_buffered_bytes: u64,
-    /// Objects read around the page cache; the others were read through it
+    /// Objects whose report gives direct reads (around the page cache); the others were read
+    /// through it. An upload that a rerun only confirmed with `HeadObject` read nothing but
+    /// still counts by the mode it was given, which the job's fresh prefixes never produce
     direct_objects: usize,
     /// Request retries the reports count
     retries: u64,

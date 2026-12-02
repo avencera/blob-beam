@@ -131,10 +131,16 @@ pub const DIRECT_HERE: ReadMode = if cfg!(any(target_os = "linux", target_os = "
     ReadMode::Buffered
 };
 
+/// A temporary directory under Cargo's target directory rather than `TMPDIR`, which may be a
+/// tmpfs that refuses direct reads; tests that expect [`DIRECT_HERE`] keep their files here
+pub fn direct_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_modes_follow_the_method_the_digest_the_range_and_the_config() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = direct_dir();
     let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 4_097, 7);
     let (uploader, _) = uploader();
     let prepare = |uploader: &Uploader, job: UploadJob| uploader.prepare(job).unwrap().read_mode();
@@ -215,7 +221,7 @@ pub fn assert_no_upload_id(text: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = direct_dir();
     // an uneven last part: 5 MiB + 5 MiB + 123 bytes
     let (path, bytes) = source(dir.path(), "a.bin", 2 * PART + 123, 1);
     // parts 1 and 2 each wait for the other to arrive, so both are on the wire at once

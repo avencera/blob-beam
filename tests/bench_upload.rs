@@ -142,10 +142,14 @@ impl DoneTimes {
         slot.fetch_max(now, Ordering::Relaxed);
     }
 
-    /// The last part and last single PUT, in seconds since `since`
-    fn last_since(&self, since: Instant) -> (f64, f64) {
+    /// The last part and last single PUT, in seconds since `since`; `None` for a lane that sent
+    /// nothing
+    fn last_since(&self, since: Instant) -> (Option<f64>, Option<f64>) {
         let base = since.duration_since(self.epoch).as_secs_f64();
-        let secs = |slot: &AtomicU64| slot.load(Ordering::Relaxed) as f64 / 1e9 - base;
+        let secs = |slot: &AtomicU64| match slot.load(Ordering::Relaxed) {
+            0 => None,
+            ns => Some(ns as f64 / 1e9 - base),
+        };
         (secs(&self.last_part_ns), secs(&self.last_put_ns))
     }
 }
@@ -1519,9 +1523,11 @@ fn write_read_file(path: &Path, len: u64, seed: u64, ranges: &[(u64, u64)]) -> V
 
 /// The read-path tree under `root`, built once and reused while its manifest matches
 ///
-/// Shaped like P4's tree at an eighth of its size: three files split into 2 GiB ranges (most of
-/// the bytes), six large files and 9,000 small files (median about 75 KiB). Sizes are not
-/// multiples of 4 KiB, so direct reads meet unaligned tails
+/// Shaped like P4's tree at an eighth of its size: three files split into 2 GiB ranges, the
+/// last range taking whatever is under 4 GiB (so the 3 GiB file is one range), which hold most
+/// of the bytes, six large files and 9,000 small files (median about 75 KiB). Sizes are not
+/// multiples of 4 KiB, so direct reads meet unaligned tails. A directory that holds anything
+/// but an earlier tree (one with a manifest) is never replaced
 fn read_tree(root: &Path) -> ReadTree {
     let manifest = root.join("manifest.json");
     if let Ok(text) = std::fs::read_to_string(&manifest)
@@ -1530,7 +1536,15 @@ fn read_tree(root: &Path) -> ReadTree {
     {
         return tree;
     }
-    let _ = std::fs::remove_dir_all(root);
+    if root.exists() {
+        let empty = std::fs::read_dir(root).unwrap().next().is_none();
+        assert!(
+            empty || manifest.exists(),
+            "{} is not a read-path tree (no manifest.json); refusing to replace it",
+            root.display()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     std::fs::create_dir_all(root).unwrap();
     const GIB: u64 = 1 << 30;
     let split = 2 * GIB;
@@ -1691,10 +1705,11 @@ struct ReadPathRun {
     /// Host-wide, so other load on the machine counts too
     tlb_shootdowns: u64,
     peak_buffered_mib: u64,
-    large_parts_end_secs: f64,
-    small_puts_end_secs: f64,
-    /// How long the last single PUT finished after the last part
-    small_tail_secs: f64,
+    /// `None` when the lane sent nothing
+    large_parts_end_secs: Option<f64>,
+    small_puts_end_secs: Option<f64>,
+    /// How long the last single PUT finished after the last part, when both lanes ran
+    small_tail_secs: Option<f64>,
     /// Single PUTs on the wire while parts were (median, p10)
     small_while_large_median: usize,
     small_while_large_p10: usize,
@@ -1905,7 +1920,9 @@ async fn bench_read_path() {
         peak_buffered_mib: uploader.counters().peak_buffered_bytes / MIB,
         large_parts_end_secs: large_end,
         small_puts_end_secs: small_end,
-        small_tail_secs: (small_end - large_end).max(0.0),
+        small_tail_secs: large_end
+            .zip(small_end)
+            .map(|(large, small)| (small - large).max(0.0)),
         small_while_large_median: pct(&while_large, 50).unwrap_or(0),
         small_while_large_p10: pct(&while_large, 10).unwrap_or(0),
         streams_median: pct(&streams, 50).unwrap_or(0),

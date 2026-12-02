@@ -626,6 +626,15 @@ mod tests {
         bytes
     }
 
+    /// A temporary directory in the crate's own checkout rather than `TMPDIR`, which may be a
+    /// tmpfs that refuses direct reads
+    fn direct_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(".direct-test")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+    }
+
     /// Reads `len` bytes at `offset` of `file`'s range as a part would be read
     async fn read(pool: &BufferPool, file: &ActiveFile, offset: u64, len: u64) -> Result<Vec<u8>> {
         let mut buffer = pool.acquire_capped(file.buffer_len(len), None).await?;
@@ -635,7 +644,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_reads_return_an_unaligned_tail_and_fail_once_the_file_shrinks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = direct_dir();
         let path = dir.path().join("a.bin");
         let len = 3 * MIB + 12_345;
         let bytes = write_file(&path, len);
@@ -644,7 +653,7 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(
                 matches!(reads, PartReads::Direct(_)),
-                "{} should take direct reads (it is not tmpfs)",
+                "{} should take direct reads",
                 dir.path().display()
             );
         }
@@ -680,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_range_off_the_alignment_reads_buffered() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = direct_dir();
         let path = dir.path().join("a.bin");
         write_file(&path, 4 * MIB);
         let range = |offset, len| UploadSource::open_range(&path, LocalRange { offset, len });

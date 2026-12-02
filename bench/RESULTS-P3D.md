@@ -19,10 +19,14 @@ NVMe disk. The host is shared, so absolute numbers move with its load. Every com
 interleaves before and after runs on the same tree, in one homebased task.
 
 **The benchmark:** `just bench-read-path`, which runs `bench_read_path` in
-`tests/bench_upload.rs`. It uploads a 19 GiB tree from a cold page cache to an in-process mock
-S3 sink, then checks each object's CRC-64/NVME against the tree's manifest. The tree holds:
+`tests/bench_upload.rs`. It uploads a 19 GiB tree to an in-process mock S3 sink, then checks
+each object's CRC-64/NVME against the tree's manifest. Before each run it drops every file from
+the page cache with `posix_fadvise(DONTNEED)` (Linux only). The tree was written and synced
+once, so its pages are clean and the drop should take, but nothing checks that the pages are
+gone. The tree holds:
 
-- 3 split files of 6, 4 and 3 GiB (plus odd bytes) in 2 GiB ranges
+- 3 split files of 6, 4 and 3 GiB (plus odd bytes), cut into 2 GiB ranges, with the last range
+  taking whatever is under 4 GiB (so the 3 GiB file is one range)
 - 6 large files
 - 9,000 small files
 
@@ -39,7 +43,8 @@ The knobs are `BLOB_BEAM_READ_BENCH_*`: `CONNECTIONS`, `PART_MIB`, `CONN_MBPS`, 
 `SMALL_STREAMS`, `DIGEST` (`metadata` for BLAKE3 hash-ahead), and `READ` (`direct` or
 `buffered`).
 
-**Before** is master at `77454db`. **After** is this branch.
+**Before** is commit `38f1d8d`, this branch's first commit. It is master's library at
+`77454db` with only the benchmark added. **After** is this branch.
 
 ## Results
 

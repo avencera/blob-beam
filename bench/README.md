@@ -28,7 +28,7 @@ under the run. A file over 24 GiB becomes `<name>.part-NNNN` objects of 24 GiB w
 | `bb-cN-pM` | BLAKE3 metadata, N connections, M MiB parts and 8 x N x M MiB of buffers |
 | `-hG` suffix | a G GiB BLAKE3 hash-ahead budget instead of 4 GiB |
 | `-keep` suffix | the same run without blob-beam's page-cache drop (`posix_fadvise(DONTNEED)` once each object read through the cache is uploaded), to measure what the drop costs |
-| `-buffered` suffix | the same run with multipart parts read through the page cache (`--read-mode buffered`) instead of around it with `O_DIRECT`, blob-beam's default, to compare the two on one machine |
+| `-buffered` suffix | the same run with multipart parts read through the page cache (`--read-mode buffered`) instead of around it with `O_DIRECT`, blob-beam's default, to compare the two on one machine. Use it on `bb-nob3-…` runs: BLAKE3 runs hash ahead and read through the cache either way. Direct reads need a file system that supports them; the result's `direct_objects` shows how many objects got them |
 | `-perf` suffix | the same run with a system-wide `perf record -e cpu-clock -a -g` of 12 s from its 4th second; the job writes flat, per-binary and call-graph reports and installs `linux-tools` when `perf` is missing |
 
 The budget of eight parts per connection is never what limits a run: blob-beam caps its
