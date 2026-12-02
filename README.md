@@ -307,15 +307,18 @@ fn main() -> blob_beam::cli::Result<()> {
    `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
    continues a download of `?id=1`. Otherwise it starts over and says why.
 7. **Finish.** If a digest was given, the file is checked:
-   - `--blake3` merges the chunk hashes into the root hash, so a fresh download never reads
-     its file back. A resumed download does not trust the hashes in its state: before
+   - `--blake3` merges the chunk hashes into the root hash, so a fresh ranged download whose
+     chunks are subtrees of the file's tree does not read its file back. A resumed download
+     does not trust the hashes in its state: before
      fetching anything it reads every finished chunk of `<dest>.blob-beam.part` back from
      disk (a thread per core) and hashes it again. A chunk whose bytes no longer match its
      saved hash is fetched again; with no saved hash to compare (a version 2 state), the
      chunk's hash from disk goes into the root hash, so a changed byte fails the check below.
      When the chunks are not all subtrees of the file's tree (a joined file with a part that
-     is not a whole number of chunks, other than the last), the part file is mmapped and
-     hashed on every core instead.
+     is not a whole number of chunks, other than the last), or the file came in one response,
+     the part file is mmapped and hashed on every core instead. Bytes are checked as they
+     arrive and when a resume starts; the part file is locked against other blob-beam runs,
+     but a different process writing into it during a download is not detected.
    - `--sha256` is read sequentially in 4 MiB blocks.
 
    On a mismatch the part file and its state are deleted, and the destination is never

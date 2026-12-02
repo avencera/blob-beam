@@ -1726,8 +1726,13 @@ struct Checkpoint {
 /// Records finished chunks: every `interval`, syncs the `.part` data and then atomically rewrites
 /// the state, so the state never lists a chunk whose bytes might not be on disk; a final
 /// checkpoint runs once every worker has stopped, and the chunk hashes come back
-/// The hash of each chunk in `indices` as the part file at `path` holds it now, read with a
-/// thread per core
+/// The most reader threads one resumed download hashes its finished chunks with: enough to
+/// keep an NVMe queue busy, few enough that a bulk run resuming several files at once stays
+/// within a few hundred MiB of read buffers
+const MAX_REHASH_READERS: usize = 8;
+
+/// The hash of each chunk in `indices` as the part file at `path` holds it now, read by up to
+/// [`MAX_REHASH_READERS`] threads
 fn hash_chunks_on_disk(
     path: &Path,
     plan: &ChunkPlan,
@@ -1736,15 +1741,14 @@ fn hash_chunks_on_disk(
     drop_cache: bool,
 ) -> Result<Vec<(u64, PartHash)>> {
     let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
-    let hash_chunk = |index: u64| -> Result<PartHash> {
+    let block = usize::try_from(plan.chunk_size).map_or(HASH_BUFFER, |size| size.min(HASH_BUFFER));
+    let hash_chunk = |index: u64, buffer: &mut [u8]| -> Result<PartHash> {
         let range = plan.chunk(index).range;
         let mut hasher = tree.part_hasher(index);
-        let block = usize::try_from(range.len()).map_or(HASH_BUFFER, |len| len.min(HASH_BUFFER));
-        let mut buffer = vec![0u8; block];
         let mut offset = range.start();
         while offset <= range.end() {
-            let take =
-                usize::try_from(range.end() - offset + 1).map_or(block, |left| left.min(block));
+            let take = usize::try_from(range.end() - offset + 1)
+                .map_or(buffer.len(), |left| left.min(buffer.len()));
             file.read_exact_at(&mut buffer[..take], offset)
                 .wrap_err_with(|| format!("reading {} at byte {offset}", path.display()))?;
             hasher.update(&buffer[..take]);
@@ -1755,23 +1759,28 @@ fn hash_chunks_on_disk(
         }
         Ok(tree.close(&hasher))
     };
-    let workers = std::thread::available_parallelism()
+    let readers = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
+        .min(MAX_REHASH_READERS)
         .min(indices.len());
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|worker| {
-                let hash_chunk = &hash_chunk;
-                scope.spawn(move || {
+        let mut handles = Vec::with_capacity(readers);
+        for reader in 0..readers {
+            let hash_chunk = &hash_chunk;
+            let handle = std::thread::Builder::new()
+                .name("blob-beam-rehash".into())
+                .spawn_scoped(scope, move || {
+                    let mut buffer = vec![0u8; block];
                     indices
                         .iter()
-                        .skip(worker)
-                        .step_by(workers)
-                        .map(|&index| Ok((index, hash_chunk(index)?)))
+                        .skip(reader)
+                        .step_by(readers)
+                        .map(|&index| Ok((index, hash_chunk(index, &mut buffer)?)))
                         .collect::<Result<Vec<_>>>()
                 })
-            })
-            .collect();
+                .wrap_err("starting a thread to hash the partial download")?;
+            handles.push(handle);
+        }
         let mut hashes = Vec::with_capacity(indices.len());
         for handle in handles {
             let joined = handle

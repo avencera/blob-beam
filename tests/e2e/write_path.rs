@@ -356,7 +356,7 @@ async fn a_resumed_blake3_download_rehashes_finished_chunks_from_disk() {
             .map(|i| i * CHUNK)
             .collect::<Vec<_>>()
     );
-    let events = events.lock().unwrap();
+    let events = events.lock().unwrap().clone();
     assert!(
         events
             .iter()
@@ -369,6 +369,27 @@ async fn a_resumed_blake3_download_rehashes_finished_chunks_from_disk() {
             .any(|event| event.contains("4/12 chunks already on disk"))
     );
     assert!(!part.exists() && !state_path.exists());
+
+    // the same holds when the chunks are written through the page cache
+    let dest = dir.path().join("b.bin");
+    interrupted_at_chunk_5(&server, "/bucket/r.bin", &dest, blake(&body)).await;
+    let (part, _) = part_paths(&dest);
+    tamper(&part, 3 * CHUNK + 1);
+    let mut buffered = config();
+    buffered.write_mode = WriteMode::Buffered;
+    let (resumer, _) = fetcher(buffered);
+    let report = resumer
+        .download(&job(&server.url("/bucket/r.bin"), &dest, blake(&body)))
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read(&dest).unwrap() == body,
+        "the changed byte reached dest"
+    );
+    assert_eq!(
+        (report.chunks_resumed, report.write_mode),
+        (4, Some(WriteMode::Buffered))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -725,18 +746,22 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
     assert_eq!(state.completed, vec![[0, 5]]);
     assert_eq!(state.chunk_hashes.len(), 6);
 
+    // a byte changed in the second source's first finished chunk (chunk 4 of the joined file)
+    // sends that chunk back to the queue
+    tamper(&part, 4 * CHUNK + 9);
     server.clear_log();
     let (fetcher, events) = fetcher(config());
     let report = run_bulk(&fetcher, plan(), dir.path(), BulkOptions::default())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(dir.path().join("big.zst")).unwrap(), whole);
+    let written = std::fs::read(dir.path().join("big.zst")).unwrap();
+    assert!(written == whole, "the joined file differs from its parts");
     assert_eq!(report.joined, vec![(rel("big.zst"), true)]);
     let joined = &report.files[0];
     // chunks never span parts, so the last part's 17-byte tail is a chunk of its own
     assert_eq!(
         (joined.sources, joined.chunks_resumed, joined.chunks_total),
-        (3, 6, 12)
+        (3, 5, 12)
     );
     assert_eq!(joined.write_mode, Some(direct_where_supported(dir.path())));
     assert!(
@@ -744,10 +769,15 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
             .lock()
             .unwrap()
             .iter()
-            .any(|event| event.contains("6/12 chunks already on disk"))
+            .any(|event| event.contains("5/12 chunks already on disk"))
     );
-    // only the unfinished ranges were fetched, and no part ever touched the disk on its own
+    // only the unfinished and changed ranges were fetched, and no part ever touched the disk
+    // on its own
     assert!(server.gets("/bucket/big.zst.part-0000").is_empty());
+    assert_eq!(
+        range_starts(&server, "/bucket/big.zst.part-0001"),
+        vec![0, 2 * CHUNK, 3 * CHUNK]
+    );
     for part in &parts {
         assert!(!part.join_under(dir.path()).exists());
     }

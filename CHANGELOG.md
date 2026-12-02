@@ -16,8 +16,9 @@ All notable changes to blob-beam are listed here. The format follows
   destination. A resumed download now reads every finished chunk back from disk and hashes it
   again before fetching the rest; a chunk that no longer matches its saved hash is fetched
   again, and a chunk with no saved hash (a version 2 state) is judged by the file's BLAKE3,
-  which fails closed and removes the part file and its state. Fresh downloads still never
-  read the file back, and SHA-256 checks, which always read the file back, are unchanged.
+  which fails closed and removes the part file and its state. Fresh ranged downloads still
+  hash their chunks in memory with no extra read, and SHA-256 checks, which always read the
+  file back, are unchanged.
 
 ## [0.3.0] - 2026-12-02
 
