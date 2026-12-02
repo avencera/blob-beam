@@ -27,22 +27,22 @@ const MAX_BLOCK: u64 = 64 << 20;
 
 /// Files over 64 MiB, by path and exact size: 3 split files, then 5 large and 8 medium
 const LARGE_FILES: [(&str, u64); 16] = [
-    ("pmc-fulltext/records/blocks.zst", 59_931_228_816),
-    ("pmc-fulltext/tantivy/seg.pos.zblk", 39_486_307_709),
-    ("pmc-fulltext/tantivy/seg.idx.zblk", 33_371_012_415),
-    ("anchor/tantivy/sents/seg.idx.zblk", 18_016_681_767),
-    ("anchor/rkyv/blocks.zst", 4_259_178_030),
-    ("anchor/tantivy/agg/seg.idx.zblk", 3_818_756_880),
-    ("anchor/tantivy/sents/seg.fast", 2_370_397_537),
-    ("anchor/tantivy/sents/seg.store", 2_025_836_530),
-    ("anchor/tantivy/sents/seg.fieldnorm", 514_313_740),
-    ("pmc-fulltext/tantivy/seg.store", 370_156_772),
-    ("pmc-fulltext/tantivy/seg.term", 361_135_403),
-    ("pmc-fulltext/tantivy/seg.fieldnorm", 350_404_439),
-    ("anchor/tantivy/sents/seg.term", 195_347_974),
-    ("pmc-fulltext/tantivy/seg.fast", 152_643_080),
-    ("anchor/rkyv/keys.u32", 96_800_052),
-    ("anchor/tantivy/agg/seg.term", 82_976_227),
+    ("split/a.bin", 59_931_228_816),
+    ("split/b.bin", 39_486_307_709),
+    ("split/c.bin", 33_371_012_415),
+    ("large/01.bin", 18_016_681_767),
+    ("large/02.bin", 4_259_178_030),
+    ("large/03.bin", 3_818_756_880),
+    ("large/04.bin", 2_370_397_537),
+    ("large/05.bin", 2_025_836_530),
+    ("medium/01.bin", 514_313_740),
+    ("medium/02.bin", 370_156_772),
+    ("medium/03.bin", 361_135_403),
+    ("medium/04.bin", 350_404_439),
+    ("medium/05.bin", 195_347_974),
+    ("medium/06.bin", 152_643_080),
+    ("medium/07.bin", 96_800_052),
+    ("medium/08.bin", 82_976_227),
 ];
 
 /// The 12 largest files under 64 MiB, which the quantiles below would smear
@@ -261,7 +261,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
         .collect();
     let tail = SMALL_TAIL.len().min(small_files);
     for (index, &size) in SMALL_TAIL[..tail].iter().enumerate() {
-        let rel = format!("anchor/misc/tail-{index:02}.bin");
+        let rel = format!("small/tail-{index:02}.bin");
         files.push(FileSpec {
             size: scaled(size),
             seed: name_seed(seed, &rel),
@@ -277,7 +277,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
         let lo = at.floor() as usize;
         let frac = at - lo as f64;
         let (a, b) = (SMALL_QUANTILES[lo] as f64, SMALL_QUANTILES[lo + 1] as f64);
-        let rel = format!("pmc-fulltext/articles/{index:05}.parquet");
+        let rel = format!("small/{index:05}.bin");
         files.push(FileSpec {
             size: (a + (b - a) * frac).round() as u64,
             seed: name_seed(seed, &rel),

@@ -125,7 +125,7 @@ async fn a_file_uploaded_while_it_grows_equals_its_bytes() {
     let uploader = uploader();
 
     // multipart with a BLAKE3 report: 8 MiB parts, an uneven last one
-    let path = growing_path(dir.path(), "grows.zblk");
+    let path = growing_path(dir.path(), "grows.bin");
     let bytes = data(usize::try_from(3 * POW2_PART + 11).unwrap(), 21);
     let (mut producer, growing) = Producer::start(&path);
     let upload = spawn_upload(
@@ -293,7 +293,7 @@ async fn a_producer_gone_without_final_aborts_the_upload() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let uploader = uploader();
-    let path = growing_path(dir.path(), "gone.zblk");
+    let path = growing_path(dir.path(), "gone.bin");
     let (mut producer, growing) = Producer::start(&path);
     let upload = spawn_upload(
         &uploader,
@@ -319,7 +319,7 @@ async fn a_final_length_shorter_than_what_was_read_aborts_the_upload() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let uploader = uploader();
-    let path = growing_path(dir.path(), "short.zblk");
+    let path = growing_path(dir.path(), "short.bin");
     let (mut producer, growing) = Producer::start(&path);
     let upload = spawn_upload(
         &uploader,
@@ -340,7 +340,7 @@ async fn a_file_replaced_under_its_path_aborts_the_upload() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let uploader = uploader();
-    let path = growing_path(dir.path(), "swapped.zblk");
+    let path = growing_path(dir.path(), "swapped.bin");
     let bytes = data(usize::try_from(PART + 5).unwrap(), 29);
     let (mut producer, growing) = Producer::start(&path);
     let upload = spawn_upload(
@@ -353,7 +353,7 @@ async fn a_file_replaced_under_its_path_aborts_the_upload() {
     })
     .await;
     // another file with the same bytes is renamed over the path; the next report notices
-    let other = dir.path().join("other.zblk");
+    let other = dir.path().join("other.bin");
     std::fs::write(&other, &bytes).unwrap();
     std::fs::rename(&other, &path).unwrap();
     producer.append(b"more");
@@ -366,7 +366,7 @@ async fn dropping_a_growing_upload_aborts_its_multipart_upload() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let uploader = uploader();
-    let path = growing_path(dir.path(), "dropped.zblk");
+    let path = growing_path(dir.path(), "dropped.bin");
     let (mut producer, growing) = Producer::start(&path);
     let upload = spawn_upload(
         &uploader,

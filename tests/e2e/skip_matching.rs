@@ -525,7 +525,7 @@ async fn a_split_file_reports_its_whole_blake3_from_skipped_and_uploaded_ranges(
         },
     ];
     let total = ranges.iter().map(|range| range.len).sum();
-    let (path, whole) = source(dir.path(), "split.zblk", total, 14);
+    let (path, whole) = source(dir.path(), "split.bin", total, 14);
     let slice = |range: &LocalRange| &whole[range.offset as usize..][..range.len as usize];
     // another machine already uploaded the middle range and the tail
     mock.put_object("/bucket/split.part-0001", slice(&ranges[1]));

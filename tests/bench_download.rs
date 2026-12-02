@@ -147,8 +147,8 @@ fn tree(pattern: &[u8], cache: &Path, scale_div: u64, small_files: u64) -> Tree 
     };
     for (name, len) in [
         ("split/a.zst", scale(6 * GIB) + 12_345),
-        ("split/b.zblk", scale(4 * GIB) + 777),
-        ("split/c.zblk", scale(3 * GIB) + 4_097),
+        ("split/b.bin", scale(4 * GIB) + 777),
+        ("split/c.bin", scale(3 * GIB) + 4_097),
     ] {
         // parts are cut from one continuous run of the pattern, so the joined file is too
         let file_base = next_base(len);

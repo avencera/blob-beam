@@ -524,7 +524,7 @@ async fn split_ranges_report_exact_object_and_whole_file_blake3_concurrently() {
         len: 3 * MIB + 19,
     };
     let total_len = r0.len + r1.len + r2.len;
-    let (file_path, whole_bytes) = source(dir.path(), "split.zblk", total_len, 400);
+    let (file_path, whole_bytes) = source(dir.path(), "split.bin", total_len, 400);
 
     // hold part 1 of the first upload briefly so range 0 and range 1 upload concurrently
     mock.fault(
@@ -539,7 +539,7 @@ async fn split_ranges_report_exact_object_and_whole_file_blake3_concurrently() {
     for (i, &range) in ranges.iter().enumerate() {
         plan.jobs.push(UploadJob {
             source: UploadSource::open_range(&file_path, range).unwrap(),
-            target: target(&mock, &format!("split.zblk.part-{i:04}")),
+            target: target(&mock, &format!("split.bin.part-{i:04}")),
             metadata: ObjectMetadata::new(),
             overwrite: Overwrite::Always,
             digest: ContentDigest::Report,
@@ -574,7 +574,7 @@ async fn split_ranges_report_exact_object_and_whole_file_blake3_concurrently() {
     for (i, &range) in ranges.iter().enumerate() {
         let slice = &whole_bytes[range.offset as usize..][..range.len as usize];
         let stored = mock
-            .object(&format!("/bucket/split.zblk.part-{i:04}"))
+            .object(&format!("/bucket/split.bin.part-{i:04}"))
             .unwrap();
         assert_eq!(stored.data, slice);
         uploaded(&report.objects[i]);
@@ -880,7 +880,7 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         offset: 2 * POW2_PART,
         len: 2 * POW2_PART,
     };
-    let (split_path, whole_bytes) = source(dir.path(), "resume-split.zblk", r0.len + r1.len, 650);
+    let (split_path, whole_bytes) = source(dir.path(), "resume-split.bin", r0.len + r1.len, 650);
     let (small_path, small_bytes) = source(dir.path(), "trigger.bin", 1024, 651);
 
     let part2_arrived = Arc::new(Semaphore::new(0));

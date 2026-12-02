@@ -784,8 +784,8 @@ fn generate_dataset(root: &Path) -> Dataset {
     // 1. 3 split files (~80% of total bytes, scaled from the release's 55.8 + 36.8 + 31.1 GiB)
     let split_specs: &[(&str, &[u64])] = &[
         ("records/blocks.zst", &[384 * MIB, 384 * MIB, 136 * MIB]),
-        ("pos.zblk", &[384 * MIB, 256 * MIB]),
-        ("idx.zblk", &[384 * MIB, 184 * MIB]),
+        ("pos.bin", &[384 * MIB, 256 * MIB]),
+        ("idx.bin", &[384 * MIB, 184 * MIB]),
     ];
     for (name, lens) in split_specs {
         let path = root.join(name);
@@ -1550,8 +1550,8 @@ fn read_tree(root: &Path) -> ReadTree {
     let split = 2 * GIB;
     let big: Vec<(String, u64, bool)> = [
         ("split/a.zst", 6 * GIB + 12_345, true),
-        ("split/b.zblk", 4 * GIB + 777, true),
-        ("split/c.zblk", 3 * GIB + 4_097, true),
+        ("split/b.bin", 4 * GIB + 777, true),
+        ("split/c.bin", 3 * GIB + 4_097, true),
         ("large/l0.bin", 2 * GIB + 1, false),
         ("large/l1.bin", 1536 * MIB + 513, false),
         ("large/l2.bin", GIB, false),
