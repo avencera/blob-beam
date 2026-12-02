@@ -98,3 +98,7 @@ package *args:
 # the docs.rs build, with every rustdoc warning an error
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+# local bulk download run against an in-process range server; knobs in tests/bench_download.rs
+bench-download:
+    cargo test --release --test bench_download -- --ignored --nocapture --exact bench_download
