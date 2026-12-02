@@ -9,7 +9,10 @@
 //! Chunks are written around the page cache by default ([`WriteMode::Direct`]). A file checked
 //! against a BLAKE3 has each chunk hashed in memory as its bytes arrive, as one subtree of the
 //! file's BLAKE3 tree (chunk sizes are powers of two for this), and the chunk hashes are kept
-//! in the resume state, so neither a finished nor a resumed download reads its file back
+//! in the resume state, so neither a finished nor a resumed download reads its file back. The
+//! file is read back when a chunk is not one of those subtrees (a joined file whose part, other
+//! than the last, is not a whole number of chunks) or a finished chunk has no saved hash (a
+//! version 2 state)
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -140,7 +143,8 @@ impl FetchConfig {
     /// `concurrency` full chunks would fit
     pub fn chunk_size_for(&self, total: u64) -> u64 {
         if total <= self.min_parallel_size {
-            return total.max(1).next_power_of_two();
+            // past 2^63 no power of two holds the file, so it takes two chunks
+            return total.max(1).checked_next_power_of_two().unwrap_or(1 << 63);
         }
         let chunk = floor_power_of_two(self.chunk_size.get());
         let workers = self.concurrency.get() as u64;
@@ -291,7 +295,9 @@ pub struct DownloadReport {
     pub retries: u64,
     /// The digest checked, if any
     pub verified: Option<String>,
-    /// How the file was written; `None` when nothing was
+    /// How this run wrote the file: [`WriteMode::Direct`] if any write went around the page
+    /// cache, else [`WriteMode::Buffered`]; `None` when it wrote nothing (a file already in
+    /// place, an empty one, or a resume that found every chunk done)
     pub write_mode: Option<WriteMode>,
     /// The remote objects the file was made of: 1, or a joined file's part count
     pub sources: usize,
@@ -486,7 +492,6 @@ struct RangeOutcome {
     chunks_resumed: u64,
     /// The file's digest when its chunk hashes made it, so finalizing reads nothing back
     digest: Option<ExpectedDigest>,
-    write_mode: WriteMode,
 }
 
 impl Fetcher {
@@ -504,8 +509,16 @@ impl Fetcher {
     pub fn with_transport(transport: Transport, config: FetchConfig, events: EventSink) -> Self {
         // per request in flight: one buffer filling from the network and two being written keep
         // the network ahead of the disk
-        let buffer = (config.write_buffer.get() as u64).next_multiple_of(BUFFER_ALIGN as u64);
-        let pool = BufferPool::new(transport.config().connections.get() as u64 * 3 * buffer);
+        // saturating, so an absurd write_buffer fails each download with a clear error
+        // instead of overflowing into a zero budget
+        let buffer = (config.write_buffer.get() as u64)
+            .checked_next_multiple_of(BUFFER_ALIGN as u64)
+            .unwrap_or(u64::MAX);
+        let pool = BufferPool::new(
+            (transport.config().connections.get() as u64)
+                .saturating_mul(3)
+                .saturating_mul(buffer),
+        );
         Self {
             inner: Arc::new(Inner {
                 transport,
@@ -819,6 +832,7 @@ impl Fetcher {
             );
         }
 
+        let write_mode = part.written_mode();
         self.finalize(
             &paths,
             &job.object.url,
@@ -838,7 +852,7 @@ impl Fetcher {
             chunks_resumed: outcome.chunks_resumed,
             retries: stats.retries.load(Ordering::Relaxed),
             verified: job.verification.digest().map(ToString::to_string),
-            write_mode: Some(outcome.write_mode),
+            write_mode,
             sources: 1,
         })
     }
@@ -890,6 +904,7 @@ impl Fetcher {
             self.download_ranges(&paths, &part, segments, &job.verification, lane, &stats)
                 .await?
         };
+        let write_mode = part.written_mode();
         self.finalize(&paths, &first, &job.verification, outcome.digest, part)
             .await?;
         Ok(DownloadReport {
@@ -903,7 +918,7 @@ impl Fetcher {
             chunks_resumed: outcome.chunks_resumed,
             retries: stats.retries.load(Ordering::Relaxed),
             verified: job.verification.digest().map(ToString::to_string),
-            write_mode: Some(outcome.write_mode),
+            write_mode,
             sources: count,
         })
     }
@@ -1319,12 +1334,6 @@ impl Fetcher {
             chunks_total: plan.count(),
             chunks_resumed: already,
             digest,
-            // a file shorter than one aligned block is written whole through the cache
-            write_mode: if part.wrote_direct() {
-                WriteMode::Direct
-            } else {
-                WriteMode::Buffered
-            },
         })
     }
 }
@@ -1336,7 +1345,6 @@ impl RangeOutcome {
             chunks_total: 0,
             chunks_resumed: 0,
             digest: None,
-            write_mode: WriteMode::Buffered,
         }
     }
 }
@@ -1395,7 +1403,8 @@ impl ChunkPlan {
             let end = segment.offset + segment.meta.total;
             let mut start = segment.offset;
             while start < end {
-                let last = (start + chunk_size).min(end) - 1;
+                // bounded before adding, so a huge saved chunk size cannot overflow
+                let last = start + chunk_size.min(end - start) - 1;
                 chunks.push(PlannedChunk {
                     segment: index,
                     range: ByteRange::new(start, last).expect("a non-empty chunk"),
@@ -1521,6 +1530,11 @@ impl RangeTask {
                         retries = 0;
                     }
                     if retries >= config.retry.max_retries {
+                        // a write that failed after its request did is the real cause
+                        writer
+                            .settle()
+                            .await
+                            .wrap_err_with(|| format!("writing chunk {index} ({range:?})"))?;
                         bail!(
                             "{reason} (chunk {index}, gave up after {} attempts without progress)",
                             retries + 1
@@ -1772,6 +1786,13 @@ mod tests {
         assert_eq!(config.chunk_size_for(100 << 20), 4 << 20);
         assert_eq!(config.chunk_size_for(128 << 20), 8 << 20);
         assert_eq!(config.chunk_size_for(1 << 30), 16 << 20);
+        // no power of two holds a file past 2^63, so it takes the largest one
+        let unlimited = FetchConfig {
+            min_parallel_size: u64::MAX,
+            ..FetchConfig::default()
+        };
+        assert_eq!(unlimited.chunk_size_for(5), 8);
+        assert_eq!(unlimited.chunk_size_for((1 << 63) + 1), 1 << 63);
         // a chunk size off a power of two is rounded down to one
         let odd = FetchConfig {
             chunk_size: NonZeroU64::new(24 << 20).unwrap(),
@@ -1823,6 +1844,10 @@ mod tests {
         let half = MAX_CHUNKS / 2 * 4096;
         assert!(ChunkPlan::new(&segments(&[half, half + 1]), 4096).is_err());
         assert!(ChunkPlan::new(&segments(&[100]), 0).is_err());
+        // a damaged state's huge chunk size still ends each chunk inside its segment
+        let plan = ChunkPlan::new(&segments(&[3, 3]), u64::MAX - 1).unwrap();
+        assert_eq!(plan.count(), 2);
+        assert_eq!(plan.chunk(1).range, ByteRange::new(3, 5).unwrap());
     }
 
     #[test]

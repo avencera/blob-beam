@@ -29,7 +29,7 @@ All notable changes to blob-beam are listed here. The format follows
   write around the page cache by default (`O_DIRECT` on Linux into page-aligned pool buffers,
   `F_NOCACHE` on macOS), writing the unaligned tail, and whole files on file systems without
   direct I/O such as tmpfs, through the cache. `DownloadReport::write_mode` says which mode a
-  download used, and `s3-bench download` takes `--write-mode` and `--small-streams`.
+  download used (`None` when it wrote nothing), and `s3-bench download` takes `--write-mode` and `--small-streams`.
 - `BulkOptions::small_streams` and `--small-streams` (64) for `manifest`, `sync` and
   `pull-stage`: small files download in their own lane beside the large ones.
 - `DownloadReport::sources`, the number of remote objects a download wrote (more than one for
@@ -43,15 +43,18 @@ All notable changes to blob-beam are listed here. The format follows
   for `IfChecksumDiffers`, which sends no condition. `BulkUploadReport::has_unsettled` and
   `WholeFileDigestReport::blake3` count skipped objects as settled.
 - A download checked against a BLAKE3 hashes each chunk in memory as it is written, as a
-  subtree of the file's BLAKE3 tree, and merges the chunk hashes at the end, so it never reads
-  the file back, even after a resume. Chunk sizes are powers of two for this.
+  subtree of the file's BLAKE3 tree, and merges the chunk hashes at the end, so it does not
+  read the file back, even after a resume. Chunk sizes are powers of two for this. A joined
+  file whose parts (other than the last) are not whole chunks, and a version 2 resume, still
+  read the file back.
 - The resume state is version 3: `ResumeState` holds `sources: Vec<SourceRecord>` (one per
   remote object) and `chunk_hashes` instead of a single source and validator. Version 2 state
   files still resume, reading the file back to check it.
 - `run_bulk` downloads large files largest first, `file_concurrency` at a time, and keeps
   `min(small_streams, connections / 4)` connections for small files while any remain; every
   large-file request (probes, ranges and whole-body `GET`s) counts against that share. A file
-  of known size at or below `min_parallel_size` takes one `GET` without a `HEAD`.
+  of known size at or below `min_parallel_size` takes one `GET` without a `HEAD`, and a file
+  already in place is checked in the lane its size picks.
 - A split file is downloaded straight into its joined file at each part's offset, with one
   resume state and no part files, unless `keep_parts` is set or a part is shared, repeated or
   already on disk; only the joined file's digest is checked then. The joins that still copy

@@ -46,6 +46,18 @@ Settings for every run below:
 User and system CPU are percentages of all 24 cores over the run, and include the server,
 which runs in the same process.
 
+`just bench-download` defaults to 400 Mbit/s per connection, so these runs set the cap, and
+the rest of each configuration, through `BLOB_BEAM_DL_BENCH_*` variables:
+
+```sh
+# the full tree (DIGEST=none or blake3, SIZES=known or unknown, WRITE=direct or buffered)
+BLOB_BEAM_DL_BENCH_CONN_MBPS=1100 BLOB_BEAM_DL_BENCH_DIGEST=blake3 \
+  BLOB_BEAM_DL_BENCH_SIZES=known just bench-download
+# the quarter-scale headline runs (CONN_MBPS=0 removes the cap)
+BLOB_BEAM_DL_BENCH_CONN_MBPS=0 BLOB_BEAM_DL_BENCH_SCALE_DIV=4 \
+  BLOB_BEAM_DL_BENCH_SMALL_FILES=0 BLOB_BEAM_DL_BENCH_DIGEST=none just bench-download
+```
+
 **Before** is blob-beam 0.2.0 with only the benchmark added (`883dcbe`). **After** is this
 branch. Each configuration ran before and after back to back in one homebased task, with the
 order alternating between rounds so drift hits both builds.

@@ -516,7 +516,12 @@ fn rusage() -> (f64, f64, i64, i64, i64) {
         secs(usage.ru_stime),
         usage.ru_minflt,
         usage.ru_majflt,
-        usage.ru_maxrss,
+        // macOS reports bytes where Linux reports KiB
+        if cfg!(target_os = "macos") {
+            usage.ru_maxrss / 1024
+        } else {
+            usage.ru_maxrss
+        },
     )
 }
 
@@ -573,7 +578,8 @@ struct DownloadRun {
 /// Knobs (`BLOB_BEAM_DL_BENCH_*`, defaults): `LABEL`, `BUILD`, `DIR` (parent of the output
 /// directory, `~/.cache/blob-beam-download-bench`; never a tmpfs if writes are to be measured),
 /// `CONNECTIONS` (96), `PER_FILE` (range workers per file, 16), `FILE_CONCURRENCY` (8),
-/// `CHUNK_MIB` (16), `CONN_MBPS` (400), `LATENCY_MS` (10), `DIGEST` (`none` or `blake3`),
+/// `CHUNK_MIB` (16), `CONN_MBPS` (400; 0 for no cap), `LATENCY_MS` (10), `DIGEST` (`none` or
+/// `blake3`),
 /// `JOIN` (1: join split files, dropping their parts; 0: keep parts as plain files), `SIZES`
 /// (`known` or `unknown`, as in a `pull-stage`), `SCALE_DIV` (1), `SMALL_FILES` (9000),
 /// `CHECK` (1: BLAKE3 every output file after the run when nothing verified it), `WRITE`

@@ -40,6 +40,7 @@ use tokio::task::JoinHandle;
 
 use crate::cache::drop_page_cache;
 use crate::direct::{Access, DirectAlign, direct_align, open_direct, same_file};
+use crate::engine::WriteMode;
 use crate::pool::{BUFFER_ALIGN, BufferPool, PoolBuffer};
 use crate::workfile::{LockedFile, open_locked};
 
@@ -57,8 +58,15 @@ pub(crate) struct PartFile {
     pool: BufferPool,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,
-    /// Whether any write has gone around the page cache
-    wrote_direct: Arc<AtomicBool>,
+    /// Whether any write has landed, and whether any went around the page cache
+    wrote: Arc<Wrote>,
+}
+
+/// What this run's writes to a file have done so far
+#[derive(Debug, Default)]
+struct Wrote {
+    any: AtomicBool,
+    direct: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -89,13 +97,20 @@ impl PartFile {
             direct,
             pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
-            wrote_direct: Arc::new(AtomicBool::new(false)),
+            wrote: Arc::default(),
         })
     }
 
-    /// Whether any write to this file has gone around the page cache
-    pub(crate) fn wrote_direct(&self) -> bool {
-        self.wrote_direct.load(Ordering::Relaxed)
+    /// How this run's writes to the file went: around the page cache if any did, through it
+    /// if all did, and `None` when nothing was written (a resume that found every chunk done)
+    pub(crate) fn written_mode(&self) -> Option<WriteMode> {
+        if self.wrote.direct.load(Ordering::Relaxed) {
+            Some(WriteMode::Direct)
+        } else if self.wrote.any.load(Ordering::Relaxed) {
+            Some(WriteMode::Buffered)
+        } else {
+            None
+        }
     }
 
     /// The alignment of direct writes, when this file has a direct descriptor
@@ -297,7 +312,7 @@ impl ChunkWriter<'_> {
             }
         };
         let buffered = self.part.file.clone();
-        let wrote_direct = self.part.wrote_direct.clone();
+        let wrote = self.part.wrote.clone();
         let direct = match sink {
             Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
             Sink::Buffered => None,
@@ -311,7 +326,7 @@ impl ChunkWriter<'_> {
             let result = match &direct {
                 Some(direct) => match direct.write_all_at(&data, offset) {
                     Ok(()) => {
-                        wrote_direct.store(true, Ordering::Relaxed);
+                        wrote.direct.store(true, Ordering::Relaxed);
                         Ok(())
                     }
                     // a file system that refuses this direct write takes it through the cache;
@@ -324,6 +339,9 @@ impl ChunkWriter<'_> {
                 },
                 None => buffered.write_all_at(&data, offset),
             };
+            if result.is_ok() {
+                wrote.any.store(true, Ordering::Relaxed);
+            }
             // the handles go before the in-flight permit: once `quiesce` returns, no write still
             // holds the locked file open, so a download that gives up releases its lock at once
             drop((buffered, direct, data));
@@ -343,7 +361,7 @@ impl ChunkWriter<'_> {
     }
 
     /// Waits for this writer's submitted writes, returning the first failure
-    async fn settle(&mut self) -> io::Result<()> {
+    pub(crate) async fn settle(&mut self) -> io::Result<()> {
         let mut first = Ok(());
         for handle in self.pending.drain(..) {
             let result = handle.await.map_err(io::Error::other).and_then(|done| done);

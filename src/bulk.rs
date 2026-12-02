@@ -304,8 +304,9 @@ pub async fn run_bulk(
         out_dir,
         force: options.force,
     }));
-    let total = work.len();
     let results = run_lanes(fetcher, work, options).await;
+    // a join that falls back to downloading its parts returns one outcome per part
+    let total = results.len();
 
     let mut failures = BTreeMap::new();
     let mut joined_now = HashSet::new();
@@ -355,7 +356,8 @@ pub async fn run_bulk(
             let verification = join.verification;
             async move {
                 tokio::task::spawn_blocking(move || {
-                    join_parts(&dest, &parts, &verification, drop_cache)
+                    join_parts(&dest, &parts, &verification, drop_cache)?;
+                    drop_in_place_leftovers(&dest)
                 })
                 .await?
                 .wrap_err_with(|| format!("joining {}", join.rel_path))?;
@@ -417,16 +419,19 @@ enum Lane {
 impl Work<'_> {
     fn lane(&self, small_max: u64) -> Lane {
         match self {
-            // a file already in place is only checked, which takes no connection
-            Self::File { job, .. } if !job.force && job.dest.is_file() => Lane::Small,
+            // a file already in place is checked in the lane its size calls for, since a check
+            // that fails downloads it there
             Self::File { job, .. } => match job.size {
                 Some(size) if size <= small_max => Lane::Small,
                 Some(size) => Lane::Large(Some(size)),
                 None => Lane::Unknown,
             },
-            Self::Joined { parts, .. } => {
-                Lane::Large(parts.iter().map(|part| part.size).sum::<Option<u64>>())
-            }
+            // sizes past u64::MAX order as unknown; the download reports them
+            Self::Joined { parts, .. } => Lane::Large(
+                parts
+                    .iter()
+                    .try_fold(0u64, |total, part| total.checked_add(part.size?)),
+            ),
         }
     }
 
@@ -701,6 +706,21 @@ async fn joined_file_ok(
             Ok(actual == expected)
         }
     }
+}
+
+/// Removes what an interrupted in-place download of `dest` left beside it (its part file and
+/// resume state), once `dest` was joined from kept parts instead; a run still holding that
+/// part file's lock keeps both
+fn drop_in_place_leftovers(dest: &Path) -> Result<()> {
+    let paths = PartPaths::for_dest(dest);
+    if !paths.part.exists() {
+        return Ok(());
+    }
+    let Ok(_held) = open_locked(&paths.part, "download of the same file") else {
+        return Ok(());
+    };
+    remove_if_exists(&paths.state)?;
+    remove_if_exists(&paths.part)
 }
 
 /// Copies `parts` in order into a locked `<dest>.blob-beam.partial`, each at its offset and

@@ -31,13 +31,52 @@ fn direct_dir() -> tempfile::TempDir {
         .unwrap()
 }
 
-/// The write mode a file system that allows direct I/O gives a ranged download
-fn direct_where_supported() -> WriteMode {
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+/// The write mode a ranged download into `dir` gets: around the page cache where the file
+/// system reports a direct-I/O alignment blob-beam can meet (checked as the engine checks
+/// it), through it elsewhere
+#[cfg(target_os = "linux")]
+fn direct_where_supported(dir: &Path) -> WriteMode {
+    use std::os::unix::ffi::OsStrExt;
+
+    // statx reports the alignment for regular files, not directories
+    let probe = dir.join(".dio-probe");
+    std::fs::write(&probe, b"").unwrap();
+    let path = std::ffi::CString::new(probe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a zeroed statx is a valid value of the plain C struct
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `stx` is a writable statx buffer
+    let status = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_DIOALIGN,
+            &mut stx,
+        )
+    };
+    std::fs::remove_file(&probe).unwrap();
+    let offset = u64::from(stx.stx_dio_offset_align);
+    let usable = status == 0
+        && stx.stx_mask & libc::STATX_DIOALIGN != 0
+        && (1..=4096).contains(&stx.stx_dio_mem_align)
+        && offset.is_power_of_two()
+        && offset <= 8 << 20;
+    if usable {
         WriteMode::Direct
     } else {
         WriteMode::Buffered
     }
+}
+
+/// `F_NOCACHE` works on any file system
+#[cfg(target_os = "macos")]
+fn direct_where_supported(_dir: &Path) -> WriteMode {
+    WriteMode::Direct
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn direct_where_supported(_dir: &Path) -> WriteMode {
+    WriteMode::Buffered
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -61,7 +100,11 @@ async fn direct_writes_land_aligned_bodies_and_unaligned_tails() {
         download.size = None;
         let report = direct.download(&download).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), body, "{name}");
-        assert_eq!(report.write_mode, Some(direct_where_supported()), "{name}");
+        assert_eq!(
+            report.write_mode,
+            Some(direct_where_supported(dir.path())),
+            "{name}"
+        );
         let (part, state) = part_paths(&dest);
         assert!(!part.exists() && !state.exists());
     }
@@ -86,7 +129,7 @@ async fn direct_writes_land_aligned_bodies_and_unaligned_tails() {
     let tiny_mode = if cfg!(target_os = "linux") {
         WriteMode::Buffered
     } else {
-        direct_where_supported()
+        direct_where_supported(dir.path())
     };
     assert_eq!(report.write_mode, Some(tiny_mode));
 
@@ -107,6 +150,15 @@ async fn direct_writes_land_aligned_bodies_and_unaligned_tails() {
         .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), body);
     assert_eq!(report.write_mode, Some(WriteMode::Buffered));
+
+    // an empty file writes no bytes, so it reports no write mode
+    server.put("/bucket/empty.bin", Vec::<u8>::new(), Some(ETAG));
+    let dest = dir.path().join("empty.bin");
+    let mut empty = job(&server.url("/bucket/empty.bin"), &dest, Verification::None);
+    empty.size = None;
+    let report = direct.download(&empty).await.unwrap();
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+    assert_eq!(report.write_mode, None);
 }
 
 #[cfg(target_os = "linux")]
@@ -150,7 +202,7 @@ async fn blake3_is_hashed_in_memory_and_a_corrupted_byte_is_refused() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), body);
-    assert_eq!(report.write_mode, Some(direct_where_supported()));
+    assert_eq!(report.write_mode, Some(direct_where_supported(dir.path())));
     assert_eq!(
         report.verified,
         Some(format!("blake3:{}", Blake3Hex::digest(&body))),
@@ -247,7 +299,7 @@ async fn a_resumed_blake3_download_trusts_its_saved_chunk_hashes_without_reading
         .await
         .unwrap();
     assert_eq!((report.chunks_resumed, report.chunks_total), (5, 12));
-    assert_eq!(report.write_mode, Some(direct_where_supported()));
+    assert_eq!(report.write_mode, Some(direct_where_supported(dir.path())));
     let mut starts: Vec<u64> = server
         .gets("/bucket/r.bin")
         .iter()
@@ -409,6 +461,8 @@ async fn large_files_start_largest_first_whether_sizes_are_listed_or_probed() {
                 data((chunks * CHUNK) as usize, index as u64),
                 Some(ETAG),
             );
+            // the first download holds its slot until every other probe is back
+            server.fault(&path, Some(0), Fault::Delay(Duration::from_millis(300)), 1);
             files.push(BulkFile {
                 object: object(&server, &path),
                 rel_path: rel(&format!("l{index}.bin")),
@@ -436,7 +490,8 @@ async fn large_files_start_largest_first_whether_sizes_are_listed_or_probed() {
         if listed {
             assert_eq!(order, largest_first);
         } else {
-            // the first probe back starts at once; the rest wait and go largest first
+            // the first probe back starts at once; the rest are queued before it finishes and
+            // go largest first
             let rest: Vec<&str> = largest_first
                 .into_iter()
                 .filter(|path| *path != order[0])
@@ -491,6 +546,11 @@ async fn whole_body_downloads_of_large_files_keep_to_their_lane() {
         joins: Vec::new(),
     };
     let dir = tempfile::tempdir().unwrap();
+    // stale local copies of every large file are checked, fail and download in the large lane
+    std::fs::create_dir_all(dir.path().join("large")).unwrap();
+    for index in 0..4u64 {
+        std::fs::write(dir.path().join(format!("large/w{index}.bin")), b"stale").unwrap();
+    }
     let report = run_bulk(&fetcher, plan, dir.path(), options).await.unwrap();
     assert_eq!(report.files.len(), 12);
     assert!(
@@ -591,7 +651,7 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
         (joined.sources, joined.chunks_resumed, joined.chunks_total),
         (3, 6, 12)
     );
-    assert_eq!(joined.write_mode, Some(direct_where_supported()));
+    assert_eq!(joined.write_mode, Some(direct_where_supported(dir.path())));
     assert!(
         events
             .lock()
@@ -613,6 +673,55 @@ async fn a_split_file_is_written_in_place_verified_from_chunk_hashes_and_resumed
         .unwrap();
     assert_eq!(again.joined, vec![(rel("big.zst"), false)]);
     assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_kept_parts_clears_an_interrupted_in_place_join() {
+    let server = TestServer::start().await;
+    let dir = direct_dir();
+    let (whole, files, parts) = split_file(
+        &server,
+        "late.zst",
+        &[2 * CHUNK as usize, CHUNK as usize + 5],
+        21,
+    );
+    let plan = || BulkPlan {
+        files: files.clone(),
+        joins: vec![BulkJoin {
+            rel_path: rel("late.zst"),
+            parts: parts.clone(),
+            verification: blake(&whole),
+        }],
+    };
+    server.fault(
+        "/bucket/late.zst.part-0001",
+        Some(0),
+        Fault::Status {
+            status: 404,
+            retry_after: None,
+        },
+        1,
+    );
+    let (fetcher, _) = fetcher(config());
+    let err = run_bulk(&fetcher, plan(), dir.path(), BulkOptions::default())
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("late.zst"), "{err:#}");
+    let (part, state) = part_paths(&dir.path().join("late.zst"));
+    assert!(part.exists() && state.exists());
+
+    // kept parts are downloaded as files and copied in, and the in-place leftovers go
+    let keep = BulkOptions {
+        keep_parts: true,
+        ..BulkOptions::default()
+    };
+    let report = run_bulk(&fetcher, plan(), dir.path(), keep).await.unwrap();
+    assert_eq!(report.joined, vec![(rel("late.zst"), true)]);
+    assert_eq!(std::fs::read(dir.path().join("late.zst")).unwrap(), whole);
+    for part in &parts {
+        assert!(part.join_under(dir.path()).exists());
+    }
+    assert!(!part.exists() && !state.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

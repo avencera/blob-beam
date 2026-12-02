@@ -269,8 +269,10 @@ fn main() -> blob_beam::cli::Result<()> {
    - There is no whole-request timeout, and decompression is off, so lengths are exact.
 5. **Write.** Bytes are coalesced into 2 MiB buffers (`FetchConfig::write_buffer`) and written with
    `pwrite` on the blocking pool. The buffers come from one page-aligned pool of about
-   `connections × 3 × 2 MiB`, are not zeroed before use, and are held only while their
-   connection is, so memory stays bounded however many files run.
+   `connections × 3 × 2 MiB` and are not zeroed before use. A buffer is taken while its
+   connection fills it and returned once its write lands, so a write still in flight can keep
+   a buffer after its request has given its connection back; the pool's size bounds memory
+   either way, however many files run.
    - `--write-mode direct` (the default) writes ranged downloads around the page cache: a
      second descriptor opened with `O_DIRECT` on Linux (through `/proc/self/fd`, so it is the
      locked file), `F_NOCACHE` on macOS. Many workers writing one large file through the page
@@ -308,7 +310,9 @@ fn main() -> blob_beam::cli::Result<()> {
 7. **Finish.** If a digest was given, the file is checked:
    - `--blake3` merges the chunk hashes into the root hash, so neither a finished nor a
      resumed download reads its file back. When some finished chunk has no saved hash (a
-     version 2 state), the part file is mmapped and hashed on every core instead. A resumed
+     version 2 state), or the chunks are not all subtrees of the file's tree (a joined file
+     with a part that is not a whole number of chunks, other than the last), the part file is
+     mmapped and hashed on every core instead. A resumed
      download trusts the finished chunks in `<dest>.blob-beam.part` to still hold the bytes
      their hashes were taken from, as it trusts the state's list of finished chunks; delete
      the part file to start over if something else may have written to it.
@@ -335,7 +339,8 @@ connection budget in two lanes:
 - **Small files** (known to be at most `--min-parallel-size`) download `--small-streams` (64)
   at a time, each with a single `GET` and no `HEAD`. Files whose size is not known are probed
   first, at the same concurrency, and then join the lane their size picks. An existing
-  destination goes through the small lane, which only checks it.
+  destination is checked in the lane its size picks, so a check that fails downloads it under
+  that lane's limits.
 - **Large files** download `--file-concurrency` at a time, largest first, so the biggest file
   does not start last and set the run's tail. A file probed for its size joins the queue when
   its probe returns, and each free slot takes the largest file queued by then. While small files remain, the large lane holds
@@ -343,14 +348,16 @@ connection budget in two lanes:
   have connections; it gets them back once the small lane is done.
 - **Joins.** A file split into parts (an `ASSEMBLE` line, a manifest `assemble` entry) is
   downloaded straight into `<base>.blob-beam.part` at each part's offset, as one download of
-  several sources with one resume state, and checked from its chunk hashes, so the parts never
-  touch the disk and nothing is copied. Only the joined file's digest is checked then, since
+  several sources with one resume state, so the parts never touch the disk and nothing is
+  copied. A BLAKE3 is checked from the chunk hashes when every part but the last is a whole
+  number of chunks, and by reading the joined file back once otherwise (or for a SHA-256). Only the joined file's digest is checked then, since
   no part is ever a file of its own. The parts are downloaded as files and copied in instead
   when `--keep-parts` is set, when a part belongs to more than one join or is listed twice,
   when the join has no digest but a part does (so that part is checked), or when a part or
   its `.blob-beam.part` is already on disk. Those copies run four joins at a time, each on up
   to 8 threads using `copy_file_range` (a reflink on XFS and Btrfs), and the joined file is
-  hashed once after.
+  hashed once after. A copied join also removes the `.blob-beam.part` and state an
+  interrupted in-place join of the same file left behind.
 
 The working files beside a destination are `<dest>.blob-beam.part`,
 `<dest>.blob-beam.state.json` (with its `.tmp`), and `<dest>.blob-beam.partial` for joins
