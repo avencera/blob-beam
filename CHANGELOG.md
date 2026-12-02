@@ -6,6 +6,8 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - `Overwrite::IfChecksumDiffers` and `--skip-existing checksum` on `put` and `put-tree`: one
@@ -147,6 +149,7 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/avencera/blob-beam/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/avencera/blob-beam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/avencera/blob-beam/releases/tag/v0.1.0

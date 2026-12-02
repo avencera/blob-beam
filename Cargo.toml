@@ -1,6 +1,6 @@
 [package]
 name = "blob-beam"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Praveen Perera"]
 description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 uploads"
