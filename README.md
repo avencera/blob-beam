@@ -39,7 +39,7 @@ workspace, whose HTTPS clients would then negotiate h2 through ALPN.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.3", default-features = false }
+blob-beam = { version = "0.4", default-features = false }
 ```
 
 `default-features = false` leaves out clap and color-eyre.
