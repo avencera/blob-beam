@@ -29,7 +29,7 @@ All notable changes to blob-beam are listed here. The format follows
   write around the page cache by default (`O_DIRECT` on Linux into page-aligned pool buffers,
   `F_NOCACHE` on macOS), writing the unaligned tail, and whole files on file systems without
   direct I/O such as tmpfs, through the cache. `DownloadReport::write_mode` says which mode a
-  download used.
+  download used, and `s3-bench download` takes `--write-mode` and `--small-streams`.
 - `BulkOptions::small_streams` and `--small-streams` (64) for `manifest`, `sync` and
   `pull-stage`: small files download in their own lane beside the large ones.
 - `DownloadReport::sources`, the number of remote objects a download wrote (more than one for
