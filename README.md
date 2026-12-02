@@ -12,7 +12,7 @@ There is no AWS SDK: SigV4 and CloudFront signing are pure Rust. It runs on Linu
 On a 100 Gbps AWS machine it downloaded 154 GiB of large files from S3 at 7.52 GiB/s (2.2×
 s5cmd, 3.8× the AWS CLI) and uploaded the same files at 8.84 GiB/s
 ([download results](bench/RESULTS-DOWNLOAD.md#real-s3-at-100-gbps),
-[upload results](bench/RESULTS-P4.md#p4b-after-the-read-path-change)).
+[upload results](bench/RESULTS-UPLOAD.md#after-the-direct-read-change)).
 
 ## Install
 

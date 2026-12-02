@@ -1,10 +1,10 @@
-//! The input tree: a deterministic, incompressible copy of the measured release file mix
-//! (design §16), written in parallel, with every object's BLAKE3 and CRC-64/NVME computed from
-//! the bytes as they are written (no read-back)
+//! The input tree: a deterministic, incompressible copy of a measured release's file mix,
+//! written in parallel, with every object's BLAKE3 and CRC-64/NVME computed from the bytes as
+//! they are written (no read-back)
 //!
-//! Sizes come from the 9.39M PMC release as staged on 2026-12-01 (9,213 files, 154.9 GiB):
-//! the exact sizes of its 3 split files, 5 large and 8 medium files, its 12 largest small files,
-//! and the size quantiles of its other 9,185 small files
+//! Sizes come from a real release's ~155 GiB tree as staged on 2026-12-01 (9,213 files,
+//! 154.9 GiB): the exact sizes of its 3 split files, 5 large and 8 medium files, its 12 largest
+//! small files, and the size quantiles of its other 9,185 small files
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -291,7 +291,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
 /// The most `.part-NNNN` objects one file may split into (four digits)
 pub const MAX_SPLIT_OBJECTS: u64 = 9_999;
 
-/// The objects one file stages as: `(key, offset, len)`, split as spark-pm splits
+/// The objects one file stages as in the staged layout: `(key, offset, len)`
 fn objects_of(rel: &str, size: u64, split: u64) -> Vec<(String, u64, u64)> {
     if size <= split {
         return vec![(rel.to_string(), 0, size)];

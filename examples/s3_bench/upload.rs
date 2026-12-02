@@ -1,14 +1,14 @@
-//! `upload`: one directory in spark-pm's staged format through one `Uploader::upload_plan`
+//! `upload`: one directory in the staged layout through one `Uploader::upload_plan`
 //!
 //! A file over `--split-bytes` becomes `<name>.part-NNNN` objects of that size, each with its
 //! own `blake3` (hash-ahead, `ContentDigest::Metadata`), the file's `whole-blake3`
 //! (`WholeFileDigestMode::Metadata`) and `whole-parts` (static metadata); any other file is one
-//! object with `blake3`, as spark-pm's `put` writes them. With `--digests none` there is no
-//! BLAKE3 at all (no hash-ahead, no `blake3` or `whole-blake3`): S3's full-object CRC-64/NVME is
-//! the only integrity check, which measures the transfer alone. With `--digests report` every
-//! object's BLAKE3 and each split file's whole BLAKE3 are hashed from the part buffers as they
-//! are sent (`ContentDigest::Report`, `WholeFileDigestMode::Report`: one read of the file, no
-//! hash-ahead, no metadata) and written to the result for `verify` to check
+//! object with `blake3`. With `--digests none` there is no BLAKE3 at all (no hash-ahead, no
+//! `blake3` or `whole-blake3`): S3's full-object CRC-64/NVME is the only integrity check, which
+//! measures the transfer alone. With `--digests report` every object's BLAKE3 and each split
+//! file's whole BLAKE3 are hashed from the part buffers as they are sent
+//! (`ContentDigest::Report`, `WholeFileDigestMode::Report`: one read of the file, no hash-ahead,
+//! no metadata) and written to the result for `verify` to check
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -37,7 +37,7 @@ use crate::tree::MAX_SPLIT_OBJECTS;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Digests {
-    /// `blake3` on every object, `whole-blake3` on split parts (spark-pm's staged format)
+    /// `blake3` on every object, `whole-blake3` on split parts (the staged layout)
     #[default]
     Blake3,
     /// No BLAKE3; S3's CRC-64/NVME only
@@ -89,7 +89,7 @@ pub struct UploadArgs {
     /// Files up to this size go as one PUT
     #[arg(long, default_value = "64MiB")]
     pub single_put_max: ByteSize,
-    /// spark-pm's split threshold and split object size
+    /// The staged layout's split threshold and split object size
     #[arg(long, default_value = "24GiB")]
     pub split_bytes: ByteSize,
     /// Concurrent single PUTs in the small lane

@@ -146,8 +146,9 @@ impl S3Context {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Layout {
-    /// spark-pm's staged format, as `upload` writes it: a file over the split threshold as
-    /// `<name>.part-NNNN` objects, every object with its metadata
+    /// The staged layout, as `upload` writes it: a file over the split threshold as
+    /// `<name>.part-NNNN` objects, every object with its metadata (`x-amz-meta-blake3` per
+    /// object, `whole-blake3` and `whole-parts` on split parts)
     #[default]
     Staged,
     /// One object per file at the file's own path, with no metadata, as the AWS CLI and

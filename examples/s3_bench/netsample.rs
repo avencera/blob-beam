@@ -328,7 +328,7 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
             continue;
         }
         retry_lines += 1;
-        // spark-pm writes `HTTP 503 ...`, blob-beam `returned 503 ...`; keys may hold "503"
+        // other uploaders write `HTTP 503 ...`, blob-beam `returned 503 ...`; keys may hold "503"
         if line.contains("HTTP 503") || line.contains("returned 503") || line.contains("SlowDown") {
             slowdown_lines += 1;
         }

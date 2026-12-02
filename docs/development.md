@@ -25,7 +25,7 @@ active-stream decile timeline for both the global scheduler and a simple per-fil
 `bench/` holds the real-S3 benchmark: the `s3-bench` example (`examples/s3_bench/`) writes a
 155 GiB synthetic tree and uploads it with and without BLAKE3 metadata digests,
 on an AWS Spot machine with an NVMe instance store. `bench/README.md` says how to build, dry-run and run it,
-and `bench/RESULTS-P4.md` has the upload numbers.
+and `bench/RESULTS-UPLOAD.md` has the upload numbers.
 
 `just bench-download` runs the `#[ignore]`d harness in `tests/bench_download.rs`: an
 in-process range server capped per connection (400 Mbit/s and 10 ms per request by default)

@@ -44,15 +44,15 @@ const MIB: u64 = 1 << 20;
 const PER_CONN_BYTES_PER_SEC: u64 = 100_000_000; // 100 MB/s
 /// Fixed per-request latency standing in for in-region S3 RTT
 const REQUEST_LATENCY: Duration = Duration::from_millis(25);
-/// Shared connection budget for both schedules (matching spark-pm's `aws-run`)
+/// Shared connection budget for both schedules
 const CONNECTIONS: usize = 48;
 /// Multipart part size and single-PUT threshold
 const PART_SIZE: u64 = 8 * MIB;
 /// Total buffer memory shared by both schedules (64 × 8 MiB buffers)
 const TOTAL_MEMORY: u64 = 64 * PART_SIZE;
-/// Reference schedule per-object part concurrency (matching spark-pm's `part_concurrency = 8`)
+/// Reference schedule per-object part concurrency
 const REF_PARTS_PER_OBJECT: usize = 8;
-/// Reference schedule concurrent files (matching spark-pm's `aws-run` 32 files)
+/// Reference schedule concurrent files
 const REF_FILE_CONCURRENCY: usize = 32;
 /// Active-stream sampling cadence
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
@@ -642,7 +642,7 @@ fn parse_complete_part_numbers(xml: &[u8]) -> Vec<(u16, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic §16-shaped synthetic dataset on disk
+// Deterministic synthetic dataset on disk, shaped like a real release's tree
 // ---------------------------------------------------------------------------
 
 struct ExpectedObject {
@@ -781,7 +781,7 @@ fn generate_dataset(root: &Path) -> Dataset {
     let mut total_bytes = 0u64;
     let mut seed = 1u64;
 
-    // 1. 3 split files (~80% of total bytes, scaled from §16: 55.8 + 36.8 + 31.1 GiB)
+    // 1. 3 split files (~80% of total bytes, scaled from the release's 55.8 + 36.8 + 31.1 GiB)
     let split_specs: &[(&str, &[u64])] = &[
         ("records/blocks.zst", &[384 * MIB, 384 * MIB, 136 * MIB]),
         ("pos.zblk", &[384 * MIB, 256 * MIB]),
@@ -813,7 +813,7 @@ fn generate_dataset(root: &Path) -> Dataset {
         files.push(SplitFileSpec { objects: indices });
     }
 
-    // 2. 6 large single-object files (scaled from §16: 1.9–16.8 GiB)
+    // 2. 6 large single-object files (scaled from the release's 1.9–16.8 GiB)
     let large_sizes = [200 * MIB, 104 * MIB, 64 * MIB, 48 * MIB, 32 * MIB, 32 * MIB];
     for (i, &len) in large_sizes.iter().enumerate() {
         let name = format!("large/large-{i}.bin");
@@ -832,7 +832,7 @@ fn generate_dataset(root: &Path) -> Dataset {
         files.push(SplitFileSpec { objects: vec![idx] });
     }
 
-    // 3. 8 medium files (scaled from §16: 79–490 MiB -> 9–16 MiB, 2 parts each)
+    // 3. 8 medium files (scaled from the release's 79–490 MiB -> 9–16 MiB, 2 parts each)
     let med_sizes = [
         16 * MIB,
         15 * MIB,
@@ -958,8 +958,8 @@ struct BenchReport {
     total_bytes: u64,
     total_objects: usize,
     reference: RunMetrics,
-    p3a: RunMetrics,
-    p3a_digests: DigestSettings,
+    global: RunMetrics,
+    global_digests: DigestSettings,
     speedup: f64,
 }
 
@@ -1114,12 +1114,11 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         http2: false,
     })
     .unwrap();
-    // Same 48-connection transport, 8 MiB parts, and 512 MiB total buffer cap as P3a: each
-    // multipart object is capped at 8 parts (64 MiB, matching spark-pm's `part_concurrency = 8`)
-    // and at most 7 multipart objects run concurrently (448 MiB + <= 2 MiB for small PUTs
-    // stays strictly under 512 MiB while still allowing 7 × 8 = 56 > 48 concurrent streams).
-    // Split objects of one file run serially one after another, and up to 32 files run
-    // concurrently in directory/stage order.
+    // Same 48-connection transport, 8 MiB parts, and 512 MiB total buffer cap as the global
+    // scheduler: each multipart object is capped at 8 parts (64 MiB) and at most 7 multipart
+    // objects run concurrently (448 MiB + <= 2 MiB for small PUTs stays strictly under 512 MiB
+    // while still allowing 7 × 8 = 56 > 48 concurrent streams). Split objects of one file run
+    // serially one after another, and up to 32 files run concurrently in directory order.
     let per_obj_mem = (REF_PARTS_PER_OBJECT as u64) * PART_SIZE;
     let multipart_slots = Arc::new(Semaphore::new(
         usize::try_from(TOTAL_MEMORY / per_obj_mem)
@@ -1131,8 +1130,8 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
     let sampler = ServerSampler::start(&server);
 
     let started = Instant::now();
-    // small files and large/split files share the 32-file concurrency pool (unsorted, as in
-    // spark-pm's directory/stage order)
+    // small files and large/split files share the 32-file concurrency pool (unsorted, in
+    // directory order as a per-file uploader walks it)
     let file_jobs: Vec<Vec<UploadJob>> = dataset
         .files
         .iter()
@@ -1196,7 +1195,7 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
     }
 }
 
-/// The P3a run's digest settings, from `BLOB_BEAM_BENCH_DIGEST` and
+/// The global scheduler run's digest settings, from `BLOB_BEAM_BENCH_DIGEST` and
 /// `BLOB_BEAM_BENCH_HASH_AHEAD`
 #[derive(Clone, Copy, Debug, Serialize)]
 struct DigestSettings {
@@ -1226,7 +1225,7 @@ impl DigestSettings {
     }
 }
 
-async fn run_p3a(dataset: &Dataset, state_dir: &Path, digests: DigestSettings) -> RunMetrics {
+async fn run_global(dataset: &Dataset, state_dir: &Path, digests: DigestSettings) -> RunMetrics {
     let server = SinkServer::start(SinkOptions {
         per_conn_bps: PER_CONN_BYTES_PER_SEC,
         latency: REQUEST_LATENCY,
@@ -1298,16 +1297,16 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path, digests: DigestSettings) -
         "expected UploadEvent::Progress to fire during benchmark"
     );
 
-    verify_all_objects(dataset, &server, "p3a");
+    verify_all_objects(dataset, &server, "global");
     if digests.metadata {
         assert!(report.objects.iter().all(|object| object.blake3.is_some()));
         assert!(report.whole_files.iter().all(|file| file.blake3.is_some()));
     }
     RunMetrics {
         name: if digests.metadata {
-            "p3a with BLAKE3 metadata (per object and whole file)".into()
+            "global with BLAKE3 metadata (per object and whole file)".into()
         } else {
-            "p3a (global LPT queue, concurrent splits, 2 lanes, 512 MiB cap)".into()
+            "global (LPT queue, concurrent splits, 2 lanes, 512 MiB cap)".into()
         },
         objects: dataset.objects.len(),
         total_bytes: dataset.total_bytes,
@@ -1328,12 +1327,12 @@ fn format_markdown(report: &BenchReport) -> String {
             .join(", ")
     };
     format!(
-        "# blob-beam P3a local upload throughput harness\n\n\
+        "# blob-beam local upload throughput harness\n\n\
          - **Server**: per-connection cap `{:.0} MB/s`, fixed request latency `{} ms`\n\
          - **Budget**: `{}` connections, `{} MiB` buffer pool, `{} MiB` parts\n\
-         - **Dataset**: `{} objects`, `{:.2} GiB` (`{:.2} GB`) — §16 shape (3 split files, 6 large, 8 medium, 2,000 small)\n\
-         - **P3a digests**: BLAKE3 metadata `{}`, hash-ahead budget `{} MiB`\n\n\
-         | Metric | Reference | P3a | Ratio |\n\
+         - **Dataset**: `{} objects`, `{:.2} GiB` (`{:.2} GB`) — release shape (3 split files, 6 large, 8 medium, 2,000 small)\n\
+         - **Global digests**: BLAKE3 metadata `{}`, hash-ahead budget `{} MiB`\n\n\
+         | Metric | Reference | Global | Ratio |\n\
          |---|---:|---:|---:|\n\
          | Elapsed (s) | {:.2} | {:.2} | {:.2}× faster |\n\
          | End-to-end GB/s | {:.2} | {:.2} | {:.2}× |\n\
@@ -1343,7 +1342,7 @@ fn format_markdown(report: &BenchReport) -> String {
          | Peak parts / PUTs | {} / {} | {} / {} | — |\n\n\
          **Active-stream decile timeline (0% → 100% of elapsed time):**\n\
          - Reference: `[{}]`\n\
-         - P3a: `[{}]`\n",
+         - Global: `[{}]`\n",
         report.per_connection_mb_per_sec,
         report.request_latency_ms,
         report.connections,
@@ -1352,36 +1351,36 @@ fn format_markdown(report: &BenchReport) -> String {
         report.total_objects,
         report.total_bytes as f64 / (1u64 << 30) as f64,
         report.total_bytes as f64 / 1e9,
-        report.p3a_digests.metadata,
-        report.p3a_digests.hash_ahead_bytes / MIB,
+        report.global_digests.metadata,
+        report.global_digests.hash_ahead_bytes / MIB,
         report.reference.elapsed_secs,
-        report.p3a.elapsed_secs,
+        report.global.elapsed_secs,
         report.speedup,
         report.reference.gb_per_sec,
-        report.p3a.gb_per_sec,
+        report.global.gb_per_sec,
         report.speedup,
         report.reference.files_per_sec,
-        report.p3a.files_per_sec,
-        report.p3a.files_per_sec / report.reference.files_per_sec.max(1e-9),
+        report.global.files_per_sec,
+        report.global.files_per_sec / report.reference.files_per_sec.max(1e-9),
         report.reference.active_streams.min,
         report.reference.active_streams.p10,
         report.reference.active_streams.median,
         report.reference.active_streams.p90,
         report.reference.active_streams.max,
-        report.p3a.active_streams.min,
-        report.p3a.active_streams.p10,
-        report.p3a.active_streams.median,
-        report.p3a.active_streams.p90,
-        report.p3a.active_streams.max,
+        report.global.active_streams.min,
+        report.global.active_streams.p10,
+        report.global.active_streams.median,
+        report.global.active_streams.p90,
+        report.global.active_streams.max,
         report.reference.active_streams.mean,
-        report.p3a.active_streams.mean,
-        report.p3a.active_streams.mean / report.reference.active_streams.mean.max(1e-9),
+        report.global.active_streams.mean,
+        report.global.active_streams.mean / report.reference.active_streams.mean.max(1e-9),
         report.reference.peak_active_parts,
         report.reference.peak_active_puts,
-        report.p3a.peak_active_parts,
-        report.p3a.peak_active_puts,
+        report.global.peak_active_parts,
+        report.global.peak_active_puts,
         deciles(&report.reference.active_streams.deciles),
-        deciles(&report.p3a.active_streams.deciles),
+        deciles(&report.global.active_streams.deciles),
     )
 }
 
@@ -1404,9 +1403,9 @@ async fn bench_upload_scheduler_vs_reference() {
     let reference = run_reference(&dataset, &scratch.path().join("state-ref")).await;
     drop_dataset_page_cache(&dataset);
     let digests = DigestSettings::from_env();
-    eprintln!("p3a digests: {digests:?}");
-    let p3a = run_p3a(&dataset, &scratch.path().join("state-p3a"), digests).await;
-    let speedup = reference.elapsed_secs / p3a.elapsed_secs.max(1e-9);
+    eprintln!("global digests: {digests:?}");
+    let global = run_global(&dataset, &scratch.path().join("state-global"), digests).await;
+    let speedup = reference.elapsed_secs / global.elapsed_secs.max(1e-9);
 
     let report = BenchReport {
         per_connection_mb_per_sec: PER_CONN_BYTES_PER_SEC as f64 / 1e6,
@@ -1417,8 +1416,8 @@ async fn bench_upload_scheduler_vs_reference() {
         total_bytes: dataset.total_bytes,
         total_objects: dataset.objects.len(),
         reference,
-        p3a,
-        p3a_digests: digests,
+        global,
+        global_digests: digests,
         speedup,
     };
 
@@ -1443,28 +1442,29 @@ async fn bench_upload_scheduler_vs_reference() {
         json_path.display()
     );
 
-    // P3a must beat the reference schedule clearly and hold higher median active streams; with
-    // metadata digests only P3a hashes, so the two runs are not comparable
-    if report.p3a_digests.metadata {
+    // the global scheduler must beat the reference schedule clearly and hold higher median
+    // active streams; with metadata digests only the global run hashes, so the two runs are
+    // not comparable
+    if report.global_digests.metadata {
         return;
     }
     assert!(
-        report.p3a.gb_per_sec > report.reference.gb_per_sec,
-        "expected P3a ({:.2} GB/s) to beat reference ({:.2} GB/s)",
-        report.p3a.gb_per_sec,
+        report.global.gb_per_sec > report.reference.gb_per_sec,
+        "expected global ({:.2} GB/s) to beat reference ({:.2} GB/s)",
+        report.global.gb_per_sec,
         report.reference.gb_per_sec
     );
     assert!(
-        report.p3a.active_streams.median >= report.reference.active_streams.median,
-        "expected P3a median streams ({}) >= reference ({})",
-        report.p3a.active_streams.median,
+        report.global.active_streams.median >= report.reference.active_streams.median,
+        "expected global median streams ({}) >= reference ({})",
+        report.global.active_streams.median,
         report.reference.active_streams.median
     );
 }
 
 // ---------------------------------------------------------------------------
-// Read-path harness: a P4-shaped tree against a sink with a high per-connection cap, so the
-// client's reads rather than the sink bound the run
+// Read-path harness: a few split files, six large files and 9,000 small files against a sink
+// with a high per-connection cap, so the client's reads rather than the sink bound the run
 // ---------------------------------------------------------------------------
 
 /// The read-path tree's layout version; a tree on disk with another version is rebuilt
@@ -1523,11 +1523,11 @@ fn write_read_file(path: &Path, len: u64, seed: u64, ranges: &[(u64, u64)]) -> V
 
 /// The read-path tree under `root`, built once and reused while its manifest matches
 ///
-/// Shaped like P4's tree at an eighth of its size: three files split into 2 GiB ranges, the
-/// last range taking whatever is under 4 GiB (so the 3 GiB file is one range), which hold most
-/// of the bytes, six large files and 9,000 small files (median about 75 KiB). Sizes are not
-/// multiples of 4 KiB, so direct reads meet unaligned tails. A directory that holds anything
-/// but an earlier tree (one with a manifest) is never replaced
+/// Shaped like the real-S3 benchmark's tree at an eighth of its size: three files split into
+/// 2 GiB ranges, the last range taking whatever is under 4 GiB (so the 3 GiB file is one
+/// range), which hold most of the bytes, six large files and 9,000 small files (median about
+/// 75 KiB). Sizes are not multiples of 4 KiB, so direct reads meet unaligned tails. A directory
+/// that holds anything but an earlier tree (one with a manifest) is never replaced
 fn read_tree(root: &Path) -> ReadTree {
     let manifest = root.join("manifest.json");
     if let Ok(text) = std::fs::read_to_string(&manifest)

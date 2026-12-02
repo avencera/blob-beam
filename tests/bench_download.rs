@@ -1,6 +1,6 @@
-//! Local download benchmark: a P4-shaped tree served by an in-process range server with a
-//! per-connection rate cap and per-request latency, pulled through `run_bulk` the way `sync`,
-//! `manifest` and `pull-stage` pull it
+//! Local download benchmark: a tree of split, large and small files served by an in-process
+//! range server with a per-connection rate cap and per-request latency, pulled through
+//! `run_bulk` the way `sync`, `manifest` and `pull-stage` pull it
 //!
 //! Run via `just bench-download` (excluded from default `cargo test` with `#[ignore]`). Object
 //! bytes come from one shared random pattern, so the server never reads a disk and the run

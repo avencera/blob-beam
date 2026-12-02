@@ -604,7 +604,7 @@ async fn split_ranges_report_exact_object_and_whole_file_blake3_concurrently() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn metadata_hash_ahead_attaches_spark_pm_fields_and_respects_budget() {
+async fn metadata_hash_ahead_attaches_digest_fields_and_respects_budget() {
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");

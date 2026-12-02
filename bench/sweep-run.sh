@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The submitter's last step after a pool job, however it ended (bench/README.md, "The paid
-# run"): copies the job's results out of the run, aborts every multipart upload left open under
-# it, deletes every object under it, and exits non-zero unless the run then holds no object and
-# no open multipart upload. Run it on `code` with `main`'s default profile: the run's own
-# credentials cannot list multipart uploads.
+# The submitter's last step after a benchmark job, however it ended (bench/README.md, "Running
+# on AWS"): copies the job's results out of the run, aborts every multipart upload left open
+# under it, deletes every object under it, and exits non-zero unless the run then holds no
+# object and no open multipart upload. Run it with credentials that can list and abort
+# multipart uploads in the bucket, not the run's own: those cannot list multipart uploads.
 #
 #   bench/sweep-run.sh <bucket> <run prefix, such as staging/blob-beam-bench-1/> <results dir>
 #
