@@ -520,10 +520,10 @@ async fn a_stalled_part_is_retried() {
     let dir = tempfile::tempdir().unwrap();
     let (path, bytes) = source(dir.path(), "stall.bin", PART + 9, 8);
     // the stall timeout covers every request of the upload, so it stays long enough that no
-    // request answered normally reaches it on a loaded machine; a shorter one would retry slow
-    // but healthy requests too
+    // request answered normally reaches it on a loaded machine; at about thirteen runnable
+    // threads per core, 5 s also retried slow but healthy requests
     let transport = TransportConfig {
-        stall_timeout: Duration::from_secs(5),
+        stall_timeout: Duration::from_secs(20),
         ..transport_config()
     };
     let pause = 12 * transport.stall_timeout;
