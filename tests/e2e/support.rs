@@ -41,6 +41,7 @@ pub fn transport_config() -> TransportConfig {
         connections: NonZeroUsize::new(8).unwrap(),
         stall_timeout: 2 * DEADLOCK_GUARD,
         http2: false,
+        ..TransportConfig::default()
     }
 }
 

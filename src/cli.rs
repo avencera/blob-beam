@@ -20,6 +20,7 @@ use eyre::{WrapErr, bail, eyre};
 
 use crate::bulk::{BulkOptions, BulkReport, DEFAULT_SMALL_STREAMS, run_bulk};
 use crate::cloudfront::{CloudFrontSigner, KeyPairId, SignedQuery};
+use crate::dns::{DnsMode, DnsPoolConfig};
 use crate::engine::{
     DownloadJob, DownloadOutcome, DownloadReport, EventSink, FetchConfig, Fetcher, Verification,
     WriteMode,
@@ -89,6 +90,20 @@ struct EngineArgs {
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
     #[arg(long, global = true)]
     http2: bool,
+    /// Spread new connections round-robin across a pool of each host's resolved addresses,
+    /// refreshed as answers expire, instead of the system resolver's first answer
+    #[arg(long, global = true)]
+    dns_pool: bool,
+    /// The most addresses the DNS pool keeps per host
+    #[arg(long, global = true, default_value = "32", requires = "dns_pool")]
+    dns_pool_size: NonZeroUsize,
+    /// How often the DNS pool looks a host up again (e.g. 10s)
+    #[arg(long, global = true, default_value = "10s", requires = "dns_pool")]
+    dns_refresh: DurationArg,
+    /// Replace every connection once the pool is this old (e.g. 5m), so long runs move onto
+    /// fresh connections and addresses [default: keep connections]
+    #[arg(long, global = true)]
+    max_connection_age: Option<DurationArg>,
     /// Drop downloaded bytes from the page cache once nothing reads them back
     #[arg(long, global = true, default_value_t = true, action = ArgAction::Set)]
     drop_page_cache: bool,
@@ -625,6 +640,16 @@ impl EngineArgs {
             connections,
             stall_timeout: self.stall_timeout.0,
             http2: self.http2,
+            dns: if self.dns_pool {
+                DnsMode::Pool(DnsPoolConfig {
+                    max_addrs: self.dns_pool_size,
+                    refresh: self.dns_refresh.0,
+                    ..DnsPoolConfig::default()
+                })
+            } else {
+                DnsMode::System
+            },
+            max_connection_age: self.max_connection_age.map(|age| age.0),
         })
     }
 

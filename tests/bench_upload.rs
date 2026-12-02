@@ -1112,6 +1112,7 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
         stall_timeout: Duration::from_secs(60),
         http2: false,
+        ..TransportConfig::default()
     })
     .unwrap();
     // Same 48-connection transport, 8 MiB parts, and 512 MiB total buffer cap as the global
@@ -1236,6 +1237,7 @@ async fn run_global(dataset: &Dataset, state_dir: &Path, digests: DigestSettings
         connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
         stall_timeout: Duration::from_secs(60),
         http2: false,
+        ..TransportConfig::default()
     })
     .unwrap();
     let cfg = UploadConfig {
@@ -1776,6 +1778,7 @@ async fn bench_read_path() {
         connections: NonZeroUsize::new(connections).unwrap(),
         stall_timeout: Duration::from_secs(60),
         http2: false,
+        ..TransportConfig::default()
     })
     .unwrap();
     let state = ScratchDir::create();

@@ -649,6 +649,7 @@ async fn bench_download() {
         connections: NonZeroUsize::new(connections).unwrap(),
         stall_timeout: Duration::from_secs(60),
         http2: false,
+        ..TransportConfig::default()
     })
     .unwrap();
     let mut config = FetchConfig {

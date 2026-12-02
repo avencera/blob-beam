@@ -4,6 +4,7 @@ mod bulk_upload;
 #[cfg(feature = "cli")]
 mod cli;
 mod crc64;
+mod dns_pool;
 mod download;
 mod growing;
 mod manifest;
