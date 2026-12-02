@@ -203,18 +203,22 @@ CloudFront staging"), from `code`:
      bench/p4-job.sh <s3-bench sha256>
    ```
 
-   Fetch the job's whole log (it holds the results) before releasing the pool: a released
-   machine takes its log with it.
-5. The job deletes everything under the run before it exits, on success, failure or a
-   signal, and stops starting runs (and stops a run's uploader) after `BENCH_BUDGET_SECS`
+   The job's log holds the results, but a pool machine may stop serving it once the job
+   ends, and the idle limit releases the machine minutes later, taking the log with it. So
+   the job also leaves its results tar and its whole log in the bucket (step 5); fetch the
+   log too while the machine still serves it.
+5. The job deletes everything else under the run before it exits, on success, failure or a
+   signal, then puts `results/results.tgz` and `results/job.log` there, and stops starting runs (and stops a run's uploader) after `BENCH_BUDGET_SECS`
    (40 minutes by default, 30 for P4b) so that cleanup ends well inside `--kill-after`. Its
    trap cannot help when the machine is lost, when the job never fetched `s3-bench`, or with
    multipart uploads a killed uploader left open, which `ListObjectsV2` does not show and the
-   run's credentials cannot list. So once the job has ended, however it ended, sweep the run from `main` with its
-   default profile, then check that no `clm-managed` instance is left and delete the env file:
+   run's credentials cannot list. So once the job has ended, however it ended, copy the
+   results out and sweep the run from `main` with its default profile, then check that no
+   `clm-managed` instance is left and delete the env file:
 
    ```sh
    bucket=cloudlease-staging-805695164769-us-east-1 prefix=staging/blob-beam-bench-1/
+   aws s3 cp --recursive s3://$bucket/${prefix}results/ ./p4-results/
    aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix \
      --query 'Uploads[].[Key,UploadId]' --output text |
      while read -r key id; do [ "$key" = None ] || aws s3api abort-multipart-upload \
@@ -224,4 +228,5 @@ CloudFront staging"), from `code`:
    aws s3api list-multipart-uploads --bucket $bucket --prefix $prefix --query 'length(Uploads || `[]`)'
    ```
 
-The job prints its results as a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.
+The job prints its results as a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`,
+the same tar it leaves as `results/results.tgz`.

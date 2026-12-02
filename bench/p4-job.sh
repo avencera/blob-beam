@@ -153,13 +153,33 @@ large=$work/large
 results=$work/results
 bb=$bindir/s3-bench
 
-# whatever happens, nothing of this run stays in the bucket: stop the uploaders, then delete
-# the whole run root (bin/ included), then print the results. Installed before anything else,
+# whatever happens, nothing of this run but its results stays in the bucket: stop the
+# uploaders, delete the whole run root (bin/ included), then put the results tar and the job
+# log under `results/` in the run root and print the results. A pool machine serves no job log
+# once its job ends and its idle limit releases it within minutes, so the copy in the bucket
+# is the one the submitter can count on; their sweep deletes it. Installed before anything else,
 # so a failed mount or fetch also ends here; with no s3-bench yet there is nothing it can
 # delete, and the submitter sweeps the run from outside afterwards (bench/README.md), which
 # also aborts multipart uploads a killed uploader left open (the run's credentials cannot list
 # those). The delete has its own time limit, so the results are always printed inside the CI
 # job's --kill-after
+# the results tar and the job log so far, under results/ in the run root; a failure only
+# logs, since the printed results are the fallback
+hand_results() {
+	local out=$work/handoff
+	rm -rf "$out" "$work/handoff-state"
+	mkdir -p "$out"
+	tar -C "$results" -czf "$out/results.tgz" . || return 0
+	if [[ -f $work/job.log ]]; then cp "$work/job.log" "$out/job.log"; fi
+	if timeout -k 10 90 "$bb" upload --dir "$out" --prefix "${root}results/" --label results \
+		--connections 4 --digests none --keep-page-cache --state-dir "$work/handoff-state" \
+		--out "$work/handoff.json" >/dev/null 2>&1; then
+		log "cleanup: results at ${root}results/ ($(du -sh "$out" | cut -f1))"
+	else
+		log "cleanup: RESULTS UPLOAD FAILED; only the printed results remain"
+	fi
+}
+
 cleanup() {
 	local status=$? waited=0
 	trap - EXIT INT TERM
@@ -181,6 +201,9 @@ cleanup() {
 			log "cleanup: DELETE FAILED; the submitter's sweep (bench/README.md) and the bucket's 7-day expiry are the backstops"
 			status=1
 		fi
+	fi
+	if [[ -x $bb && -d $results ]]; then
+		hand_results
 	fi
 	if [[ -d $results ]]; then
 		echo "P4 RESULTS BEGIN"
@@ -240,6 +263,8 @@ fi
 
 rm -rf "$work"
 mkdir -p "$bindir" "$results"
+# a copy of everything the job prints, for hand_results
+exec > >(tee -a "$work/job.log") 2>&1
 
 # CPU, disk and kernel counters once a second for the whole job, so each run's limit can be read
 # off its window in runs.txt: epoch ms, the `cpu` line of /proc/stat, the name and sectors read

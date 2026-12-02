@@ -27,7 +27,8 @@ All notable changes to blob-beam are listed here. The format follows
   BLAKE3 in the upload's own pass and checks it against the manifest. Its P4b plan uploads the
   16 large files alone for a connection sweep, gates a comparison with the AWS CLI's CRT
   client and s5cmd on how close blob-beam came to saturating, and checks each run with one
-  listing and a sample of `HeadObject`s.
+  listing and a sample of `HeadObject`s. The job leaves its results tar and log under the
+  run's `results/` for the submitter, since a released pool machine takes its log with it.
 - `ReadMode`, `UploadConfig::read_mode`, `PreparedUpload::read_mode` and
   `UploadReport::read_mode`: multipart parts are read around the page cache by default
   (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), falling back to buffered reads where the
