@@ -488,12 +488,21 @@ scheduler** (single-object `Uploader::upload` uses the same part queue and worke
    acquisition follows the strict acyclic order
    `hash_budget → large_cap → BufferPool → disk I/O → Transport`, excluding deadlock.
 5. **Hash-ahead for metadata digests.** Objects with `ContentDigest::Metadata { key }` or
-   groups with `WholeFileDigestMode::Metadata { key }` are hashed on the blocking pool
-   (bounded positional reads + rayon over the open descriptor, including ranges) ahead of the
-   upload queue, overlapped with earlier uploads and bounded by `hash_ahead_bytes` (default
-   4 GiB) so the upload read is likely a page-cache hit. Acknowledged parts release their share
-   of the budget as they land, fitting small units proceed while a large unit waits on budget,
-   and a single file larger than the budget still runs when nothing else is in flight.
+   groups with `WholeFileDigestMode::Metadata { key }` are hashed ahead of the upload queue,
+   one unit at a time (large units largest first, then small ones), bounded by
+   `hash_ahead_bytes` (default 4 GiB) so the upload read is likely a page-cache hit:
+   - Each range is cut into 4 MiB chunks hashed as BLAKE3 subtrees and merged, with 32
+     reader threads each doing its own positional read into its own buffer (at most 128 MiB)
+     and rayon hashing each chunk on every core. A split range at a multiple of 4 MiB shares
+     the whole file's reads, so a group is read from disk once. There is no mmap, so a file
+     truncated mid-hash is an error, not a `SIGBUS`.
+   - The next unit, whatever its size, starts hashing once the hashed bytes still waiting to
+     upload are at most `hash_ahead_bytes`, so hashing a file larger than the budget overlaps
+     the upload of the one before. The waiting bytes never exceed the budget plus one unit,
+     nothing waiting always admits the next unit, and since admission ignores size, no unit
+     waits for budget another could take. Acknowledged parts release their share as they land.
+   - The large lane holds open slots back for larger multipart jobs still being hashed, but
+     not while the hash stage waits for budget, which only the ready jobs can release.
 6. **Whole-file BLAKE3 (single pass).** For a `WholeFileDigestMode::Report` group of split
    ranges, each part buffer is also hashed at its file-relative offset (reusing the
    object-relative hash on range 0 when both trees have >1 part) with zero extra disk reads,

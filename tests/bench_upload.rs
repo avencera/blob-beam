@@ -3,6 +3,9 @@
 //! deterministic §16-shaped synthetic tree against a rate-limited, fixed-latency sink S3 server
 //!
 //! Run via `just bench-upload` (excluded from default `cargo test` with `#[ignore]`).
+//! `BLOB_BEAM_BENCH_DIGEST=metadata` gives the P3a run pre-upload BLAKE3 metadata (per object,
+//! plus a whole-file group per split file), and `BLOB_BEAM_BENCH_HASH_AHEAD=<bytes>` sets its
+//! hash-ahead budget.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -22,7 +25,7 @@ use blob_beam::types::Blake3Hex;
 use blob_beam::upload::{
     BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, Provider,
     S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
-    UploadOutcome, UploadPlan, UploadSource, Uploader,
+    UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest, WholeFileDigestMode,
 };
 use bytes::Bytes;
 use futures::StreamExt;
@@ -899,6 +902,7 @@ struct BenchReport {
     total_objects: usize,
     reference: RunMetrics,
     p3a: RunMetrics,
+    p3a_digests: DigestSettings,
     speedup: f64,
 }
 
@@ -1130,7 +1134,37 @@ async fn run_reference(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
     }
 }
 
-async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
+/// The P3a run's digest settings, from `BLOB_BEAM_BENCH_DIGEST` and
+/// `BLOB_BEAM_BENCH_HASH_AHEAD`
+#[derive(Clone, Copy, Debug, Serialize)]
+struct DigestSettings {
+    metadata: bool,
+    hash_ahead_bytes: u64,
+}
+
+impl DigestSettings {
+    fn from_env() -> Self {
+        let metadata = match std::env::var("BLOB_BEAM_BENCH_DIGEST").as_deref() {
+            Err(_) | Ok("none") => false,
+            Ok("metadata") => true,
+            Ok(other) => panic!("BLOB_BEAM_BENCH_DIGEST is `none` or `metadata`, not `{other}`"),
+        };
+        let hash_ahead_bytes = std::env::var("BLOB_BEAM_BENCH_HASH_AHEAD").map_or(
+            BulkUploadOptions::default().hash_ahead_bytes,
+            |bytes| {
+                bytes
+                    .parse()
+                    .expect("BLOB_BEAM_BENCH_HASH_AHEAD is a byte count")
+            },
+        );
+        Self {
+            metadata,
+            hash_ahead_bytes,
+        }
+    }
+}
+
+async fn run_p3a(dataset: &Dataset, state_dir: &Path, digests: DigestSettings) -> RunMetrics {
     let server = SinkServer::start(PER_CONN_BYTES_PER_SEC, REQUEST_LATENCY).await;
     let transport = Transport::new(TransportConfig {
         connections: NonZeroUsize::new(CONNECTIONS).unwrap(),
@@ -1156,7 +1190,7 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         }),
     );
 
-    let plan = UploadPlan {
+    let mut plan = UploadPlan {
         jobs: dataset
             .objects
             .iter()
@@ -1165,11 +1199,25 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
         whole_files: Vec::new(),
         growing: Vec::new(),
     };
+    if digests.metadata {
+        for job in &mut plan.jobs {
+            job.digest = ContentDigest::metadata("blake3").unwrap();
+        }
+        plan.whole_files = dataset
+            .files
+            .iter()
+            .filter(|file| file.objects.len() > 1)
+            .map(|file| WholeFileDigest {
+                jobs: file.objects.clone(),
+                mode: WholeFileDigestMode::metadata("whole-blake3").unwrap(),
+            })
+            .collect();
+    }
     let options = BulkUploadOptions {
         max_open_uploads: NonZeroUsize::new(16).unwrap(),
         small_streams: NonZeroUsize::new(64).unwrap(),
+        hash_ahead_bytes: digests.hash_ahead_bytes,
         progress_interval: Some(SAMPLE_INTERVAL),
-        ..BulkUploadOptions::default()
     };
 
     let sampler = ServerSampler::start(&server);
@@ -1184,8 +1232,16 @@ async fn run_p3a(dataset: &Dataset, state_dir: &Path) -> RunMetrics {
     );
 
     verify_all_objects(dataset, &server, "p3a");
+    if digests.metadata {
+        assert!(report.objects.iter().all(|object| object.blake3.is_some()));
+        assert!(report.whole_files.iter().all(|file| file.blake3.is_some()));
+    }
     RunMetrics {
-        name: "p3a (global LPT queue, concurrent splits, 2 lanes, 512 MiB cap)".into(),
+        name: if digests.metadata {
+            "p3a with BLAKE3 metadata (per object and whole file)".into()
+        } else {
+            "p3a (global LPT queue, concurrent splits, 2 lanes, 512 MiB cap)".into()
+        },
         objects: dataset.objects.len(),
         total_bytes: dataset.total_bytes,
         elapsed_secs: elapsed,
@@ -1208,7 +1264,8 @@ fn format_markdown(report: &BenchReport) -> String {
         "# blob-beam P3a local upload throughput harness\n\n\
          - **Server**: per-connection cap `{:.0} MB/s`, fixed request latency `{} ms`\n\
          - **Budget**: `{}` connections, `{} MiB` buffer pool, `{} MiB` parts\n\
-         - **Dataset**: `{} objects`, `{:.2} GiB` (`{:.2} GB`) — §16 shape (3 split files, 6 large, 8 medium, 2,000 small)\n\n\
+         - **Dataset**: `{} objects`, `{:.2} GiB` (`{:.2} GB`) — §16 shape (3 split files, 6 large, 8 medium, 2,000 small)\n\
+         - **P3a digests**: BLAKE3 metadata `{}`, hash-ahead budget `{} MiB`\n\n\
          | Metric | Reference | P3a | Ratio |\n\
          |---|---:|---:|---:|\n\
          | Elapsed (s) | {:.2} | {:.2} | {:.2}× faster |\n\
@@ -1228,6 +1285,8 @@ fn format_markdown(report: &BenchReport) -> String {
         report.total_objects,
         report.total_bytes as f64 / (1u64 << 30) as f64,
         report.total_bytes as f64 / 1e9,
+        report.p3a_digests.metadata,
+        report.p3a_digests.hash_ahead_bytes / MIB,
         report.reference.elapsed_secs,
         report.p3a.elapsed_secs,
         report.speedup,
@@ -1277,7 +1336,9 @@ async fn bench_upload_scheduler_vs_reference() {
     drop_dataset_page_cache(&dataset);
     let reference = run_reference(&dataset, &scratch.path().join("state-ref")).await;
     drop_dataset_page_cache(&dataset);
-    let p3a = run_p3a(&dataset, &scratch.path().join("state-p3a")).await;
+    let digests = DigestSettings::from_env();
+    eprintln!("p3a digests: {digests:?}");
+    let p3a = run_p3a(&dataset, &scratch.path().join("state-p3a"), digests).await;
     let speedup = reference.elapsed_secs / p3a.elapsed_secs.max(1e-9);
 
     let report = BenchReport {
@@ -1290,6 +1351,7 @@ async fn bench_upload_scheduler_vs_reference() {
         total_objects: dataset.objects.len(),
         reference,
         p3a,
+        p3a_digests: digests,
         speedup,
     };
 
@@ -1314,7 +1376,11 @@ async fn bench_upload_scheduler_vs_reference() {
         json_path.display()
     );
 
-    // P3a must beat the reference schedule clearly and hold higher median active streams
+    // P3a must beat the reference schedule clearly and hold higher median active streams; with
+    // metadata digests only P3a hashes, so the two runs are not comparable
+    if report.p3a_digests.metadata {
+        return;
+    }
     assert!(
         report.p3a.gb_per_sec > report.reference.gb_per_sec,
         "expected P3a ({:.2} GB/s) to beat reference ({:.2} GB/s)",

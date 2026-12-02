@@ -944,9 +944,11 @@ async fn truncating_source_during_metadata_hashing_returns_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
-    // part A: a 40 KiB metadata job must hash and upload while a second large metadata job
-    // waits on `hash_ahead_bytes` (even while large #1 is still finishing part 2)
+async fn hash_ahead_overlaps_units_larger_than_the_budget_and_keeps_multipart_lpt() {
+    // part A: with `hash_ahead_bytes` smaller than either large unit, big2 starts hashing once
+    // the bytes of big1 still waiting to upload fall to the budget, so its hash (and then its
+    // CreateMultipartUpload) comes while big1's last part is still in flight. Admitting a unit
+    // larger than the budget only with zero bytes waiting would hold big2 until big1 finished
     let mock = MockS3::start(Some(credentials()), REGION).await;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
@@ -955,7 +957,19 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
     let (big2_path, big2_bytes) = source(dir.path(), "big2.bin", 2 * PART, 761);
     let (small_path, small_bytes) = source(dir.path(), "small.bin", 40 * 1024, 762);
 
-    // hold part 2 of big1 until `small-meta` has landed in mock S3
+    // count both creates as they arrive, passing them through
+    let creates = Arc::new(Semaphore::new(0));
+    mock.fault(
+        Op::CreateMultipartUpload,
+        None,
+        Fault::WaitThen {
+            arrived: Some(creates.clone()),
+            gate: Arc::new(Semaphore::new(1)),
+            then: None,
+        },
+        2,
+    );
+    // hold big1's part 2 until big2's create has arrived
     let part2_gate = Arc::new(Semaphore::new(0));
     mock.fault(
         Op::UploadPart,
@@ -967,21 +981,9 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
         },
         1,
     );
-
-    let mock_state = mock.state.clone();
     let release = tokio::spawn(async move {
-        loop {
-            if mock_state
-                .lock()
-                .unwrap()
-                .objects
-                .contains_key("/bucket/small-meta")
-            {
-                part2_gate.add_permits(1);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        creates.acquire_many(2).await.unwrap().forget();
+        part2_gate.add_permits(1);
     });
 
     let meta_digest = || ContentDigest::Metadata {
@@ -1015,8 +1017,9 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
         growing: Vec::new(),
     };
 
-    // budget = 8 MiB: big1 (10 MiB) starts at used=0, part 1 (5 MiB) releases down to 5 MiB;
-    // big2 (10 MiB) cannot fit (5 + 10 > 8), while small (40 KiB) fits (5 + 0.04 <= 8)!
+    // budget = 8 MiB: big1 (10 MiB) starts with nothing waiting; once part 1 lands 5 MiB wait,
+    // at most the budget, so big2 (10 MiB) is admitted (15 MiB waiting, under budget + one
+    // unit); the small unit follows once big2's parts bring the waiting bytes back under it
     let (uploader, _) = make_uploader(&state, 4, 4 * PART, MIB);
     let report = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1029,13 +1032,35 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
         ),
     )
     .await
-    .expect("small metadata job must not deadlock behind waiting large job")
+    .expect("big2 must hash while big1 is still uploading")
     .unwrap();
     release.await.unwrap();
+    let ops: Vec<(Op, String)> = mock
+        .requests()
+        .into_iter()
+        .filter_map(|r| Some((r.op?, r.target.split('?').next()?.to_string())))
+        .collect();
+    let position = |op: Op, key: &str| ops.iter().position(|(o, t)| *o == op && t == key).unwrap();
+    assert!(
+        position(Op::CreateMultipartUpload, "/bucket/big2")
+            < position(Op::CompleteMultipartUpload, "/bucket/big1"),
+        "big2 must be hashed and created before big1 finishes uploading: {ops:?}"
+    );
     assert_eq!(report.objects.len(), 3);
     assert_eq!(mock.object("/bucket/big1").unwrap().data, big1_bytes);
     assert_eq!(mock.object("/bucket/big2").unwrap().data, big2_bytes);
     assert_eq!(mock.object("/bucket/small-meta").unwrap().data, small_bytes);
+    for (i, name) in ["big1", "big2", "small-meta"].iter().enumerate() {
+        let stored = mock.object(&format!("/bucket/{name}")).unwrap();
+        assert_eq!(
+            stored.metadata["x-amz-meta-blake3"],
+            blake3::hash(&stored.data).to_hex().as_str()
+        );
+        assert_eq!(
+            report.objects[i].blake3.unwrap().to_string(),
+            blake3::hash(&stored.data).to_hex().as_str()
+        );
+    }
 
     // part B: with max_open_uploads = 1, a larger metadata multipart job must take the sole
     // open slot ahead of a smaller non-metadata multipart job
@@ -1081,6 +1106,89 @@ async fn hash_ahead_admits_small_while_large_waits_and_keeps_multipart_lpt() {
         create_keys,
         vec!["/bucket/larger-meta", "/bucket/smaller-plain"],
         "larger metadata multipart job must precede smaller non-metadata multipart job"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hashed_jobs_waiting_for_a_slot_do_not_starve_the_hash_stage() {
+    // the whole-file group hashes first (22 MiB file) but its ranges (10, 10 and 2 MiB) are
+    // smaller than the standalone 15 MiB job hashed after it, so with one open slot the large
+    // lane would hold that slot for the standalone job while the group's hashed ranges hold the
+    // budget the standalone job's hash waits on; once the hash stage waits for budget the
+    // ranges open anyway and release it
+    let mock = MockS3::start(Some(credentials()), REGION).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let ranges = [
+        LocalRange {
+            offset: 0,
+            len: 2 * PART,
+        },
+        LocalRange {
+            offset: 2 * PART,
+            len: 2 * PART,
+        },
+        LocalRange {
+            offset: 4 * PART,
+            len: 2 * MIB,
+        },
+    ];
+    let (split_path, split_bytes) = source(dir.path(), "split.bin", 4 * PART + 2 * MIB, 790);
+    let (single_path, single_bytes) = source(dir.path(), "single.bin", 3 * PART, 791);
+
+    let mut plan = UploadPlan::default();
+    for (i, &range) in ranges.iter().enumerate() {
+        plan.jobs.push(UploadJob {
+            source: UploadSource::open_range(&split_path, range).unwrap(),
+            target: target(&mock, &format!("split.part-{i}")),
+            metadata: ObjectMetadata::new(),
+            overwrite: Overwrite::Always,
+            digest: ContentDigest::None,
+        });
+    }
+    plan.whole_files.push(WholeFileDigest {
+        jobs: vec![0, 1, 2],
+        mode: WholeFileDigestMode::metadata("whole-blake3").unwrap(),
+    });
+    plan.jobs.push(UploadJob {
+        source: UploadSource::open(&single_path).unwrap(),
+        target: target(&mock, "single"),
+        metadata: ObjectMetadata::new(),
+        overwrite: Overwrite::Always,
+        digest: ContentDigest::metadata("blake3").unwrap(),
+    });
+
+    let (uploader, _) = make_uploader(&state, 4, 4 * PART, MIB);
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        uploader.upload_plan(
+            &plan,
+            BulkUploadOptions {
+                max_open_uploads: NonZeroUsize::new(1).unwrap(),
+                hash_ahead_bytes: MIB,
+                ..BulkUploadOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("hashed ranges must open while the hash stage waits for their budget")
+    .unwrap();
+    assert_eq!(report.objects.len(), 4);
+    let whole_hex = blake3::hash(&split_bytes).to_hex().to_string();
+    assert_eq!(report.whole_files[0].blake3.unwrap().to_string(), whole_hex);
+    for (i, range) in ranges.iter().enumerate() {
+        let stored = mock.object(&format!("/bucket/split.part-{i}")).unwrap();
+        assert_eq!(
+            stored.data,
+            &split_bytes[range.offset as usize..][..range.len as usize]
+        );
+        assert_eq!(stored.metadata["x-amz-meta-whole-blake3"], whole_hex);
+    }
+    let single = mock.object("/bucket/single").unwrap();
+    assert_eq!(single.data, single_bytes);
+    assert_eq!(
+        single.metadata["x-amz-meta-blake3"],
+        blake3::hash(&single_bytes).to_hex().as_str()
     );
 }
 
