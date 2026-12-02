@@ -327,8 +327,9 @@ jobs:
         with:
           toolchain: stable
 
-      # only a draft holding every file install.sh and cargo-binstall download goes
-      # public. It becomes latest only when no published stable release has a higher
+      # the release must hold every file install.sh and cargo-binstall download before
+      # it goes public, and before the crate does, even when someone published it by
+      # hand. It becomes latest only when no published stable release has a higher
       # version, so a maintenance release of an older line leaves the newest one as
       # latest
       - name: Publish the GitHub release
@@ -337,12 +338,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
-          if [ "$draft" = false ]; then
-            echo "the $GITHUB_REF_NAME release is already published"
-            exit 0
-          fi
-
           # the binaries job's targets
           expected=(install.sh)
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
@@ -358,6 +353,12 @@ jobs:
             fi
           done
           if [ "$missing" -ne 0 ]; then exit 1; fi
+
+          draft="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$draft" = false ]; then
+            echo "the $GITHUB_REF_NAME release is already published"
+            exit 0
+          fi
 
           version="${GITHUB_REF_NAME#v}"
           latest=false

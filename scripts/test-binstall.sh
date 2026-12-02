@@ -5,9 +5,11 @@
 #
 #   scripts/test-binstall.sh --dist DIR --target TARGET
 #
-# A local HTTPS server under a throwaway certificate stands in for GitHub: the manifest's
-# repository URL is pointed at it, and cargo-binstall (which refuses plain HTTP) trusts
-# the certificate through --root-certificates. Needs cargo-binstall, openssl and python3
+# A local HTTPS server stands in for GitHub: the manifest's repository URL is pointed at
+# it, and cargo-binstall (which refuses plain HTTP) trusts its throwaway CA through
+# --root-certificates. macOS's verifier refuses a self-signed server certificate as its
+# own root, so the CA signs a separate server certificate. Needs cargo-binstall, openssl
+# and python3
 set -euo pipefail
 
 dist=""
@@ -43,9 +45,15 @@ releases="$work/srv/avencera/blob-beam/releases/download/v$version"
 mkdir -p "$releases" "$work/crate" "$work/root"
 cp "$dist/blob-beam-v$version-$target.tar.gz" "$releases/"
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
-    -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
-    -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=blob-beam test CA" \
+    -keyout "$work/ca-key.pem" -out "$work/ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 \
+    -keyout "$work/key.pem" -out "$work/server.csr" 2>/dev/null
+printf '%s\n' 'basicConstraints = critical, CA:FALSE' \
+    'keyUsage = critical, digitalSignature, keyEncipherment' \
+    'extendedKeyUsage = serverAuth' 'subjectAltName = IP:127.0.0.1' >"$work/server.ext"
+openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca-key.pem" \
+    -CAcreateserial -days 1 -extfile "$work/server.ext" -out "$work/cert.pem" 2>/dev/null
 
 cat >"$work/serve.py" <<'EOF'
 import functools, http.server, os, ssl, sys
@@ -80,9 +88,13 @@ sed "s#^repository = .*#repository = \"https://127.0.0.1:$port/avencera/blob-bea
 targets=()
 if [ "${BINSTALL_EXPLICIT_TARGET:-}" = 1 ]; then targets=(--targets "$target"); fi
 
-cargo binstall --manifest-path "$work/crate" --root "$work/root" \
-    --root-certificates "$work/cert.pem" --no-confirm --no-track \
-    --disable-strategies quick-install,compile ${targets[@]+"${targets[@]}"} blob-beam
+if ! cargo binstall --manifest-path "$work/crate" --root "$work/root" \
+    --root-certificates "$work/ca.pem" --no-confirm --no-track \
+    --disable-strategies quick-install,compile ${targets[@]+"${targets[@]}"} blob-beam; then
+    echo "server log:" >&2
+    cat "$work/server.log" >&2
+    exit 1
+fi
 
 out=$("$work/root/bin/blob-beam" --version)
 echo "$out"

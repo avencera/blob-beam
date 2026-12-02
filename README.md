@@ -30,7 +30,7 @@ curl -fsSL https://github.com/avencera/blob-beam/releases/latest/download/instal
 ```
 
 The script checks the archive's SHA-256 and installs `blob-beam` to `~/.local/bin`. Options
-go after `bash -s --`, such as `--version 0.3.0` or `--install-dir /usr/local/bin`, or in
+go after `bash -s --`, such as `--version X.Y.Z` or `--install-dir /usr/local/bin`, or in
 `BLOB_BEAM_VERSION` and `BLOB_BEAM_INSTALL_DIR`.
 
 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installs the same binaries:

@@ -97,8 +97,9 @@ fake_release() {
 }
 
 # runs install.sh with `shell` and the variables given as NAME=value before the
-# options; sets $status and writes the output to $work/log. TMPDIR is a fresh directory,
-# so a leftover temporary file shows up in $work/tmp afterwards
+# options; sets $status and writes the output to $work/log. A `pipe:` shell, such as
+# pipe:bash, reads the script from stdin as `curl ... | bash -s -- <options>` does. TMPDIR
+# is a fresh directory, so a leftover temporary file shows up in $work/tmp afterwards
 run_install() {
     local shell=$1
     shift
@@ -107,13 +108,18 @@ run_install() {
         vars+=("$1")
         shift
     done
+    local command input=/dev/null
+    case "$shell" in
+        pipe:*) command=("${shell#pipe:}" -s -- "$@"); input=$install_sh ;;
+        *) command=("$shell" "$install_sh" "$@") ;;
+    esac
     rm -rf "$work/tmp"
     mkdir -p "$work/tmp" "$work/home"
     status=0
     env -u BLOB_BEAM_VERSION -u BLOB_BEAM_INSTALL_DIR \
         PATH="$shims:$PATH" HOME="$work/home" TMPDIR="$work/tmp" \
         BLOB_BEAM_DOWNLOAD_URL="file://$work/releases" ${vars[@]+"${vars[@]}"} \
-        "$shell" "$install_sh" "$@" >"$work/log" 2>&1 || status=$?
+        "${command[@]}" <"$input" >"$work/log" 2>&1 || status=$?
 }
 
 # a staged .blob-beam.XXXXXX install.sh left behind
@@ -263,6 +269,34 @@ fake_suite() {
     run_install "$shell" "${linux[@]}" --version 9.9.9 --install-dir "$dest"
     expect_err "$shell: corrupted archive" "checksum mismatch"
     expect_kept "$shell: corrupted archive" "$dest"
+
+    # the documented entry point, the script piped into the shell
+    rm -rf "$work/releases"
+    fake_release v9.9.9 x86_64-unknown-linux-gnu
+    old_install "$dest"
+    run_install "pipe:$shell" "${linux[@]}" --version 9.9.9 --install-dir "$dest"
+    expect_ok "$shell: piped install" "$dest/blob-beam" 9.9.9
+    run_install "pipe:$shell" "${linux[@]}" "BLOB_BEAM_VERSION=9.9.9" "BLOB_BEAM_INSTALL_DIR=$dest"
+    expect_ok "$shell: piped install without options" "$dest/blob-beam" 9.9.9
+
+    # a directory, or a symlink to one, where the binary goes is refused, not filled
+    for kind in directory symlink; do
+        rm -rf "$dest" "$work/elsewhere"
+        mkdir -p "$dest" "$work/elsewhere"
+        if [ "$kind" = directory ]; then
+            mkdir "$dest/blob-beam"
+        else
+            ln -s "$work/elsewhere" "$dest/blob-beam"
+        fi
+        run_install "$shell" "${linux[@]}" --version 9.9.9 --install-dir "$dest"
+        expect_err "$shell: $kind at the binary's path" "$dest/blob-beam is a directory"
+        if [ -n "$(ls -A "$work/elsewhere")" ] || [ -n "$(ls -A "$dest/blob-beam")" ] || has_staged "$dest"; then
+            fail "$shell: $kind at the binary's path: wrote a file"
+        else
+            pass
+        fi
+    done
+    rm -rf "$dest" "$work/elsewhere"
 
     # a binary that can't run on this system is never moved into place
     rm -rf "$work/releases"

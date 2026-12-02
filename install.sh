@@ -29,7 +29,7 @@ Usage:
     curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | bash -s -- [options]
 
 Options:
-    --version VERSION   Release to install, such as 0.3.0 (default latest)
+    --version VERSION   Release to install, such as 1.2.3 (default latest)
     --install-dir DIR   Where to put blob-beam (default ~/.local/bin)
     -h, --help          Show this message
 
@@ -243,6 +243,10 @@ main() {
     fi
 
     mkdir -p "$dest" || err "could not create $dest"
+    # mv would put the binary inside a directory there instead of replacing it
+    if [ -d "$dest/$BIN" ]; then
+        err "$dest/$BIN is a directory"
+    fi
     # the binary is staged beside its final path, run once, then renamed over the old
     # one, so a failed download or a binary this system can't run leaves the old install
     # in place, and a running blob-beam can be replaced; mktemp makes the file with an

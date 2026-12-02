@@ -3,8 +3,9 @@
 # blob-beam, LICENSE and README.md, the binary runs and reports the crate's version, and
 # it links only what every target system has. A Linux binary must be stripped, need no
 # glibc symbol newer than the 2.28 floor and link only glibc's libraries; a macOS binary
-# must keep a valid ad-hoc signature (Apple silicon kills an unsigned one) and link only
-# system libraries, none from Homebrew
+# must link only system libraries, none from Homebrew, and an Apple silicon one must keep
+# the linker's ad-hoc signature, without which macOS kills it (x86_64 needs none, and the
+# linker signs only arm64)
 #
 #   scripts/check-dist.sh <dist-dir> <target>
 set -euo pipefail
@@ -53,7 +54,9 @@ case "$target" in
         fi
         ;;
     *-apple-darwin)
-        codesign --verify --strict "$bin"
+        if [ "$target" = aarch64-apple-darwin ]; then
+            codesign --verify --strict "$bin"
+        fi
         otool -L "$bin"
         if otool -L "$bin" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
             echo "the binary links a library outside the system" >&2
