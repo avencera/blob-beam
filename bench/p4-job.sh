@@ -36,8 +36,8 @@
 #                      -buffered suffix reads parts through the page cache instead of around
 #                      it (blob-beam reads parts directly by default); a -perf suffix also
 #                      records a system-wide `perf` profile of the run's middle (installed
-#                      with apt when missing); aws-crt and s5cmd are the comparison tools on
-#                      the large files
+#                      with apt when missing); the aws-crt and s5cmd comparisons run only
+#                      from BENCH_PLAN=p4b, behind its gate
 #   BENCH_SWEEP        connection counts to climb instead of BENCH_RUNS, without BLAKE3 and with
 #                      BENCH_SWEEP_PART MiB parts (default 64): the climb stops at the first
 #                      count that gains under 5% on the one before; then the best count runs
