@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use eyre::{WrapErr, bail, eyre};
 
-use crate::bulk::{BulkOptions, BulkReport, run_bulk};
+use crate::bulk::{BulkOptions, BulkReport, DEFAULT_SMALL_STREAMS, run_bulk};
 use crate::cloudfront::{CloudFrontSigner, KeyPairId, SignedQuery};
 use crate::engine::{
     DownloadJob, DownloadOutcome, DownloadReport, EventSink, FetchConfig, Fetcher, Verification,
+    WriteMode,
 };
 use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
@@ -91,6 +92,10 @@ struct EngineArgs {
     /// Drop downloaded bytes from the page cache once nothing reads them back
     #[arg(long, global = true, default_value_t = true, action = ArgAction::Set)]
     drop_page_cache: bool,
+    /// How ranged downloads write: `direct` (around the page cache, where the file system
+    /// allows it) or `buffered`
+    #[arg(long, global = true, default_value = "direct", value_parser = parse_write_mode)]
+    write_mode: WriteMode,
     /// Print only errors and the final summary
     #[arg(long, short, global = true)]
     quiet: bool,
@@ -133,9 +138,12 @@ struct DigestArgs {
 
 #[derive(Args)]
 struct BulkArgs {
-    /// Files downloaded at once
+    /// Large files downloaded at once, largest first
     #[arg(long, default_value = "4")]
     file_concurrency: NonZeroUsize,
+    /// Small files downloaded at once beside the large ones
+    #[arg(long, default_value_t = NonZeroUsize::new(DEFAULT_SMALL_STREAMS).expect("non-zero"))]
+    small_streams: NonZeroUsize,
     /// Download even files that already look complete
     #[arg(long)]
     force: bool,
@@ -209,9 +217,12 @@ enum Command {
         /// Read the signed query from this file
         #[arg(long)]
         signed_query_file: Option<PathBuf>,
-        /// Files downloaded at once
+        /// Large files downloaded at once, largest first
         #[arg(long, env = "STAGE_JOBS", default_value = "8")]
         file_concurrency: NonZeroUsize,
+        /// Small files downloaded at once beside the large ones
+        #[arg(long, default_value_t = NonZeroUsize::new(DEFAULT_SMALL_STREAMS).expect("non-zero"))]
+        small_streams: NonZeroUsize,
         /// Keep `.part-NNNN` files after joining
         #[arg(long)]
         keep_parts: bool,
@@ -642,6 +653,7 @@ impl EngineArgs {
                 ..RetryPolicy::default()
             },
             drop_page_cache: self.drop_page_cache,
+            write_mode: self.write_mode,
             ..FetchConfig::default()
         };
         let events: EventSink = if self.quiet {
@@ -651,6 +663,11 @@ impl EngineArgs {
         };
         Ok(Fetcher::with_transport(transport, config, events))
     }
+}
+
+/// `--write-mode`, parsed by [`WriteMode`]'s own parser so the CLI and library agree
+fn parse_write_mode(text: &str) -> Result<WriteMode> {
+    text.parse()
 }
 
 /// Prints moved bytes and the rate every 10 seconds until dropped
@@ -1355,6 +1372,7 @@ impl Cli {
                 signed_query,
                 signed_query_file,
                 file_concurrency,
+                small_streams,
                 keep_parts,
                 no_verify,
                 force,
@@ -1377,6 +1395,7 @@ impl Cli {
                     verify: !no_verify,
                     options: BulkOptions {
                         file_concurrency: *file_concurrency,
+                        small_streams: *small_streams,
                         keep_parts: *keep_parts,
                         force: *force,
                     },
@@ -1411,6 +1430,7 @@ impl Cli {
                 let _ticker = Ticker::start(&fetcher, program, engine.quiet);
                 let options = BulkOptions {
                     file_concurrency: bulk.file_concurrency,
+                    small_streams: bulk.small_streams,
                     keep_parts: *keep_parts,
                     force: bulk.force,
                 };
@@ -1452,6 +1472,7 @@ impl Cli {
                 let _ticker = Ticker::start(&fetcher, program, engine.quiet);
                 let options = BulkOptions {
                     file_concurrency: bulk.file_concurrency,
+                    small_streams: bulk.small_streams,
                     keep_parts: false,
                     force: bulk.force,
                 };

@@ -13,6 +13,7 @@ use crate::support::{CHUNK, config, data, fetcher};
 fn options() -> BulkOptions {
     BulkOptions {
         file_concurrency: NonZeroUsize::new(3).unwrap(),
+        small_streams: NonZeroUsize::new(64).unwrap(),
         keep_parts: false,
         force: false,
     }
@@ -58,7 +59,15 @@ async fn manifest_downloads_verifies_and_joins() {
     )
     .await
     .unwrap();
-    assert_eq!(report.files.len(), 4);
+    // the split file was written straight into place from its two parts
+    assert_eq!(report.files.len(), 3);
+    let joined = report
+        .files
+        .iter()
+        .find(|file| file.dest.ends_with("w.bin"))
+        .unwrap();
+    assert_eq!((joined.sources, joined.size), (2, whole.len() as u64));
+    assert_eq!(report.joined, vec![("w.bin".parse().unwrap(), true)]);
     assert_eq!(std::fs::read(dir.path().join("one.bin")).unwrap(), one);
     assert_eq!(
         std::fs::read(dir.path().join("nested/two.bin")).unwrap(),

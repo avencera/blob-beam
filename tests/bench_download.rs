@@ -575,7 +575,8 @@ struct DownloadRun {
 /// `CHUNK_MIB` (16), `CONN_MBPS` (400), `LATENCY_MS` (10), `DIGEST` (`none` or `blake3`),
 /// `JOIN` (1: join split files, dropping their parts; 0: keep parts as plain files), `SIZES`
 /// (`known` or `unknown`, as in a `pull-stage`), `SCALE_DIV` (1), `SMALL_FILES` (9000),
-/// `CHECK` (1: BLAKE3 every output file after the run when nothing verified it)
+/// `CHECK` (1: BLAKE3 every output file after the run when nothing verified it), `WRITE`
+/// (`direct` or `buffered`) and `SMALL_STREAMS` (64)
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "local download benchmark; run with `just bench-download`"]
 async fn bench_download() {
@@ -642,12 +643,12 @@ async fn bench_download() {
         http2: false,
     })
     .unwrap();
-    let config = FetchConfig {
+    let mut config = FetchConfig {
         concurrency: NonZeroUsize::new(per_file).unwrap(),
         chunk_size: NonZeroU64::new(chunk_mib * MIB).unwrap(),
         ..FetchConfig::default()
     };
-    let write_mode = bench_write_mode(&config);
+    let write_mode = bench_write_mode(&mut config);
     let fetcher = Fetcher::with_transport(transport, config, blob_beam::engine::silent());
 
     let digest = |hash: Blake3Hex| {
@@ -804,14 +805,18 @@ async fn bench_download() {
     writeln!(file, "{line}").unwrap();
 }
 
-/// The library's write mode, for the report (master writes through the page cache)
-fn bench_write_mode(_config: &FetchConfig) -> String {
-    "buffered".to_string()
+/// The write mode asked for, from `BLOB_BEAM_DL_BENCH_WRITE` (`direct` or `buffered`)
+fn bench_write_mode(config: &mut FetchConfig) -> String {
+    let mode: String = env_or("BLOB_BEAM_DL_BENCH_WRITE", "direct".to_string());
+    config.write_mode = mode.parse().unwrap();
+    mode
 }
 
+/// `BLOB_BEAM_DL_BENCH_SMALL_STREAMS` (64) small files at once
 fn bench_options(file_concurrency: usize) -> BulkOptions {
     BulkOptions {
         file_concurrency: NonZeroUsize::new(file_concurrency).unwrap(),
+        small_streams: NonZeroUsize::new(env_or("BLOB_BEAM_DL_BENCH_SMALL_STREAMS", 64)).unwrap(),
         keep_parts: false,
         force: false,
     }

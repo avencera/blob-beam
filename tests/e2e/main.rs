@@ -17,3 +17,4 @@ mod stream_upload;
 mod support;
 mod upload;
 mod write;
+mod write_path;

@@ -4,6 +4,7 @@
 //! vouches for has been synced, so a listed chunk is always on disk. Only the holder of the
 //! `.blob-beam.part` lock reads or writes it
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,10 +12,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::digest::PartHash;
 use crate::types::{Blake3Hex, RedactedUrl};
 
 /// The resume state format version
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 /// A source label that can only be made from a [`RedactedUrl`], so the state file never holds a
 /// signature or token
@@ -62,47 +64,87 @@ impl Validator {
     }
 }
 
-/// The on-disk resume record
+/// One remote object a download reads: the whole file for an ordinary download, or one part of
+/// a file assembled from several objects, in file order
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ResumeState {
-    /// Always 2
-    pub version: u32,
+pub struct SourceRecord {
     /// The redacted source, for people reading the file
     pub source: SourceLabel,
     /// [`RedactedUrl::fingerprint`] of the source; a resume needs the same one
     pub source_fingerprint: Blake3Hex,
-    /// The remote size
+    /// The object's size
+    pub size: u64,
+    /// The object's validators
+    pub validator: Validator,
+}
+
+impl SourceRecord {
+    /// The record of `source`, `size` bytes long, at the version `validator` names
+    pub fn new(source: &RedactedUrl, size: u64, validator: Validator) -> Self {
+        Self {
+            source: SourceLabel::from(source),
+            source_fingerprint: source.fingerprint(),
+            size,
+            validator,
+        }
+    }
+}
+
+/// The on-disk resume record
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeState {
+    /// Always 3; a version 2 record (one source, no chunk hashes) is read as one
+    pub version: u32,
+    /// The objects the file is made of, in order
+    pub sources: Vec<SourceRecord>,
+    /// The file's size, the sum of the sources' sizes
     pub total_size: u64,
     /// The chunk size the `completed` indices refer to
     pub chunk_size: u64,
-    /// The remote validators
-    pub validator: Validator,
     /// Completed chunk indices as sorted, inclusive `[first, last]` runs
     pub completed: Vec<[u64; 2]>,
+    /// The BLAKE3 piece of each completed chunk, hashed in memory as its bytes arrived, so a
+    /// resumed download checks its BLAKE3 without reading finished chunks back; only
+    /// downloads checked against a BLAKE3 keep them
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chunk_hashes: BTreeMap<u64, PartHash>,
+}
+
+/// A version 2 record, which named one source and kept no chunk hashes
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateV2 {
+    source: SourceLabel,
+    source_fingerprint: Blake3Hex,
+    total_size: u64,
+    chunk_size: u64,
+    validator: Validator,
+    completed: Vec<[u64; 2]>,
+}
+
+/// Just the version, read before the rest
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
 }
 
 impl ResumeState {
     /// A fresh record with nothing completed
-    pub fn new(
-        source: &RedactedUrl,
-        total_size: u64,
-        chunk_size: u64,
-        validator: Validator,
-    ) -> Self {
+    pub fn new(sources: Vec<SourceRecord>, chunk_size: u64) -> Self {
         Self {
             version: STATE_VERSION,
-            source: SourceLabel::from(source),
-            source_fingerprint: source.fingerprint(),
-            total_size,
+            total_size: sources.iter().map(|source| source.size).sum(),
+            sources,
             chunk_size,
-            validator,
             completed: Vec::new(),
+            chunk_hashes: BTreeMap::new(),
         }
     }
 
-    /// Reads a record without following a symlink; any read or parse failure counts as no
-    /// usable state
+    /// Reads a record without following a symlink, reading a version 2 record as a version 3
+    /// one without chunk hashes; any read or parse failure counts as no usable state
     pub fn load(path: &Path) -> Option<Self> {
         let mut text = Vec::new();
         OpenOptions::new()
@@ -112,8 +154,29 @@ impl ResumeState {
             .ok()?
             .read_to_end(&mut text)
             .ok()?;
-        let state: Self = serde_json::from_slice(&text).ok()?;
-        (state.version == STATE_VERSION).then_some(state)
+        let Versioned { version } = serde_json::from_slice(&text).ok()?;
+        match version {
+            STATE_VERSION => serde_json::from_slice(&text).ok(),
+            2 => {
+                let mut value: serde_json::Value = serde_json::from_slice(&text).ok()?;
+                value.as_object_mut()?.remove("version");
+                let old: StateV2 = serde_json::from_value(value).ok()?;
+                Some(Self {
+                    version: STATE_VERSION,
+                    sources: vec![SourceRecord {
+                        source: old.source,
+                        source_fingerprint: old.source_fingerprint,
+                        size: old.total_size,
+                        validator: old.validator,
+                    }],
+                    total_size: old.total_size,
+                    chunk_size: old.chunk_size,
+                    completed: old.completed,
+                    chunk_hashes: BTreeMap::new(),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Expands `completed` into one flag per chunk, or `None` when a run is out of range or
@@ -150,6 +213,16 @@ impl ResumeState {
         if let Some(first) = start {
             self.completed.push([first, flags.len() as u64 - 1]);
         }
+    }
+
+    /// Replaces `chunk_hashes` with the hash of every completed chunk that has one
+    pub(crate) fn set_chunk_hashes(&mut self, flags: &[bool], hashes: &[Option<PartHash>]) {
+        self.chunk_hashes = flags
+            .iter()
+            .zip(hashes)
+            .enumerate()
+            .filter_map(|(index, (&done, hash))| Some((index as u64, (*hash).filter(|_| done)?)))
+            .collect();
     }
 
     /// Writes the record atomically: temp file, fsync, rename
@@ -212,14 +285,17 @@ mod tests {
     fn completed_runs_round_trip() {
         let url = RedactedUrl::parse("https://h/p?sig=SECRET").unwrap();
         let mut state = ResumeState::new(
-            &url,
-            100,
+            vec![SourceRecord::new(
+                &url,
+                100,
+                Validator {
+                    etag: Some("\"e\"".into()),
+                    last_modified: None,
+                },
+            )],
             10,
-            Validator {
-                etag: Some("\"e\"".into()),
-                last_modified: None,
-            },
         );
+        assert_eq!(state.total_size, 100);
         let flags = [
             true, true, false, true, false, false, true, true, true, true,
         ];
@@ -227,6 +303,15 @@ mod tests {
         assert_eq!(state.completed, vec![[0, 1], [3, 3], [6, 9]]);
         assert_eq!(state.completed_flags(10).unwrap(), flags);
         assert!(state.completed_flags(9).is_none());
+        // only completed chunks keep their hashes
+        let hash = crate::digest::PartTree::new(100, 1024)
+            .unwrap()
+            .hash_part(0, b"x");
+        let mut hashes = vec![None; 10];
+        hashes[1] = Some(hash);
+        hashes[2] = Some(hash);
+        state.set_chunk_hashes(&flags, &hashes);
+        assert_eq!(state.chunk_hashes, BTreeMap::from([(1, hash)]));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.blob-beam.state.json");
@@ -242,6 +327,53 @@ mod tests {
         let link = dir.path().join("y.blob-beam.state.json");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(ResumeState::load(&link).is_none());
+    }
+
+    #[test]
+    fn a_version_2_record_reads_as_one_source_without_chunk_hashes() {
+        let url = RedactedUrl::parse("https://h/p").unwrap();
+        let v2 = serde_json::json!({
+            "version": 2,
+            "source": "https://h/p",
+            "source_fingerprint": url.fingerprint(),
+            "total_size": 100,
+            "chunk_size": 10,
+            "validator": {"etag": "\"e\"", "last_modified": null},
+            "completed": [[0, 3]],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.blob-beam.state.json");
+        fs::write(&path, v2.to_string()).unwrap();
+        let state = ResumeState::load(&path).unwrap();
+        assert_eq!(state.version, STATE_VERSION);
+        assert_eq!(
+            state.sources,
+            vec![SourceRecord::new(
+                &url,
+                100,
+                Validator {
+                    etag: Some("\"e\"".into()),
+                    last_modified: None,
+                }
+            )]
+        );
+        assert_eq!((state.total_size, state.chunk_size), (100, 10));
+        assert_eq!(state.completed, vec![[0, 3]]);
+        assert!(state.chunk_hashes.is_empty());
+
+        // other versions, and a version 2 record with fields it never had, are no state
+        for bad in [
+            serde_json::json!({"version": 1}),
+            serde_json::json!({"version": 4}),
+            {
+                let mut extra = v2.clone();
+                extra["chunk_hashes"] = serde_json::json!({});
+                extra
+            },
+        ] {
+            fs::write(&path, bad.to_string()).unwrap();
+            assert!(ResumeState::load(&path).is_none(), "{bad}");
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::checksum::{CRC64NVME_HEADER, Crc64Nvme};
+use crate::pool::PoolBuffer;
 use crate::retry::{AttemptError, GaveUp, RetryNotice, retry_until};
 use crate::s3proto::{
     ChecksumType, CompletePart, ETag, ListedPart, PartNumber, S3Reply, S3Timestamp, UploadId,
@@ -42,7 +43,6 @@ use crate::upload::journal::{
 use crate::upload::limits::{ChecksumMode, MAX_PARTS, Overwrite, PartPlan, PayloadSigning};
 use crate::upload::listing::{AbortOutcome, S3BucketTarget, without_upload_id};
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
-use crate::upload::pool::PoolBuffer;
 use crate::upload::scheduler::{
     FailureSignal, HashAllocation, LargeLane, LargePartQueue, PartResult, PartTask, PlanActivity,
     SessionOutput,

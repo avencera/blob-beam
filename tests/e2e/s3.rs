@@ -303,6 +303,7 @@ async fn sync_lists_paginated_prefix_and_downloads_everything() {
     let plan = plan_sync(&resolver, &target, listed, &SyncFilter::default()).unwrap();
     let options = BulkOptions {
         file_concurrency: NonZeroUsize::new(2).unwrap(),
+        small_streams: NonZeroUsize::new(64).unwrap(),
         keep_parts: false,
         force: false,
     };
@@ -369,6 +370,7 @@ async fn bulk_downloads_share_one_connection_budget() {
     let dir = tempfile::tempdir().unwrap();
     let options = BulkOptions {
         file_concurrency: NonZeroUsize::new(3).unwrap(),
+        small_streams: NonZeroUsize::new(64).unwrap(),
         keep_parts: false,
         force: false,
     };

@@ -158,7 +158,6 @@ mod limits;
 mod listing;
 mod metadata;
 mod plan;
-mod pool;
 mod scheduler;
 mod session;
 mod streaming;
@@ -184,10 +183,10 @@ pub use plan::{
 pub use streaming::{StreamDigest, StreamLayout, StreamPartSize, UploadWriter, WriterJob};
 pub use target::{RemoteObjectInfo, S3ObjectTarget};
 
+use crate::pool::BufferPool;
 use file::PartReads;
 use limits::format_bytes;
 use plan::BLAKE3_HEX_LEN;
-use pool::BufferPool;
 use session::ObjectSpec;
 use streaming::WriterLink;
 use target::ObjectUrls;

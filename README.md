@@ -250,9 +250,10 @@ fn main() -> blob_beam::cli::Result<()> {
    other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
    digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
    on any failure, and is never resumed across runs. Otherwise, files at or below
-   `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB).
-   A file smaller than `concurrency × chunk` uses smaller chunks
-   (`max(2 MiB, size / concurrency)`) so it still parallelizes.
+   `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB,
+   rounded down to a power of two). A file smaller than `concurrency × chunk` uses smaller
+   chunks (`max(2 MiB, size / concurrency)`, again a power of two) so it still parallelizes.
+   Power-of-two chunks are whole subtrees of the file's BLAKE3 tree (see step 5).
 4. **Fetch.** `--concurrency` workers (16) pull chunks from a shared queue, each over its own
    HTTP/1.1 connection; `--http2` turns that off.
    - Every request holds a permit from the global `--connections` budget, which defaults to
@@ -266,9 +267,25 @@ fn main() -> blob_beam::cli::Result<()> {
    - A retry resumes mid-chunk, after the last byte received. If every byte of a chunk arrived
      but the body still failed, the whole chunk is fetched again.
    - There is no whole-request timeout, and decompression is off, so lengths are exact.
-5. **Write.** Bytes are coalesced into 2 MiB buffers and written with `pwrite` on the
-   blocking pool. A shared semaphore bounds the buffers in flight, so memory stays at about
-   `connections × 2 × 2 MiB` plus one buffer per worker.
+5. **Write.** Bytes are coalesced into 2 MiB buffers (`FetchConfig::write_buffer`) and written with
+   `pwrite` on the blocking pool. The buffers come from one page-aligned pool of about
+   `connections × 3 × 2 MiB`, are not zeroed before use, and are held only while their
+   connection is, so memory stays bounded however many files run.
+   - `--write-mode direct` (the default) writes ranged downloads around the page cache: a
+     second descriptor opened with `O_DIRECT` on Linux (through `/proc/self/fd`, so it is the
+     locked file), `F_NOCACHE` on macOS. Many workers writing one large file through the page
+     cache contend on that file's mapping lock and fill memory with pages that are only dropped
+     again. A buffer is written direct up to the last multiple of the file system's alignment
+     (`statx` `STATX_DIOALIGN`); the rest waits for the chunk's next bytes, and the file's
+     unaligned last block is written through the cache. A direct write the file system refuses
+     (`EINVAL`) is written through the cache instead.
+   - A download writes through the page cache when its file system reports no direct-I/O
+     alignment (tmpfs, most network and FUSE file systems, Linux before 6.1), when its chunks
+     are off that alignment, when it streams one response, when `--write-mode buffered` asks
+     for it, and when it must read the file back to check it (step 7). `--json` reports the
+     mode used as `write_mode`.
+   - With `--blake3`, each chunk is hashed as it is written, in order, as one subtree of the
+     file's BLAKE3 tree (BLAKE3's `hazmat` API), on the same blocking task that writes it.
 6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
    rewrites `<dest>.blob-beam.state.json`. The state records:
    - the redacted source, for people reading the file
@@ -279,28 +296,56 @@ fn main() -> blob_beam::cli::Result<()> {
    - size and chunk size
    - `ETag` and `Last-Modified`
    - completed chunks, as runs of indices
+   - with `--blake3`, each completed chunk's subtree hash
+
+   A joined file (see [Many files](#many-files)) records each of its sources this way. State
+   files from blob-beam 0.2 (version 2) still resume; they hold no chunk hashes, so the file
+   is read back to check it.
 
    A later run resumes only unfinished chunks when the fingerprint, size and
    `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
    continues a download of `?id=1`. Otherwise it starts over and says why.
-7. **Finish.** If a digest was given, the part file is hashed:
+7. **Finish.** If a digest was given, the file is checked:
+   - `--blake3` merges the chunk hashes into the root hash, so neither a finished nor a
+     resumed download reads its file back. When some finished chunk has no saved hash (a
+     version 2 state), the part file is mmapped and hashed on every core instead.
    - `--sha256` is read sequentially in 4 MiB blocks.
-   - `--blake3` is mmapped and hashed on every core.
 
    On a mismatch the part file and its state are deleted, and the destination is never
    created. Otherwise the part file is renamed onto the destination and the state is deleted.
-8. **Page cache.** On Linux, with `--drop-page-cache` (default `true`), `posix_fadvise(DONTNEED)`
-   drops bytes once nothing reads them back:
-   - each finished chunk, when no hash will be read
-   - the whole file after hashing, or after the final sync
-
-   So a large pull does not evict hot indexes.
+8. **Page cache.** On Linux, with `--drop-page-cache` (default `true`),
+   `posix_fadvise(DONTNEED)` drops the whole file once, after reading it back or after the
+   final sync, so a large pull does not evict hot indexes. A direct write leaves nothing to
+   drop but its unaligned last block.
 
 An existing destination is skipped when it matches its digest. Without a digest (`get` without
 `--sha256`/`--blake3`, `manifest` entries without one, every `sync` file, and `--no-verify`),
 it is skipped when it exists with the expected or remote size, since there is no per-file
 completion record beside it that would keep the output directory from being clean. `--force`
 downloads it again.
+
+### Many files
+
+`run_bulk` (used by `pull-stage`, `manifest` and `sync`) downloads a plan under the one
+connection budget in two lanes:
+
+- **Small files** (known to be at most `--min-parallel-size`) download `--small-streams` (64)
+  at a time, each with a single `GET` and no `HEAD`. Files whose size is not known are probed
+  first, at the same concurrency, and then join the lane their size picks. An existing
+  destination goes through the small lane, which only checks it.
+- **Large files** download `--file-concurrency` at a time, largest first, so the biggest file
+  does not start last and set the run's tail. While small files remain, the large lane holds
+  at most `connections - min(small_streams, connections / 4)` requests, so small files always
+  have connections; it gets them back once the small lane is done.
+- **Joins.** A file split into parts (an `ASSEMBLE` line, a manifest `assemble` entry) is
+  downloaded straight into `<base>.blob-beam.part` at each part's offset, as one download of
+  several sources with one resume state, and checked from its chunk hashes, so the parts never
+  touch the disk and nothing is copied. It falls back to downloading the parts as files and
+  copying them in when `--keep-parts` is set, when a part belongs to more than one join or is
+  listed twice, when only some parts carry a digest and the join has none, or when a part or
+  its `.blob-beam.part` is already on disk. Those copies run four joins at a time, each on up
+  to 8 threads using `copy_file_range` (a reflink on XFS and Btrfs), and the joined file is
+  hashed once after.
 
 The working files beside a destination are `<dest>.blob-beam.part`,
 `<dest>.blob-beam.state.json` (with its `.tmp`), and `<dest>.blob-beam.partial` for joins
@@ -893,9 +938,12 @@ blob-beam pull-stage "$RUN" /data/run-1
 - **Downloads.** Every file is downloaded with the engine above and checked with BLAKE3.
   `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
   first.
-- **Joins.** `<base>.part-0000..N` are streamed into a locked `<base>.blob-beam.partial`
-  while BLAKE3 hashes in the same pass. The result is checked and renamed to `<base>`. Parts are
-  removed unless `--keep-parts`, and only after every join has succeeded. A part is skipped only
+- **Joins.** `<base>.part-0000..N` are downloaded straight into `<base>.blob-beam.part` and
+  checked against the whole file's BLAKE3 (see [Many files](#many-files)). With
+  `--keep-parts`, or when a part is already on disk, the parts are downloaded as files and
+  copied into a locked `<base>.blob-beam.partial`, which is hashed, checked and renamed to
+  `<base>`. Downloaded parts are removed unless `--keep-parts`, and only after every join has
+  succeeded. A part is skipped only
   when every joined file that reads it is already in place and checked (see `--no-verify`
   below).
 - **Reruns.** A failed pull keeps the good files. Rerunning resumes the rest, including chunks
@@ -955,15 +1003,17 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 - **What is skipped.** Directory markers (keys ending in `/`) are never fetched. An existing
   file is skipped by size (see above) unless `--force`.
 - **Unsafe keys.** A key that is not a safe relative path below the prefix fails the run.
-- **Concurrency.** Files download `--file-concurrency` (4) at a time over one shared connection
-  pool. Small files are latency-bound, so raise it: 300 PMC `.xml` objects (44 MB) took
-  3.7 s at 16.
+- **Concurrency.** Large files download `--file-concurrency` (4) at a time and small ones
+  `--small-streams` (64) at a time over one shared connection pool (see
+  [Many files](#many-files)). Listed sizes are known, so small files take one `GET` each
+  (keys from `--keys-file` are probed first).
 
 ## Development
 
 ```sh
 just check         # fmt, clippy and tests for default, --no-default-features and --all-features
 just bench-upload  # local throughput harness: reference schedule vs P3a global scheduler
+just bench-download # local bulk download harness against a rate-limited range server
 just package       # the crate as crates.io receives it, built as a dependency with and without cli and http2
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
@@ -982,6 +1032,14 @@ release-shaped 155 GiB tree and uploads it with and without spark-pm's BLAKE3 st
 on an AWS Spot machine with an NVMe instance store. `bench/README.md` says how to build, dry-run and run it,
 and `bench/RESULTS-P4.md` has the numbers.
 
+`just bench-download` runs the `#[ignore]`d harness in `tests/bench_download.rs`: an
+in-process range server capped per connection (400 Mbit/s and 10 ms per request by default)
+serves a ~19 GiB release-shaped tree (3 split files, 6 large files, 9,000 small ones) to
+`run_bulk`, and the harness reports GiB/s, user and system CPU, page faults, peak RSS and the
+small-file tail as one JSON line per run. `BLOB_BEAM_DL_BENCH_*` variables set its shape
+(`SCALE_DIV`, `SMALL_FILES`), digest (`none` or `blake3`), joins, known or probed sizes, the
+write mode and the connection counts; `bench/RESULTS-DOWNLOAD.md` has the numbers.
+
 Changes are listed in `CHANGELOG.md`. Pushing a `vX.Y.Z` tag publishes that version to
 crates.io and as a GitHub release; `.github/workflows/package.yml` has the steps.
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
@@ -996,6 +1054,10 @@ CRC-64/NVME checked from the wire). The suite covers:
   after its last byte
 - the part-file lock, and symlinked part files and output paths
 - SHA-256 and BLAKE3 mismatches failing closed
+- direct writes with aligned bodies and unaligned tails, the page cache on tmpfs, BLAKE3
+  hashed in memory and resumed from saved chunk hashes, and version 2 state files read back
+- small files keeping their connections beside large ones, largest-first order, split files
+  written in place and resumed, and kept parts copied into joins
 - signed queries sent verbatim and redacted everywhere, including CLI output and the state file
 - the `HEAD 403`, `200`-to-range and zero-byte probe paths
 - SigV4 recomputed from the wire, and AWS's official test vectors in `src/sigv4.rs`

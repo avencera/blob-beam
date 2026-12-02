@@ -32,6 +32,8 @@ pub enum Fault {
     /// Send the whole body chunked, then close before the final zero-length chunk, so every
     /// byte arrives but the body still fails
     UnterminatedChunked,
+    /// Wait this long, then reply normally
+    Delay(Duration),
 }
 
 /// A fault applied to the next `remaining` matching `GET`s
@@ -107,6 +109,16 @@ pub struct State {
     pub auth_check: Option<AuthCheck>,
     pub inflight: usize,
     pub max_inflight: usize,
+    /// In-flight `GET`s per tracked path prefix
+    pub tracked: Vec<Tracked>,
+}
+
+/// `GET`s in flight under one path prefix, now and at most
+#[derive(Clone, Debug, Default)]
+pub struct Tracked {
+    pub prefix: String,
+    pub inflight: usize,
+    pub max_inflight: usize,
 }
 
 pub struct TestServer {
@@ -167,6 +179,25 @@ impl TestServer {
             fault,
             remaining,
         });
+    }
+
+    /// Counts `GET`s in flight under `prefix` from now on
+    pub fn track(&self, prefix: &str) {
+        self.state.lock().unwrap().tracked.push(Tracked {
+            prefix: prefix.to_string(),
+            ..Tracked::default()
+        });
+    }
+
+    /// The most `GET`s that were in flight at once under a tracked `prefix`
+    pub fn max_inflight_under(&self, prefix: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .tracked
+            .iter()
+            .find(|tracked| tracked.prefix == prefix)
+            .map_or(0, |tracked| tracked.max_inflight)
     }
 
     pub fn requests(&self) -> Vec<Logged> {
@@ -241,10 +272,22 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
         state.requests.push(request.clone());
         state.inflight += 1;
         state.max_inflight = state.max_inflight.max(state.inflight);
+        for tracked in &mut state.tracked {
+            if request.method == "GET" && request.path().starts_with(&tracked.prefix) {
+                tracked.inflight += 1;
+                tracked.max_inflight = tracked.max_inflight.max(tracked.inflight);
+            }
+        }
         respond(&mut state, &request)
     };
     let result = write_reply(reader.into_inner(), &request, reply, fault).await;
-    state.lock().unwrap().inflight -= 1;
+    let mut state = state.lock().unwrap();
+    state.inflight -= 1;
+    for tracked in &mut state.tracked {
+        if request.method == "GET" && request.path().starts_with(&tracked.prefix) {
+            tracked.inflight -= 1;
+        }
+    }
     result
 }
 
@@ -350,6 +393,9 @@ async fn write_reply(
     reply: Reply,
     fault: Option<Fault>,
 ) -> std::io::Result<()> {
+    if let Some(Fault::Delay(pause)) = fault {
+        tokio::time::sleep(pause).await;
+    }
     let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reason(reply.status));
     let has_length = reply
         .headers

@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+use crate::pool::{BufferPool, PoolBuffer};
 use crate::s3proto::PartNumber;
 use crate::upload::UploadReport;
 use crate::upload::digest::ContentDigest;
 use crate::upload::limits::{MAX_PARTS, Overwrite, PartSize, Provider, format_bytes};
 use crate::upload::metadata::ObjectMetadata;
-use crate::upload::pool::{BufferPool, PoolBuffer};
 use crate::upload::scheduler::FailureSignal;
 use crate::upload::session::WriterMsg;
 use crate::upload::target::S3ObjectTarget;

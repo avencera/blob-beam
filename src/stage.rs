@@ -368,12 +368,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Default bulk options for `pull-stage`: 8 files at once, the `STAGE_JOBS` default
+/// Default bulk options for `pull-stage`: 8 large files at once (the `STAGE_JOBS` default)
+/// and [`crate::bulk::DEFAULT_SMALL_STREAMS`] small ones
 pub fn default_options() -> BulkOptions {
     BulkOptions {
         file_concurrency: NonZeroUsize::new(8).expect("non-zero"),
-        keep_parts: false,
-        force: false,
+        ..BulkOptions::default()
     }
 }
 
