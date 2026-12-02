@@ -6,8 +6,13 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
+- Bulk uploads: `Uploader::upload_plan` and `blob-beam put-tree` schedule mixed trees across
+  a work-stealing multipart lane (largest objects first) and a concurrent small-file lane
+  under one connection and memory budget, with whole-file BLAKE3 over split-object ranges.
 - Streaming uploads: `Uploader::writer` returns an `UploadWriter`, an `AsyncWrite` sink for
   bytes of unknown length, with a part size fixed up front (`StreamPartSize`), a single
   `PutObject` for streams within one part, backpressure inside the memory budget, conditional
@@ -19,23 +24,14 @@ All notable changes to blob-beam are listed here. The format follows
   `tokio::sync::watch` channel and uploads parts as bytes are committed, alone
   (`Uploader::prepare_growing`, `Uploader::upload_growing`) or in an `UploadPlan`
   (`UploadPlan::growing`).
-- `UploadCounters::buffered_bytes` and `peak_buffered_bytes`.
-- The `s3-bench` example and `bench/`: a real-S3 upload benchmark that writes a tree shaped
-  like a 155 GiB staged release, uploads it with blob-beam in spark-pm's staged format (BLAKE3
-  metadata) and without BLAKE3 (CRC-64/NVME only), samples every run's connections, and
-  verifies and deletes each run's objects (`bench/README.md`). `--digests report` hashes
-  BLAKE3 in the upload's own pass and checks it against the manifest. Its P4b plan uploads the
-  16 large files alone for a connection sweep, gates a comparison with the AWS CLI's CRT
-  client and s5cmd on how close blob-beam came to saturating, and checks each run with one
-  listing and a sample of `HeadObject`s. The job leaves its results tar and log under the
-  run's `results/` for the submitter, since a released pool machine takes its log with it.
 - `ReadMode`, `UploadConfig::read_mode`, `PreparedUpload::read_mode` and
   `UploadReport::read_mode`: multipart parts are read around the page cache by default
   (`O_DIRECT` on Linux, `F_NOCACHE` on macOS), falling back to buffered reads where the
-  filesystem or the range's alignment does not allow it. `s3-bench upload --read-mode` and
-  the `-buffered` run suffix compare the two.
-- `cargo test --test bench_upload bench_read_path` (`just bench-read-path`): a local
-  read-path benchmark against a mock S3 sink with per-connection rate and latency.
+  filesystem or the range's alignment does not allow it.
+- `UploadCounters::buffered_bytes` and `peak_buffered_bytes`.
+- Real-S3 (`s3-bench` example and `bench/`) and local (`just bench-read-path`) upload
+  benchmarks, including single-pass `--digests report` verification and connection/CPU
+  sampling.
 
 ### Fixed
 
@@ -51,7 +47,6 @@ All notable changes to blob-beam are listed here. The format follows
   share of connections; the large lane gets them back once the small lane is idle.
 - Part buffers are page-aligned, are charged to the memory budget in whole 4 KiB pages, and
   are not zeroed before a read fills them.
-
 - Metadata digests (`ContentDigest::Metadata`, `WholeFileDigestMode::Metadata`) hash each
   range in 4 MiB chunks on 32 parallel readers instead of one serial read loop, and a split
   range shares the whole file's reads.
@@ -85,5 +80,6 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/avencera/blob-beam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/avencera/blob-beam/releases/tag/v0.1.0
