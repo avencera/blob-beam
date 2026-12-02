@@ -149,6 +149,12 @@ jobs:
       - name: Install with install.sh
         run: scripts/test-install.sh --dist dist --target ${{ matrix.target }}
 
+      # the install-script job's tests under macOS's sh, bash 3.2 and BSD tools, here
+      # rather than in a job of their own, so a run waits on one fewer macOS runner
+      - name: Test install.sh on macOS
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: scripts/test-install.sh
+
       - name: Install with cargo-binstall
         env:
           # cargo-binstall picks the host's own targets, which an emulated one is not
@@ -162,28 +168,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # install.sh under sh and bash on both systems, against fake releases covering every
-  # platform's detection, the glibc floor, checksums and options
+  # install.sh under sh and bash against fake releases covering every platform's
+  # detection, the glibc floor, checksums, options and the piped entry point; the
+  # aarch64-apple-darwin binary job runs the same tests on macOS
   install-script:
-    name: install.sh (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    name: install.sh
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
       - name: Install ShellCheck
-        if: runner.os == 'Linux'
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: shellcheck@0.11.0
 
       - name: ShellCheck
-        if: runner.os == 'Linux'
         run: shellcheck install.sh scripts/*.sh
 
       - name: Test install.sh
