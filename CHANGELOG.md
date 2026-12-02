@@ -67,8 +67,8 @@ All notable changes to blob-beam are listed here. The format follows
 - A real-S3 download benchmark: `s3-bench download` fetches a staged prefix as `get`, `sync`
   or `pull-stage` would (with or without BLAKE3), `check-download` compares the result with
   the manifest, `netsample --direction receive` samples a downloader's connections, `steady`
-  reads a download's or another tool's steady phase, and `bench/p4-job.sh` runs it all with
-  s5cmd and the AWS CLI (CRT) as `BENCH_PLAN=p4-download`.
+  reads a download's or another tool's steady phase, and `bench/s3-job.sh` runs it all with
+  s5cmd and the AWS CLI (CRT) as `BENCH_PLAN=download`.
 - `WriteMode`, `FetchConfig::write_mode` and the global `--write-mode` flag: ranged downloads
   write around the page cache by default (`O_DIRECT` on Linux into page-aligned pool buffers,
   `F_NOCACHE` on macOS), writing the unaligned tail, and whole files on file systems without
