@@ -21,9 +21,9 @@ All notable changes to blob-beam are listed here. The format follows
   (`UploadPlan::growing`).
 - `UploadCounters::buffered_bytes` and `peak_buffered_bytes`.
 - The `s3-bench` example and `bench/`: a real-S3 upload benchmark that writes a tree shaped
-  like a 155 GiB staged release, uploads it with spark-pm's `put_tree` and with blob-beam in
-  spark-pm's staged format, samples every run's connections, and verifies and deletes each
-  run's objects (`bench/README.md`).
+  like a 155 GiB staged release, uploads it with blob-beam in spark-pm's staged format (BLAKE3
+  metadata) and without BLAKE3 (CRC-64/NVME only), samples every run's connections, and
+  verifies and deletes each run's objects (`bench/README.md`).
 
 ### Changed
 
