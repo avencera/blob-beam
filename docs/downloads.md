@@ -162,3 +162,58 @@ S3 and GCS error bodies contribute only their `<Code>`, and only when it is
 `[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature
 (no `://`, `?`, `Signature=`, `X-Amz-` or `X-Goog-`). The CLI takes source URLs and signed
 queries as plain strings and parses them itself, so a malformed one is never echoed back.
+
+## Many front ends: the DNS pool
+
+By default each new connection asks the system resolver for the host and connects to the
+first address that answers, so connections opened together land on the front ends of one
+answer, and a long-lived transport keeps its first connections for as long as they stay busy.
+`--dns-pool` (`TransportConfig::dns = DnsMode::Pool(DnsPoolConfig::default())`) keeps a pool
+of each host's addresses instead:
+
+- The first connections to a host wait for one round of 4 lookups run together
+  (`DnsPoolConfig::lookups`), merged in the order they answer. Once one answer arrives, the
+  rest get 250 ms more, and a round never runs past 10 s. If the round fails, every connection
+  that waited on it gets its error. A resolver that answers each query with a different subset
+  of the front ends (S3 answers with several of its many) fills the pool faster this way, and
+  one that answers from a cache costs three extra queries.
+- After `--dns-refresh` (10 s), or sooner when the lookup reports a shorter TTL (never below
+  1 s; a longer TTL does not extend it), the next connection starts a lookup in the background
+  and uses the pool meanwhile, so a slow resolver never holds up a connection that has
+  addresses. A failed refresh keeps the addresses already pooled. The system resolver runs each
+  lookup on a thread of its own (at most 64 at once), so a stalled one never holds up exit, and
+  reports no TTL; a TTL-aware resolver plugs in through `Transport::with_lookup` and the
+  `HostLookup` trait.
+- Distinct addresses accumulate up to `--dns-pool-size` (32). An address missing from every
+  answer for 5 minutes leaves at the next successful refresh (while refreshes fail, the pool
+  keeps what it has), and on a full pool a new address replaces the one seen longest ago. The
+  pool holds up to 256 hosts; past that, hosts unused for 5 minutes leave, then the least
+  recently used, but never one with a lookup running.
+- Each new connection starts one address further round the pool and gets up to three addresses
+  of each family; the connect timeout is split across a family's addresses. When the rotation
+  picks no address from the latest answer, the last slot goes to one, so after a DNS failover
+  every attempt still reaches an address DNS lists now. The family of the latest answer's first
+  address leads (IPv6 when the system prefers it), and the other family starts when the leading
+  family's addresses all fail, or after 300 ms if they are still connecting.
+- An address that answered `5xx` or stalled a body moves to the end of new connections'
+  attempts to that host for 30 seconds (`DnsPoolConfig::cooldown`), unless it is the latest
+  answer's only address in the attempt; a family whose addresses are all cooling goes after one
+  with a usable address, and still rotates. Other hosts on the same front end are unaffected.
+  Connections already open stay where they are, including the one that got the `5xx`: S3's
+  `503 SlowDown` throttles a key prefix, not a front end.
+- Through an HTTP proxy, the pool rotates the proxy's addresses, since those are the ones
+  reqwest connects to.
+
+`--max-connection-age` (`TransportConfig::max_connection_age`) moves long runs onto fresh
+connections: once the HTTP client is that old, a new one with an empty connection pool takes
+new requests, requests in flight finish on the old connections, and those close as they end.
+With the DNS pool, the new connections spread across the pool as it stands then. The new client
+opens connections as requests need them, so a busy transport opens many close together at each
+turnover: pick minutes, not seconds.
+
+The pool is off by default: on real S3 at 100 Gbps the system order already reached the uplink,
+and the pool can keep an address for minutes after DNS stops listing it. In the local multi-VIP
+mock (`bench/RESULTS-DNS-POOL.md`), where each front end has its own ceiling, it held 989–999
+MB/s with p99 latency of 281–319 ms where the system order gave 666–905 MB/s and 463–3305 ms
+(answers that change per lookup), and 500–545 MB/s against 100 MB/s when every lookup gives the
+same list. Turn it on for 200+ Gbps links and long-lived transports.

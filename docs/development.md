@@ -6,6 +6,7 @@
 just check         # fmt, clippy and tests for default, --no-default-features and --all-features
 just bench-upload  # local upload harness: per-file schedule vs the global scheduler
 just bench-download # local bulk download harness against a rate-limited range server
+just bench-dns-pool # system resolution vs the DNS pool against a local multi-VIP mock
 just package       # the crate as crates.io receives it, built as a dependency with and without cli and http2
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
@@ -34,6 +35,14 @@ serves a ~19 GiB synthetic tree (3 split files, 6 large files, 9,000 small ones)
 small-file tail as one JSON line per run. `BLOB_BEAM_DL_BENCH_*` variables set its shape
 (`SCALE_DIV`, `SMALL_FILES`), digest (`none` or `blake3`), joins, known or probed sizes, the
 write mode and the connection counts; `bench/RESULTS-DOWNLOAD.md` has the numbers, including real S3 at 100 Gbps.
+
+`just bench-dns-pool` runs the `#[ignore]`d harness in `tests/bench_dns_pool.rs`: one host name
+in front of in-process front ends ("VIPs"), each with a bandwidth ceiling shared by its
+connections and a per-connection ceiling, one VIP throttled far below the rest, and the same
+`GET` workload pulled with the system order and with the pool. The upstream answers either with
+a random subset in random order per lookup (`rotating`, like a resolver that does not cache) or
+with the same list every time (`fixed`, like a caching stub). `DNS_BENCH_*` variables set the
+shape, and each run is appended as a JSON line to `_scratch/dns-pool-bench/runs.jsonl`.
 
 ## Releases
 
@@ -74,6 +83,11 @@ CRC-64/NVME checked from the wire). The suite covers:
 - write faults: a connection dropped mid-body, a stalled body, late response headers,
   `503 SlowDown`, refused redirects, a `200` before the body was sent, and an error status
   whose body stalls
+- the DNS pool: connections spread round-robin over several servers behind one host name
+  (where the system order piles them on the first), a `503` moving new connections off its
+  address, a max connection age moving a keep-alive transport onto fresh addresses, and (unit
+  tests) TTL refresh bounds, IPv4/IPv6 order, single-address hosts, eviction, failed and
+  cancelled refreshes
 - SigV4 for a `PUT` with metadata and a checksum against botocore
   (`tests/fixtures/sigv4-put-vector.py`), and CRC-64/NVME against the catalogue check value
   and a bitwise reference

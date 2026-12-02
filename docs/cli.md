@@ -42,6 +42,10 @@ Requests are signed with `x-amz-content-sha256: UNSIGNED-PAYLOAD`. When S3 answe
 `get` prints bytes, elapsed time, MB/s, chunks, resumed chunks and retries. `--json` prints the
 same report as JSON. Progress lines go to stderr every 10 s; `-q` silences them.
 
+All transfer commands also accept `--dns-pool` (`--dns-refresh`, `--dns-pool-size`) and
+`--max-connection-age` for multi-front-end rotation and long-lived transports
+([details](downloads.md#many-front-ends-the-dns-pool)).
+
 ## Uploads: `put`
 
 ```sh
