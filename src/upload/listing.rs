@@ -106,8 +106,7 @@ impl Uploader {
     /// bucket) fails at once with a [`crate::transport::StatusError`] in the report, as does
     /// any other status that retrying cannot fix; a page that is cut off, lists a key outside
     /// `prefix`, or repeats an earlier continuation token is an error rather than a short or
-    /// endless listing. Keys are not asked for URL-encoded, so a key holding a character XML
-    /// 1.0 cannot carry (most control characters) fails the listing
+    /// endless listing
     pub async fn list_objects(
         &self,
         bucket: &S3BucketTarget,

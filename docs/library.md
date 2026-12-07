@@ -126,9 +126,7 @@ objects are in, and asking each page for no more than the limit still needs. The
 string, so `runs/r1/` lists a directory and `runs/r1/a.bin.part-` lists the keys that continue
 it. Pages are retried like other requests; a `403` or `404` fails at once with a `StatusError`
 in the report. A page that is cut off, lists a key outside the prefix, or repeats an earlier
-continuation token fails the listing instead of ending it early or looping. Listings do not
-ask for URL-encoded keys, so a bucket holding a key with a character XML 1.0 cannot carry
-(most control characters) cannot be listed.
+continuation token fails the listing instead of ending it early or looping.
 
 ```rust,no_run
 use std::num::NonZeroUsize;

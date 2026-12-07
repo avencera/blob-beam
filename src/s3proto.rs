@@ -1334,6 +1334,19 @@ mod tests {
         };
         assert_eq!(page.objects.len(), 1);
         assert_eq!(page.next_token, None);
+
+        // S3 writes a control character in a key as is, or as a character reference, and
+        // either reads back as the key
+        let control = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/\u{1}a</Key><Size>1</Size></Contents><Contents><Key>p/&#1;b</Key><Size>1</Size></Contents></ListBucketResult>";
+        let S3Reply::Success(page) = parse_list_objects(control.as_bytes()).unwrap() else {
+            panic!("expected a page");
+        };
+        let keys: Vec<&str> = page
+            .objects
+            .iter()
+            .map(|object| object.key.as_str())
+            .collect();
+        assert_eq!(keys, ["p/\u{1}a", "p/\u{1}b"]);
         let denied = b"<Error><Code>AccessDenied</Code></Error>";
         assert!(matches!(
             parse_list_objects(denied).unwrap(),
