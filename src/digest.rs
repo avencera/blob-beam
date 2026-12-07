@@ -17,8 +17,9 @@
 //! neither reads the file again for its BLAKE3
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use blake3::Hasher;
@@ -54,7 +55,7 @@ pub fn digest_file_like(
 
 /// The SHA-256 of a file, read sequentially in 4 MiB blocks
 pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
-    let mut file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let (mut file, _) = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_BUFFER];
     loop {
@@ -97,11 +98,7 @@ fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
     use crate::upload::LocalRange;
     use crate::upload::digest::{ChunkedHash, HashRange};
 
-    let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
-    let len = file
-        .metadata()
-        .wrap_err_with(|| format!("reading {}", path.display()))?
-        .len();
+    let (file, len) = open_regular(path)?;
     let whole = HashRange {
         range: LocalRange { offset: 0, len },
         crc: false,
@@ -123,9 +120,8 @@ fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
 /// since mapping zero bytes fails
 #[cfg(feature = "mmap")]
 fn blake3_file_mapped(path: &Path) -> Result<Blake3Hex> {
-    let len = std::fs::metadata(path)
-        .wrap_err_with(|| format!("reading {}", path.display()))?
-        .len();
+    // blake3 opens the path again to map it; this open only refuses what is not a regular file
+    let (_, len) = open_regular(path)?;
     if len == 0 {
         return Ok(Blake3Hex::digest(b""));
     }
@@ -134,6 +130,24 @@ fn blake3_file_mapped(path: &Path) -> Result<Blake3Hex> {
         .update_mmap_rayon(path)
         .wrap_err_with(|| format!("hashing {}", path.display()))?;
     Ok(Blake3Hex::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Opens `path` for hashing with its length, refusing anything but a regular file
+fn open_regular(path: &Path) -> Result<(File, u64)> {
+    // non-blocking, so a FIFO with no writer reaches the regular-file check instead of
+    // hanging the open; the flag changes nothing for reads of a regular file
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .wrap_err_with(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok((file, meta.len()))
 }
 
 /// Inputs below this hash faster on one thread than through rayon's fork-join
@@ -417,6 +431,34 @@ mod tests {
             );
         }
         assert!(blake3_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn hashing_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        // no writer ever opens the FIFO, so a blocking open would never return
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let errors = [
+                blake3_file(&fifo).unwrap_err(),
+                blake3_file_read(&fifo).unwrap_err(),
+                sha256_file(&fifo).map(|_| ()).unwrap_err(),
+            ];
+            let _ = sender.send(errors.map(|error| format!("{error:#}")));
+        });
+        let errors = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("hashing a FIFO blocked");
+        for error in errors {
+            assert!(error.contains("is not a regular file"), "{error}");
+        }
     }
 
     #[test]

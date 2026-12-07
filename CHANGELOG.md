@@ -49,6 +49,8 @@ All notable changes to blob-beam are listed here. The format follows
   `mmap` feature asks. On a 4 GiB file (24 cores, NVMe) it reads from disk as fast as a
   mapped hash (0.87 s against 0.96 s for `b3sum`) and hashes from page cache at about two
   thirds of its speed (0.23 s against 0.15 s).
+- `digest::blake3_file` and `digest::sha256_file` refuse anything but a regular file, so a
+  FIFO fails at once instead of blocking the open until something writes to it.
 - `bulk::check_layout`, and so every `manifest`, `sync` and `pull-stage` run, compares names
   without regard to case: two names that differ only in case, or a file whose directory
   matches another file in another case (`Dir` and `dir/x`), are refused on every host, since
