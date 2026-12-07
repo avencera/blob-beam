@@ -86,7 +86,9 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
      chunk's hash from disk goes into the root hash, so a changed byte fails the check below.
      When the chunks are not all subtrees of the file's tree (a joined file with a part that
      is not a whole number of chunks, other than the last), or the file came in one response,
-     the part file is mmapped and hashed on every core instead. Bytes are checked as they
+     the part file is read back instead: 4 MiB chunks read positionally on up to 32 threads
+     (at most 128 MiB of buffers per file, never memory-mapped unless the crate's opt-in
+     `mmap` feature is on), each hashed on every core. Bytes are checked as they
      arrive and when a resume starts; the part file is locked against other blob-beam runs,
      but a different process writing into it during a download is not detected.
    - `--sha256` is read sequentially in 4 MiB blocks.
@@ -140,6 +142,13 @@ The working files beside a destination are `<dest>.blob-beam.part`,
 `<dest>.blob-beam.state.json` (with its `.tmp`), and `<dest>.blob-beam.partial` for joins
 and `BLAKE3SUMS`. The long suffixes mean an object really named `data.part` downloads next to
 `data` without a clash.
+
+Before anything is written, a bulk run (`manifest`, `sync`, `pull-stage`, `run_bulk`) refuses
+a plan with two files of the same name, a file named like another's working file, or a file
+whose directory is another file or a working file. Names compare without regard to case,
+because on a case-insensitive file system (macOS's APFS as formatted by default, casefolded
+ext4) `Data/a.bin` and `data/A.bin` are one file: such a plan is refused on every host rather
+than writing a different tree on each.
 
 ## Redaction and redirects
 

@@ -1,18 +1,16 @@
 //! `sync`: bulk download of an S3 / S3-compatible prefix, listed with `ListObjectsV2` or given
 //! as a keys file
 
-use std::collections::HashSet;
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail, eyre};
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use eyre::{Result, WrapErr, eyre};
 
 use crate::bulk::{BulkFile, BulkPlan};
 use crate::engine::{Fetcher, Verification};
+use crate::s3proto::{BucketObject, ListObjectsCursor, NextListPage};
 use crate::source::{BucketName, RemoteObject, S3Key, S3Object, S3Prefix, SourceResolver};
 use crate::transport::ObjectReply;
-use crate::types::{SafeRelPath, parse_decimal};
+use crate::types::SafeRelPath;
 
 /// The largest listing page read into memory
 const MAX_PAGE_BYTES: usize = 32 << 20;
@@ -41,127 +39,22 @@ impl std::str::FromStr for S3PrefixUrl {
     }
 }
 
-/// One listed object
+/// One object to sync, listed or read from a keys file
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedObject {
     /// The key
     pub key: String,
-    /// The size, if the listing gave it
+    /// The size, if known (a listing gives it, a keys file does not)
     pub size: Option<u64>,
 }
 
-/// One `ListObjectsV2` page
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListPage {
-    /// The objects on this page
-    pub objects: Vec<ListedObject>,
-    /// The token for the next page when the listing is truncated
-    pub next_token: Option<String>,
-}
-
-/// Parses a `ListBucketResult` page strictly: the root must close and `IsTruncated` must be
-/// `true` or `false`, so a cut-off body never passes for the last page, and a truncated page
-/// needs a continuation token
-pub fn parse_list_page(xml: &str) -> Result<ListPage> {
-    let mut reader = Reader::from_str(xml);
-    let mut path: Vec<String> = Vec::new();
-    let mut text = String::new();
-    let mut objects = Vec::new();
-    let mut current: Option<(Option<String>, Option<u64>)> = None;
-    let mut truncated = None;
-    let mut next_token = None;
-    let mut saw_root = false;
-    let mut closed = false;
-    loop {
-        match reader
-            .read_event()
-            .wrap_err("malformed ListObjectsV2 XML")?
-        {
-            Event::Start(start) => {
-                let name = String::from_utf8_lossy(start.local_name().as_ref()).into_owned();
-                if closed {
-                    bail!("listing has <{name}> after </ListBucketResult>");
-                }
-                if path.is_empty() {
-                    if name != "ListBucketResult" {
-                        bail!("expected ListBucketResult, got <{name}>");
-                    }
-                    saw_root = true;
-                }
-                if path.len() == 1 && name == "Contents" {
-                    current = Some((None, None));
-                }
-                path.push(name);
-                text.clear();
-            }
-            Event::Text(chunk) => text.push_str(&chunk.decode()?),
-            Event::CData(chunk) => text.push_str(&chunk.decode()?),
-            Event::GeneralRef(reference) => match reference.resolve_char_ref()? {
-                Some(ch) => text.push(ch),
-                None => text.push_str(match reference.decode()?.as_ref() {
-                    "amp" => "&",
-                    "lt" => "<",
-                    "gt" => ">",
-                    "quot" => "\"",
-                    "apos" => "'",
-                    other => bail!("undeclared entity &{other}; in listing"),
-                }),
-            },
-            Event::End(_) => {
-                let depth = path.len();
-                let name = path.pop().unwrap_or_default();
-                match (depth, name.as_str()) {
-                    (1, _) => closed = true,
-                    (2, "IsTruncated") => {
-                        truncated = Some(match text.trim() {
-                            "true" => true,
-                            "false" => false,
-                            other => bail!("bad IsTruncated {other:?} in listing"),
-                        });
-                    }
-                    (2, "NextContinuationToken") => next_token = Some(text.clone()),
-                    (3, "Key") => {
-                        if let Some(current) = current.as_mut() {
-                            current.0 = Some(text.clone());
-                        }
-                    }
-                    (3, "Size") => {
-                        if let Some(current) = current.as_mut() {
-                            current.1 = Some(
-                                parse_decimal(text.trim())
-                                    .ok_or_else(|| eyre!("bad Size {text:?}"))?,
-                            );
-                        }
-                    }
-                    (2, "Contents") => {
-                        let (key, size) = current.take().unwrap_or_default();
-                        objects.push(ListedObject {
-                            key: key.ok_or_else(|| eyre!("Contents without Key"))?,
-                            size,
-                        });
-                    }
-                    _ => {}
-                }
-                text.clear();
-            }
-            Event::Eof => break,
-            _ => {}
+impl From<BucketObject> for ListedObject {
+    fn from(object: BucketObject) -> Self {
+        Self {
+            key: object.key,
+            size: Some(object.size),
         }
     }
-    if !saw_root {
-        bail!("listing has no ListBucketResult");
-    }
-    if !closed {
-        bail!("listing ended before </ListBucketResult>");
-    }
-    let truncated = truncated.ok_or_else(|| eyre!("listing has no IsTruncated"))?;
-    if truncated && next_token.is_none() {
-        bail!("listing is truncated but has no NextContinuationToken");
-    }
-    Ok(ListPage {
-        objects,
-        next_token: if truncated { next_token } else { None },
-    })
 }
 
 /// Lists objects under `prefix` with `ListObjectsV2`, following continuation tokens until the
@@ -175,13 +68,15 @@ pub async fn list_objects(
 ) -> Result<Vec<ListedObject>> {
     let mut objects = Vec::new();
     let mut kept = 0usize;
-    let mut token: Option<String> = None;
-    let mut seen_tokens = HashSet::new();
-    loop {
+    let mut cursor = ListObjectsCursor::new(target.prefix.as_str());
+    while *cursor.next() != NextListPage::Finished {
         let object = RemoteObject::new(
-            resolver
-                .s3_endpoint
-                .list_url(&target.bucket, &target.prefix, token.as_deref())?,
+            resolver.s3_endpoint.list_url(
+                &target.bucket,
+                target.prefix.as_str(),
+                cursor.next().token(),
+                None,
+            )?,
             resolver.s3_request_auth(),
         );
         let body = fetcher
@@ -191,24 +86,17 @@ pub async fn list_objects(
             .wrap_err_with(|| {
                 format!("listing s3://{}/{}", target.bucket, target.prefix.as_str())
             })?;
-        let page = parse_list_page(std::str::from_utf8(&body).wrap_err("listing is not UTF-8")?)?;
+        let page = cursor.advance(&body)?;
         kept += page
-            .objects
             .iter()
             .filter(|object| filter.keeps(&object.key))
             .count();
-        objects.extend(page.objects);
+        objects.extend(page.into_iter().map(ListedObject::from));
         if filter.max_files.is_some_and(|max| kept >= max) {
-            return Ok(objects);
-        }
-        match page.next_token {
-            Some(next) if !seen_tokens.insert(next.clone()) => {
-                bail!("listing repeated an earlier continuation token, so it would never end")
-            }
-            Some(next) => token = Some(next),
-            None => return Ok(objects),
+            break;
         }
     }
+    Ok(objects)
 }
 
 /// Reads a keys file: one full object key per line; blank lines and `#` comments are skipped
@@ -299,63 +187,6 @@ pub fn plan_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_list_pages() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><Prefix>p/</Prefix>
-<KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>
-<Contents><Key>p/a&amp;b.txt</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>&quot;x&quot;</ETag><Size>12</Size></Contents>
-<Contents><Key>p/dir/</Key><Size>0</Size></Contents>
-<NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken></ListBucketResult>"#;
-        let page = parse_list_page(xml).unwrap();
-        assert_eq!(
-            page.objects,
-            vec![
-                ListedObject {
-                    key: "p/a&b.txt".into(),
-                    size: Some(12)
-                },
-                ListedObject {
-                    key: "p/dir/".into(),
-                    size: Some(0)
-                },
-            ]
-        );
-        assert_eq!(
-            page.next_token.as_deref(),
-            Some("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=")
-        );
-        assert!(parse_list_page("<Error><Code>AccessDenied</Code></Error>").is_err());
-        assert!(
-            parse_list_page("<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
-                .is_err()
-        );
-        let last = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key></Contents></ListBucketResult>";
-        assert_eq!(parse_list_page(last).unwrap().objects.len(), 1);
-        // a body cut off mid-listing must not pass for the last page
-        let cut = &last[..last.len() - "</ListBucketResult>".len()];
-        assert!(parse_list_page(cut).is_err());
-        // a listing must say whether it is truncated, as true or false
-        assert!(
-            parse_list_page(
-                "<ListBucketResult><Contents><Key>k</Key></Contents></ListBucketResult>"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_list_page(
-                "<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_list_page(&format!(
-                "{last}<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
-            ))
-            .is_err()
-        );
-    }
 
     #[test]
     fn plans_keys_under_prefix() {

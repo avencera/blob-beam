@@ -23,6 +23,15 @@ lib-deps:
         echo "CLI dependency found in a --no-default-features build" >&2
         exit 1
     fi
+    # unless the opt-in `mmap` feature asks, no hash may map a file into memory: mapping several
+    # large files at once can push a host into swap, and a file truncated under a map raises SIGBUS
+    for flags in "" "--no-default-features" "--features http2"; do
+        features=$(cargo tree $flags -e features -i blake3 --prefix none)
+        if grep -F 'blake3 feature "mmap"' <<<"$features"; then
+            echo "blake3 is built with its mmap feature without blob-beam's mmap feature ($flags)" >&2
+            exit 1
+        fi
+    done
 
 check: fmt clippy test lib-deps
 

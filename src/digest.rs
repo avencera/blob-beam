@@ -1,5 +1,6 @@
-//! File hashing: sequential SHA-256 and multi-threaded BLAKE3 (mmap + rayon), and the BLAKE3
-//! tree of an object hashed in parts
+//! File hashing: sequential SHA-256, multi-threaded BLAKE3 through bounded positional reads
+//! (memory-mapped only with the opt-in `mmap` feature), and the BLAKE3 tree of an object
+//! hashed in parts
 //!
 //! # Hashing in parts
 //!
@@ -67,17 +68,67 @@ pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
     Ok(Sha256Hex::from_bytes(hasher.finalize().into()))
 }
 
-/// The BLAKE3 of a file, memory-mapped and hashed on every core
+/// The BLAKE3 of a file, hashed on every core
 ///
-/// An empty file is hashed directly, since mapping zero bytes fails
+/// By default the file is never memory-mapped: 4 MiB chunks are read positionally on up to 32
+/// threads at once and each is hashed through rayon (as uploads hash ahead), so hashing holds at most 128 MiB of buffers however large the file is, and a file
+/// truncated mid-hash is a read error rather than a `SIGBUS`. From disk this reads as fast as
+/// a mapped hash; from page cache a mapped hash is about twice as fast, which the opt-in
+/// `mmap` feature trades for mapping the whole file
 pub fn blake3_file(path: &Path) -> Result<Blake3Hex> {
+    #[cfg(feature = "mmap")]
+    {
+        blake3_file_mapped(path)
+    }
+    #[cfg(not(feature = "mmap"))]
+    {
+        blake3_file_read(path)
+    }
+}
+
+/// [`blake3_file`] through positional reads of bounded buffers
+#[cfg(any(not(feature = "mmap"), test))]
+fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
+    use std::os::unix::fs::FileExt;
+
+    use eyre::eyre;
+
+    use crate::upload::LocalRange;
+    use crate::upload::digest::{ChunkedHash, HashRange};
+
+    let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let len = file
+        .metadata()
+        .wrap_err_with(|| format!("reading {}", path.display()))?
+        .len();
+    let whole = HashRange {
+        range: LocalRange { offset: 0, len },
+        crc: false,
+    };
+    let digests = ChunkedHash::UPLOAD
+        .hash_ranges(
+            &[whole],
+            |buf, at| {
+                file.read_exact_at(buf, at)
+                    .wrap_err_with(|| format!("reading {}", path.display()))
+            },
+            || false,
+        )?
+        .ok_or_else(|| eyre!("hashing {} stopped", path.display()))?;
+    Ok(digests[0].blake3)
+}
+
+/// [`blake3_file`] through a memory map of the whole file; an empty file is hashed directly,
+/// since mapping zero bytes fails
+#[cfg(feature = "mmap")]
+fn blake3_file_mapped(path: &Path) -> Result<Blake3Hex> {
     let len = std::fs::metadata(path)
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .len();
     if len == 0 {
         return Ok(Blake3Hex::digest(b""));
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = Hasher::new();
     hasher
         .update_mmap_rayon(path)
         .wrap_err_with(|| format!("hashing {}", path.display()))?;
@@ -330,15 +381,40 @@ mod tests {
     #[test]
     fn hashes_files_including_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(blake3_file(&empty).unwrap(), Blake3Hex::digest(b""));
-        assert_eq!(sha256_file(&empty).unwrap(), Sha256Hex::digest(b""));
-
-        let data: Vec<u8> = (0..(5u32 << 20)).map(|index| (index % 251) as u8).collect();
-        let big = dir.path().join("big");
-        std::fs::write(&big, &data).unwrap();
-        assert_eq!(blake3_file(&big).unwrap(), Blake3Hex::digest(&data));
-        assert_eq!(sha256_file(&big).unwrap(), Sha256Hex::digest(&data));
+        // empty, below one BLAKE3 chunk, below the rayon cutoff, exactly one 4 MiB read, one
+        // byte either side of it, and several reads with a ragged tail
+        let buffer = HASH_BUFFER;
+        for len in [
+            0,
+            1,
+            1000,
+            RAYON_MIN - 1,
+            RAYON_MIN,
+            buffer - 1,
+            buffer,
+            buffer + 1,
+            3 * buffer + 12_345,
+        ] {
+            let data = bytes(len);
+            let path = dir.path().join(format!("file-{len}"));
+            std::fs::write(&path, &data).unwrap();
+            assert_eq!(
+                blake3_file(&path).unwrap(),
+                Blake3Hex::digest(&data),
+                "BLAKE3 of {len} bytes"
+            );
+            // the read path, whichever one blake3_file takes in this build
+            assert_eq!(
+                blake3_file_read(&path).unwrap(),
+                Blake3Hex::digest(&data),
+                "BLAKE3 of {len} bytes read positionally"
+            );
+            assert_eq!(
+                sha256_file(&path).unwrap(),
+                Sha256Hex::digest(&data),
+                "SHA-256 of {len} bytes"
+            );
+        }
+        assert!(blake3_file(&dir.path().join("missing")).is_err());
     }
 }

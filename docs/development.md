@@ -3,7 +3,7 @@
 ## Commands
 
 ```sh
-just check         # fmt, clippy and tests for default, --no-default-features and --all-features
+just check         # fmt, clippy and tests for default, --no-default-features and --all-features, and lib-deps (no CLI crates in library builds, no blake3 mmap without the mmap feature)
 just bench-upload  # local upload harness: per-file schedule vs the global scheduler
 just bench-download # local bulk download harness against a rate-limited range server
 just bench-dns-pool # system resolution vs the DNS pool against a local multi-VIP mock

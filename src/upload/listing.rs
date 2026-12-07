@@ -1,20 +1,32 @@
-//! Open multipart uploads in a bucket: `ListMultipartUploads` and `AbortMultipartUpload`, for
-//! `blob-beam uploads list|abort` and for cleaning up after a lost `CreateMultipartUpload` reply
+//! Listing a bucket: its objects (`ListObjectsV2`), and its open multipart uploads
+//! (`ListMultipartUploads` and `AbortMultipartUpload`, for `blob-beam uploads list|abort` and for
+//! cleaning up after a lost `CreateMultipartUpload` reply)
 
 use std::fmt;
+use std::num::{NonZeroU16, NonZeroUsize};
 
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use http::{HeaderMap, StatusCode};
 
 use crate::retry::{AttemptError, GaveUp, retry};
-use crate::s3proto::{S3Reply, S3Timestamp, UploadId, parse_list_multipart_uploads};
-use crate::source::{BucketName, RemoteObject, S3Auth, S3Endpoint, S3Key};
-use crate::transport::{WriteBody, WriteMethod, WriteRequest};
+use crate::s3proto::{
+    BucketObject, ListObjectsCursor, NextListPage, S3Reply, S3Timestamp, UploadId,
+    parse_list_multipart_uploads,
+};
+use crate::source::{Auth, BucketName, RemoteObject, S3Auth, S3Endpoint, S3Key};
+use crate::transport::{ObjectReply, WriteBody, WriteMethod, WriteRequest};
 use crate::upload::target::{ObjectUrls, S3ObjectTarget};
 use crate::upload::{UploadEvent, Uploader};
 
 /// The largest `ListMultipartUploads` page body read (1,000 uploads of well under 2 KiB each)
 const LIST_UPLOADS_LIMIT: usize = 8 << 20;
+
+/// The largest `ListObjectsV2` page body read (1,000 objects, each a key of up to 1 KiB that
+/// escaping can grow several times, plus its metadata)
+const LIST_OBJECTS_LIMIT: usize = 32 << 20;
+
+/// The most keys S3 lists on one `ListObjectsV2` page
+const LIST_OBJECTS_PAGE: usize = 1000;
 
 /// A bucket to list or abort uploads in
 #[derive(Clone, Debug)]
@@ -37,6 +49,14 @@ impl S3BucketTarget {
             key,
             self.auth.clone(),
         )
+    }
+
+    /// How a read request (a listing) to this bucket authenticates
+    fn read_auth(&self) -> Auth {
+        match &self.auth {
+            S3Auth::Unsigned => Auth::None,
+            S3Auth::SigV4(signer) => Auth::SigV4(signer.clone()),
+        }
     }
 }
 
@@ -76,6 +96,71 @@ pub enum AbortOutcome {
 }
 
 impl Uploader {
+    /// The objects whose keys start with `prefix`, in the order the store lists them (key
+    /// order on S3), through `ListObjectsV2` pages followed to the end of the listing or until
+    /// `limit` objects are listed
+    ///
+    /// `prefix` is any string, not only a directory: `staging/run-1/` lists a "directory",
+    /// `staging/run-1/a.bin.part-` lists the keys that continue it, and `""` lists the whole
+    /// bucket. Each page is retried like any other request. A `403` or `404` (say, a missing
+    /// bucket) fails at once with a [`crate::transport::StatusError`] in the report, as does
+    /// any other status that retrying cannot fix; a page that is cut off, lists a key outside
+    /// `prefix`, or repeats an earlier continuation token is an error rather than a short or
+    /// endless listing
+    pub async fn list_objects(
+        &self,
+        bucket: &S3BucketTarget,
+        prefix: &str,
+        limit: Option<NonZeroUsize>,
+    ) -> Result<Vec<BucketObject>> {
+        let auth = bucket.read_auth();
+        let headers = HeaderMap::new();
+        let mut objects = Vec::new();
+        let mut cursor = ListObjectsCursor::new(prefix);
+        while *cursor.next() != NextListPage::Finished {
+            let remaining = limit.map(|limit| limit.get() - objects.len());
+            // ask for no more than the limit still needs, so a small limit reads a small page
+            let max_keys = remaining
+                .filter(|&remaining| remaining < LIST_OBJECTS_PAGE)
+                .and_then(|remaining| NonZeroU16::new(u16::try_from(remaining).ok()?));
+            let url = bucket.endpoint.list_url(
+                &bucket.bucket,
+                prefix,
+                cursor.next().token(),
+                max_keys,
+            )?;
+            let object = RemoteObject::new(url, auth.clone());
+            let body = retry(
+                &self.inner.config.retry,
+                |notice| {
+                    self.emit(UploadEvent::Retrying {
+                        target: object.url.clone(),
+                        attempt: notice.attempt,
+                        delay: notice.delay,
+                        reason: format!("ListObjectsV2: {}", notice.reason),
+                    });
+                },
+                |_| {
+                    self.inner
+                        .transport
+                        .get_bytes(&object, &headers, LIST_OBJECTS_LIMIT)
+                },
+            )
+            .await
+            .map_err(GaveUp::into_report)
+            .and_then(ObjectReply::into_found)
+            .wrap_err_with(|| format!("listing s3://{}/{prefix}", bucket.bucket))?;
+            objects.extend(cursor.advance(&body)?);
+            if let Some(limit) = limit
+                && objects.len() >= limit.get()
+            {
+                objects.truncate(limit.get());
+                break;
+            }
+        }
+        Ok(objects)
+    }
+
     /// Every open multipart upload whose key starts with `prefix` (`ListMultipartUploads`,
     /// following `NextKeyMarker`/`NextUploadIdMarker`), sorted by key and then initiation;
     /// stops with an error after `max_pages` pages of 1,000 rather than listing forever
@@ -85,10 +170,7 @@ impl Uploader {
         prefix: &str,
         max_pages: usize,
     ) -> Result<Vec<MultipartUploadInfo>> {
-        let auth = match &bucket.auth {
-            S3Auth::Unsigned => crate::source::Auth::None,
-            S3Auth::SigV4(signer) => crate::source::Auth::SigV4(signer.clone()),
-        };
+        let auth = bucket.read_auth();
         let mut uploads = Vec::new();
         let mut marker: Option<(String, UploadId)> = None;
         let headers = HeaderMap::new();

@@ -77,7 +77,7 @@ report. The [CLI reference](docs/cli.md) has every command and flag.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.4", default-features = false }   # leaves out the CLI's clap and color-eyre
+blob-beam = { version = "0.5", default-features = false }   # leaves out the CLI's clap and color-eyre
 ```
 
 ```rust

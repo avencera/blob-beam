@@ -586,13 +586,9 @@ fn expected_files(
     })
 }
 
-/// The BLAKE3 of a file, read with mmap and hashed on every core
+/// The BLAKE3 of a file, read in bounded chunks and hashed on every core
 fn blake3_of(path: &Path) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_mmap_rayon(path)
-        .wrap_err_with(|| format!("hashing {}", path.display()))?;
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(blob_beam::digest::blake3_file(path)?.to_string())
 }
 
 /// Compares the directory with the manifest: exactly the expected names and sizes, then the

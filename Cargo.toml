@@ -1,6 +1,6 @@
 [package]
 name = "blob-beam"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 authors = ["Praveen Perera"]
 description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 uploads"
@@ -30,6 +30,10 @@ cli = ["dep:clap", "dep:color-eyre"]
 # HTTP/2 is opt-in at build time: turning on reqwest's `http2` here would otherwise unify into every
 # downstream workspace crate's reqwest and make their HTTPS clients negotiate h2 through ALPN
 http2 = ["reqwest/http2"]
+# hashes a whole file for its BLAKE3 through a memory map, about twice as fast from page cache
+# as the default bounded positional reads; off by default, since mapping several large files at
+# once can push a host into swap and a file truncated under a map raises SIGBUS
+mmap = ["blake3/mmap"]
 
 [[bin]]
 name = "blob-beam"
@@ -45,8 +49,9 @@ test = true
 
 [dependencies]
 base64 = "0.22"
-# mmap + rayon hash a large file on every core
-blake3 = { version = "1.8", features = ["mmap", "rayon"] }
+# rayon hashes each chunk of a large file on every core; blake3's `mmap` only comes with this
+# crate's opt-in `mmap` feature
+blake3 = { version = "1.8", features = ["rayon"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"], optional = true }
 color-eyre = { version = "0.6", optional = true }

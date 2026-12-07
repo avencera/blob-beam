@@ -220,8 +220,9 @@ blob-beam pull-stage "$RUN" /data/run-1
   under the output directory are those, the joined `<base>` files, and their working files
   (`.blob-beam.part`, `.blob-beam.state.json` and its `.tmp`, `.blob-beam.partial`), which are
   removed or renamed into place. Before `BLAKE3SUMS` itself is written, the run is refused if
-  any name collides with another's working file or uses one as a directory, or if any existing
-  component under the output directory is a symlink. The output directory itself may be a
+  any name collides with another's working file or uses one as a directory (names compare
+  without regard to case, as on a case-insensitive file system such as macOS's APFS), or if
+  any existing component under the output directory is a symlink. The output directory itself may be a
   symlink.
 - **Downloads.** Every file is downloaded as [downloads.md](downloads.md) describes and checked with BLAKE3.
   `ASSEMBLE` (`<whole blake3>  <base>  <parts>`, at most 64 MiB) is fetched and checked
@@ -284,9 +285,11 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 
 - **Listing.** It lists with `ListObjectsV2`, following continuation tokens, or reads
   `--keys-file` instead. A prefix is treated as a directory (`run7` means `run7/`).
-  - Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, so
-    a cut-off body never passes for the last page.
-  - A continuation token seen before fails the listing instead of looping.
+  - Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, and
+    every object must have a `Key` and a `Size`, so a cut-off body never passes for the last
+    page.
+  - A continuation token seen before, or a key outside the prefix, fails the listing instead
+    of looping or reading another listing.
   - With `--max-files`, listing stops once that many keys passing `--suffix` are in. Listings
     come in key order, the same order `--max-files` picks from.
 - **What is skipped.** Directory markers (keys ending in `/`) are never fetched. An existing

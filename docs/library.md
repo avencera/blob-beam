@@ -6,7 +6,7 @@ Examples for the `blob_beam` crate. Full API docs are on [docs.rs](https://docs.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.4", default-features = false }
+blob-beam = { version = "0.5", default-features = false }
 ```
 
 `default-features = false` leaves out clap and color-eyre.
@@ -15,9 +15,15 @@ blob-beam = { version = "0.4", default-features = false }
 |---|---|---|
 | `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
 | `http2` | off | `--http2` / `TransportConfig::http2`, through reqwest's `http2` |
+| `mmap` | off | `digest::blake3_file` (and a download's read-back BLAKE3 check) through a memory map, through blake3's `mmap` |
 
 `http2` is opt-in because turning on reqwest's `http2` unifies into every crate of a downstream
 workspace, whose HTTPS clients would then negotiate h2 through ALPN.
+
+`mmap` is opt-in because a memory map of a large file can push a host into swap when several
+are hashed at once, and a file truncated under a map raises `SIGBUS`. Without it, a file's
+BLAKE3 is read in 4 MiB chunks on up to 32 threads (at most 128 MiB of buffers per file),
+which reads from disk as fast as a map; from page cache a map hashes about twice as fast.
 
 ## Downloads
 
@@ -111,6 +117,31 @@ type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` 
 after a lost reply can delete an object another writer put there meanwhile). `Uploader::list_uploads` and
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
 `StateDir::journaled_uploads` names the ones a local journal will resume.
+
+`Uploader::list_objects(&bucket, prefix, limit)` lists the objects whose keys start with
+`prefix` as `s3proto::BucketObject`s (key, size, and the ETag and last-modified time when the
+store gives them), following `ListObjectsV2` continuation tokens to the end or until `limit`
+objects are in, and asking each page for no more than the limit still needs. The prefix is any
+string, so `runs/r1/` lists a directory and `runs/r1/a.bin.part-` lists the keys that continue
+it. Pages are retried like other requests; a `403` or `404` fails at once with a `StatusError`
+in the report. A page that is cut off, lists a key outside the prefix, or repeats an earlier
+continuation token fails the listing instead of ending it early or looping.
+
+```rust,no_run
+use std::num::NonZeroUsize;
+
+use blob_beam::upload::{S3BucketTarget, Uploader};
+
+# async fn example(uploader: &Uploader, bucket: &S3BucketTarget) -> eyre::Result<()> {
+let parts = uploader
+    .list_objects(bucket, "runs/r1/model.bin.part-", NonZeroUsize::new(10_000))
+    .await?;
+for object in &parts {
+    println!("{} {}", object.key, object.size);
+}
+# Ok(())
+# }
+```
 
 `Uploader::head` and `Fetcher::fetch_bytes` (a small object read into memory) answer `404` and
 `403` as `ObjectReply::Missing` and `ObjectReply::Forbidden`, each with a `StatusError`, and
@@ -230,10 +261,10 @@ plan.growing.push(GrowingJob {
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE`; `ObjectReply` and `StatusError` |
 | `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`, `Uploader::list_uploads`/`abort_upload` |
+| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
-| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts` and `ListMultipartUploads` reply parsers, `S3Timestamp` |
+| `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts`, `ListMultipartUploads` and `ListObjectsV2` (`BucketObject`, `ListObjectsPage`) reply parsers, `S3Timestamp` |
 | `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
 | `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
 | `bulk` | `run_bulk`: many files under one connection budget, then part joins |

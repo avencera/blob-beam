@@ -1380,7 +1380,8 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// `ListObjectsV2` of the bucket at `path`: objects whose key starts with `prefix`, sorted by
-/// key, paginated by `list_objects_page` with `continuation-token`
+/// key, paginated with `continuation-token` by `max-keys` or `list_objects_page`, whichever is
+/// smaller
 fn list_objects_v2(state: &S3State, path: &str, query: &HashMap<String, String>) -> Reply {
     let bucket = path.trim_matches('/');
     let prefix = query.get("prefix").map_or("", String::as_str);
@@ -1409,7 +1410,12 @@ fn list_objects_v2(state: &S3State, path: &str, query: &HashMap<String, String>)
         .and_then(|index| index.parse().ok())
         .unwrap_or(0)
         .min(listed.len());
-    let max = state.list_objects_page.max(1);
+    let max = query
+        .get("max-keys")
+        .and_then(|max| max.parse::<usize>().ok())
+        .unwrap_or(1000)
+        .min(state.list_objects_page)
+        .max(1);
     let rest = &listed[start..];
     let page = &rest[..rest.len().min(max)];
     let truncated = rest.len() > page.len();

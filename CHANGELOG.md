@@ -6,7 +6,22 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
+
+- An opt-in `mmap` feature (off by default) that hashes a whole file for its BLAKE3 through a
+  memory map, about twice as fast from page cache, for hosts where mapping large files is
+  safe.
+- `Uploader::list_objects(&bucket, prefix, limit)`: a signed, retried `ListObjectsV2` listing
+  of the keys that start with any prefix (`runs/r1/` or `runs/r1/a.bin.part-`), as
+  `s3proto::BucketObject`s with key, size, and the ETag and last-modified time when listed.
+  It follows continuation tokens to the end or until `limit` objects are in, asking each page
+  for no more than the limit still needs. A `403` or `404` fails at once with a `StatusError`
+  in the report; a cut-off page, a key outside the prefix, or a repeated continuation token
+  fails the listing.
+- `s3proto::parse_list_objects` and `ListObjectsPage`, the strict `ListObjectsV2` page parser
+  that `sync::list_objects` and `Uploader::list_objects` share.
 
 - A rotating DNS pool, opt-in with `--dns-pool` or `TransportConfig::dns =
   DnsMode::Pool(..)`: each host's distinct addresses from several lookups accumulate in a
@@ -23,8 +38,26 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Changed
 
-- Breaking, so the next release is 0.5.0: `TransportConfig` has two new fields, `dns` and
-  `max_connection_age`; a struct literal needs them or `..TransportConfig::default()`.
+- Breaking: `TransportConfig` has two new fields, `dns` and `max_connection_age`; a struct
+  literal needs them or `..TransportConfig::default()`.
+- BLAKE3 file hashing (`digest::blake3_file`, and the read-back check of a download that
+  cannot use its chunk hashes) no longer memory-maps the file by default. It reads 4 MiB
+  chunks positionally on up to 32 threads and hashes each on every core, as uploads hash
+  ahead, so it holds at most 128 MiB of buffers per file however large, and a file truncated
+  mid-hash is a read error rather than a `SIGBUS`. blake3 is built without its `mmap`
+  feature unless blob-beam's opt-in `mmap` feature asks. On a 4 GiB file (24 cores, NVMe)
+  this reads from disk as fast as a mapped hash (1.3 s against 1.2 to 1.4 s) and hashes from
+  page cache at about half its speed (0.45 s against about 0.21 s).
+- `bulk::check_layout`, and so every `manifest`, `sync` and `pull-stage` run, compares names
+  without regard to case: two names that differ only in case, or a file whose directory
+  matches another file in another case (`Dir` and `dir/x`), are refused on every host, since
+  on a case-insensitive file system (macOS's APFS by default) they are the same file.
+- Breaking: `S3Endpoint::list_url` takes the prefix as any `&str` (not only an `S3Prefix`)
+  and an optional `max-keys`.
+- Breaking: `sync::parse_list_page` and `sync::ListPage` are replaced by
+  `s3proto::parse_list_objects` and `s3proto::ListObjectsPage`. A listed object must now have
+  a `Size`, and a `sync` listing that names a key outside its prefix fails while listing.
+- `put-tree --skip-existing size` lists through `Uploader::list_objects`.
 
 ## [0.4.1] - 2026-12-02
 
@@ -211,7 +244,8 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/avencera/blob-beam/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/avencera/blob-beam/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/avencera/blob-beam/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/avencera/blob-beam/compare/v0.2.0...v0.3.0

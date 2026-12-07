@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -336,12 +337,15 @@ impl S3Endpoint {
         exact_url(&format!("{origin}{path}/{}", encode_path(key.as_str())))
     }
 
-    /// The `ListObjectsV2` URL for one page
+    /// The `ListObjectsV2` URL for one page of keys that start with `prefix` (any string, not
+    /// only a directory-style [`S3Prefix`]), after continuation `token`, asking for at most
+    /// `max_keys` keys (S3 lists at most 1,000 a page however many are asked for)
     pub fn list_url(
         &self,
         bucket: &BucketName,
-        prefix: &S3Prefix,
+        prefix: &str,
         token: Option<&str>,
+        max_keys: Option<NonZeroU16>,
     ) -> Result<RedactedUrl> {
         let (origin, path) = self.bucket_base(bucket);
         let path = if path.is_empty() {
@@ -349,7 +353,7 @@ impl S3Endpoint {
         } else {
             path
         };
-        // already in SigV4 canonical order: continuation-token, list-type, prefix
+        // already in SigV4 canonical order: continuation-token, list-type, max-keys, prefix
         let mut query = Vec::new();
         if let Some(token) = token {
             query.push(format!(
@@ -358,10 +362,10 @@ impl S3Endpoint {
             ));
         }
         query.push("list-type=2".to_string());
-        query.push(format!(
-            "prefix={}",
-            encode_query_component(prefix.as_str())
-        ));
+        if let Some(max_keys) = max_keys {
+            query.push(format!("max-keys={max_keys}"));
+        }
+        query.push(format!("prefix={}", encode_query_component(prefix)));
         exact_url(&format!("{origin}{path}?{}", query.join("&")))
     }
 }
@@ -642,7 +646,7 @@ mod tests {
         let bucket: BucketName = "pmc-oa-opendata".parse().unwrap();
         let prefix = S3Prefix::directory("oa_comm/xml").unwrap();
         assert_eq!(
-            aws.list_url(&bucket, &prefix, Some("tok/=+"))
+            aws.list_url(&bucket, prefix.as_str(), Some("tok/=+"), None)
                 .unwrap()
                 .expose()
                 .as_str(),
@@ -652,11 +656,25 @@ mod tests {
             S3Endpoint::new(Some("http://127.0.0.1:9000"), "us-east-1", Addressing::Auto).unwrap();
         assert_eq!(
             minio
-                .list_url(&bucket, &S3Prefix::default(), None)
+                .list_url(&bucket, "", None, None)
                 .unwrap()
                 .expose()
                 .as_str(),
             "http://127.0.0.1:9000/pmc-oa-opendata?list-type=2&prefix="
+        );
+        // any key prefix, not only a directory, with a page size
+        assert_eq!(
+            minio
+                .list_url(
+                    &bucket,
+                    "run 1/a.bin.part-",
+                    Some("t"),
+                    NonZeroU16::new(250)
+                )
+                .unwrap()
+                .expose()
+                .as_str(),
+            "http://127.0.0.1:9000/pmc-oa-opendata?continuation-token=t&list-type=2&max-keys=250&prefix=run%201%2Fa.bin.part-"
         );
     }
 

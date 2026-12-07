@@ -6,6 +6,7 @@
 //! works, and then an error. Error documents keep only `Code` and `RequestId`, and only in a
 //! safe character set: the rest of an error body can quote the string to sign
 
+use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::str::FromStr;
@@ -641,6 +642,157 @@ pub fn parse_list_multipart_uploads(body: &[u8]) -> Result<S3Reply<ListUploadsPa
     })
 }
 
+/// One object as `ListObjectsV2` lists it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketObject {
+    /// The key, exactly as listed (it may begin or end with whitespace)
+    pub key: String,
+    /// The size in bytes
+    pub size: u64,
+    /// The object's ETag, when the listing gives a non-empty one
+    pub etag: Option<ETag>,
+    /// When the object was last written, on the store's clock, when the listing gives it
+    pub last_modified: Option<S3Timestamp>,
+}
+
+/// One `ListObjectsV2` page
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListObjectsPage {
+    /// The objects on this page, in the store's order
+    pub objects: Vec<BucketObject>,
+    /// The `continuation-token` of the next page, when the listing is truncated
+    pub next_token: Option<String>,
+}
+
+/// Parses a `ListBucketResult` page strictly: the root must close, `IsTruncated` must be `true`
+/// or `false`, a truncated page needs a non-empty `NextContinuationToken`, and every object
+/// needs a `Key` and a `Size`, so a cut-off body never passes for the last page
+/// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html>)
+pub fn parse_list_objects(body: &[u8]) -> Result<S3Reply<ListObjectsPage>> {
+    parse_reply(body, "ListBucketResult", |root| {
+        let objects = root
+            .children_named("Contents")
+            .map(|object| {
+                Ok(BucketObject {
+                    key: object.required_exact("Key")?.to_string(),
+                    size: parse_decimal(object.required("Size")?)
+                        .ok_or_else(|| eyre!("bad object Size"))?,
+                    etag: object
+                        .optional("ETag")?
+                        .filter(|etag| !etag.is_empty())
+                        .map(str::parse)
+                        .transpose()?,
+                    last_modified: object
+                        .optional("LastModified")?
+                        .map(str::parse)
+                        .transpose()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let truncated = match root.required("IsTruncated")? {
+            "true" => true,
+            "false" => false,
+            other => bail!("bad IsTruncated {other:?} in ListObjectsV2"),
+        };
+        let next_token = if truncated {
+            let token = root
+                .optional_exact("NextContinuationToken")?
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| {
+                    eyre!("ListObjectsV2 is truncated but has no NextContinuationToken")
+                })?;
+            Some(token.to_string())
+        } else {
+            None
+        };
+        Ok(ListObjectsPage {
+            objects,
+            next_token,
+        })
+    })
+}
+
+/// A `ListObjectsV2` listing of one prefix, walked page by page: which page to ask for next,
+/// and a check of each page against the listing so far
+///
+/// A page whose keys fall outside the prefix is refused, and so is a continuation token seen
+/// before, so a confused or looping store ends the listing with an error instead of running
+/// forever
+#[derive(Debug)]
+pub(crate) struct ListObjectsCursor {
+    prefix: String,
+    next: NextListPage,
+    seen_tokens: HashSet<String>,
+}
+
+/// The page a [`ListObjectsCursor`] asks for next
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NextListPage {
+    /// The first page, which has no continuation token
+    First,
+    /// The page after this continuation token
+    After(String),
+    /// None: the last page was listed
+    Finished,
+}
+
+impl NextListPage {
+    /// The `continuation-token` of this page, `None` for the first page or once finished
+    pub(crate) fn token(&self) -> Option<&str> {
+        match self {
+            Self::After(token) => Some(token),
+            Self::First | Self::Finished => None,
+        }
+    }
+}
+
+impl ListObjectsCursor {
+    /// A listing of every key that starts with `prefix`
+    pub(crate) fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+            next: NextListPage::First,
+            seen_tokens: HashSet::new(),
+        }
+    }
+
+    /// The page to request next
+    pub(crate) fn next(&self) -> &NextListPage {
+        &self.next
+    }
+
+    /// Takes the reply body of the page [`ListObjectsCursor::next`] named: its objects, after
+    /// moving on to the page that follows it
+    pub(crate) fn advance(&mut self, body: &[u8]) -> Result<Vec<BucketObject>> {
+        if self.next == NextListPage::Finished {
+            bail!("ListObjectsV2 listing already finished");
+        }
+        let page = match parse_list_objects(body)? {
+            S3Reply::Success(page) => page,
+            S3Reply::Error(error) => bail!("ListObjectsV2 failed: {error}"),
+        };
+        if let Some(object) = page
+            .objects
+            .iter()
+            .find(|object| !object.key.starts_with(&self.prefix))
+        {
+            bail!(
+                "ListObjectsV2 of prefix {:?} listed key {:?} outside it",
+                self.prefix,
+                object.key
+            );
+        }
+        self.next = match page.next_token {
+            None => NextListPage::Finished,
+            Some(token) if !self.seen_tokens.insert(token.clone()) => {
+                bail!("ListObjectsV2 repeated an earlier continuation token, so it would never end")
+            }
+            Some(token) => NextListPage::After(token),
+        };
+        Ok(page.objects)
+    }
+}
+
 /// A part as listed in a `CompleteMultipartUpload` request
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletePart {
@@ -1131,6 +1283,149 @@ mod tests {
             parse_list_multipart_uploads(denied).unwrap(),
             S3Reply::Error(_)
         ));
+    }
+
+    #[test]
+    fn list_objects_pages_parse_strictly() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult {NS}><Name>b</Name><Prefix>p/</Prefix>
+<KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>
+<Contents><Key>p/a&amp;b.txt</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified><ETag>&quot;x&quot;</ETag><Size>12</Size></Contents>
+<Contents><Key>p/dir/ </Key><ETag></ETag><Size>0</Size></Contents>
+<NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken></ListBucketResult>"#
+        );
+        let S3Reply::Success(page) = parse_list_objects(xml.as_bytes()).unwrap() else {
+            panic!("expected a page");
+        };
+        assert_eq!(
+            page.objects,
+            vec![
+                BucketObject {
+                    key: "p/a&b.txt".into(),
+                    size: 12,
+                    etag: Some("\"x\"".parse().unwrap()),
+                    last_modified: Some("2025-01-01T00:00:00.000Z".parse().unwrap()),
+                },
+                // the key keeps its whitespace, and an empty ETag is none
+                BucketObject {
+                    key: "p/dir/ ".into(),
+                    size: 0,
+                    etag: None,
+                    last_modified: None,
+                },
+            ]
+        );
+        assert_eq!(
+            page.next_token.as_deref(),
+            Some("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=")
+        );
+
+        let last = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key><Size>3</Size></Contents></ListBucketResult>";
+        let S3Reply::Success(page) = parse_list_objects(last.as_bytes()).unwrap() else {
+            panic!("expected a page");
+        };
+        assert_eq!(page.objects.len(), 1);
+        assert_eq!(page.next_token, None);
+        let denied = b"<Error><Code>AccessDenied</Code></Error>";
+        assert!(matches!(
+            parse_list_objects(denied).unwrap(),
+            S3Reply::Error(_)
+        ));
+
+        for body in [
+            // a body cut off mid-listing must not pass for the last page
+            last[..last.len() - "</ListBucketResult>".len()].to_string(),
+            // a listing must say whether it is truncated, as true or false
+            "<ListBucketResult><Contents><Key>k</Key><Size>3</Size></Contents></ListBucketResult>"
+                .to_string(),
+            "<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>".to_string(),
+            // a truncated page needs a token
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>".to_string(),
+            "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken/></ListBucketResult>"
+                .to_string(),
+            // every object needs a key and a size
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key></Contents></ListBucketResult>"
+                .to_string(),
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Size>1</Size></Contents></ListBucketResult>"
+                .to_string(),
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key><Size>-1</Size></Contents></ListBucketResult>"
+                .to_string(),
+            // a second document after the first
+            format!("{last}{last}"),
+            "<ListAllMyBucketsResult/>".to_string(),
+        ] {
+            assert!(parse_list_objects(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_list_objects_cursor_walks_pages_and_refuses_loops() {
+        let page = |keys: &[&str], token: Option<&str>| {
+            let contents: String = keys
+                .iter()
+                .map(|key| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>"))
+                .collect();
+            let tail = match token {
+                Some(token) => format!(
+                    "<IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>"
+                ),
+                None => "<IsTruncated>false</IsTruncated>".to_string(),
+            };
+            format!("<ListBucketResult>{contents}{tail}</ListBucketResult>")
+        };
+        let keys = |objects: Vec<BucketObject>| -> Vec<String> {
+            objects.into_iter().map(|object| object.key).collect()
+        };
+
+        let mut cursor = ListObjectsCursor::new("run/a.part-");
+        assert_eq!(*cursor.next(), NextListPage::First);
+        assert_eq!(cursor.next().token(), None);
+        let first = cursor
+            .advance(page(&["run/a.part-1", "run/a.part-2"], Some("t1")).as_bytes())
+            .unwrap();
+        assert_eq!(keys(first), ["run/a.part-1", "run/a.part-2"]);
+        assert_eq!(cursor.next().token(), Some("t1"));
+        // an empty truncated page moves on too
+        assert!(
+            cursor
+                .advance(page(&[], Some("t2")).as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        let last = cursor
+            .advance(page(&["run/a.part-3"], None).as_bytes())
+            .unwrap();
+        assert_eq!(keys(last), ["run/a.part-3"]);
+        assert_eq!(*cursor.next(), NextListPage::Finished);
+        assert!(cursor.advance(page(&[], None).as_bytes()).is_err());
+
+        // a repeated token would loop forever
+        let mut cursor = ListObjectsCursor::new("");
+        cursor.advance(page(&["a"], Some("t1")).as_bytes()).unwrap();
+        cursor.advance(page(&["b"], Some("t2")).as_bytes()).unwrap();
+        let error = cursor
+            .advance(page(&["c"], Some("t1")).as_bytes())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("continuation token"),
+            "{error:#}"
+        );
+
+        // a key outside the prefix means the store answered another listing
+        let mut cursor = ListObjectsCursor::new("run/a.part-");
+        let error = cursor
+            .advance(page(&["run/b.part-1"], None).as_bytes())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("outside"), "{error:#}");
+
+        // an error document fails the page
+        let mut cursor = ListObjectsCursor::new("");
+        assert!(
+            cursor
+                .advance(b"<Error><Code>NoSuchBucket</Code></Error>")
+                .is_err()
+        );
     }
 
     #[test]
