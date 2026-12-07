@@ -1309,22 +1309,17 @@ impl Cli {
                 )?;
                 let existing: HashMap<String, u64> = match tree.skip_existing {
                     Some(SkipExisting::Size) => {
-                        let fetch_config = FetchConfig {
-                            retry: uploader.config().retry,
-                            ..FetchConfig::default()
+                        let bucket = S3BucketTarget {
+                            endpoint: resolver.s3_endpoint.clone(),
+                            bucket: prefix.bucket.clone(),
+                            auth: resolver.s3_auth.clone(),
                         };
-                        let fetcher = Fetcher::with_transport(
-                            uploader.transport().clone(),
-                            fetch_config,
-                            crate::engine::silent(),
-                        );
-                        let listed =
-                            list_objects(&fetcher, &resolver, prefix, &SyncFilter::default())
-                                .await?;
-                        listed
+                        uploader
+                            .list_objects(&bucket, prefix.prefix.as_str(), None)
+                            .await?
                             .into_iter()
                             .filter(|object| !object.key.ends_with('/'))
-                            .filter_map(|object| Some((object.key, object.size?)))
+                            .map(|object| (object.key, object.size))
                             .collect()
                     }
                     Some(SkipExisting::Checksum) | None => HashMap::new(),

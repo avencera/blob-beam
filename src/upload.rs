@@ -152,7 +152,7 @@ use crate::transport::{
 };
 use crate::types::{Blake3Hex, RedactedUrl};
 
-mod digest;
+pub(crate) mod digest;
 mod file;
 mod growing;
 mod journal;

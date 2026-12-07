@@ -7,6 +7,7 @@ mod crc64;
 mod dns_pool;
 mod download;
 mod growing;
+mod list_objects;
 mod manifest;
 mod mock_s3;
 mod object_reply;

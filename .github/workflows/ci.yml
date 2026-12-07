@@ -51,3 +51,8 @@ jobs:
         run: |
           cargo tree --locked --no-default-features -e normal,build --prefix none > dependencies.txt
           if grep -E '^(clap|color-eyre) ' dependencies.txt; then exit 1; fi
+          # no hash may map a file into memory unless the opt-in mmap feature asks (just lib-deps)
+          for flags in "" "--no-default-features" "--features http2"; do
+            cargo tree --locked $flags -e features -i blake3 --prefix none > blake3-features.txt
+            if grep -F 'blake3 feature "mmap"' blake3-features.txt; then exit 1; fi
+          done

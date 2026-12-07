@@ -1,5 +1,6 @@
-//! File hashing: sequential SHA-256 and multi-threaded BLAKE3 (mmap + rayon), and the BLAKE3
-//! tree of an object hashed in parts
+//! File hashing: sequential SHA-256, multi-threaded BLAKE3 through bounded positional reads
+//! (memory-mapped only with the opt-in `mmap` feature), and the BLAKE3 tree of an object
+//! hashed in parts
 //!
 //! # Hashing in parts
 //!
@@ -16,8 +17,9 @@
 //! neither reads the file again for its BLAKE3
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use blake3::Hasher;
@@ -53,7 +55,7 @@ pub fn digest_file_like(
 
 /// The SHA-256 of a file, read sequentially in 4 MiB blocks
 pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
-    let mut file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
+    let (mut file, _) = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; HASH_BUFFER];
     loop {
@@ -67,21 +69,85 @@ pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
     Ok(Sha256Hex::from_bytes(hasher.finalize().into()))
 }
 
-/// The BLAKE3 of a file, memory-mapped and hashed on every core
+/// The BLAKE3 of a file, hashed on every core
 ///
-/// An empty file is hashed directly, since mapping zero bytes fails
+/// By default the file is never memory-mapped: 4 MiB chunks are read positionally on up to 32
+/// threads at once, each hashed on the thread that read it, so hashing holds at most 128 MiB
+/// of buffers however large the file is, a file truncated mid-hash is a read error rather than
+/// a `SIGBUS`, and it never waits on rayon's pool (it may run inside a rayon task). From disk
+/// this reads as fast as a mapped hash; from page cache a mapped hash is about 1.5 times as
+/// fast, which the opt-in `mmap` feature trades for mapping the whole file
 pub fn blake3_file(path: &Path) -> Result<Blake3Hex> {
-    let len = std::fs::metadata(path)
-        .wrap_err_with(|| format!("reading {}", path.display()))?
-        .len();
+    #[cfg(feature = "mmap")]
+    {
+        blake3_file_mapped(path)
+    }
+    #[cfg(not(feature = "mmap"))]
+    {
+        blake3_file_read(path)
+    }
+}
+
+/// [`blake3_file`] through positional reads of bounded buffers
+#[cfg(any(not(feature = "mmap"), test))]
+fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
+    use std::os::unix::fs::FileExt;
+
+    use eyre::eyre;
+
+    use crate::upload::LocalRange;
+    use crate::upload::digest::{ChunkedHash, HashRange};
+
+    let (file, len) = open_regular(path)?;
+    let whole = HashRange {
+        range: LocalRange { offset: 0, len },
+        crc: false,
+    };
+    let digests = ChunkedHash::FILE
+        .hash_ranges(
+            &[whole],
+            |buf, at| {
+                file.read_exact_at(buf, at)
+                    .wrap_err_with(|| format!("reading {}", path.display()))
+            },
+            || false,
+        )?
+        .ok_or_else(|| eyre!("hashing {} stopped", path.display()))?;
+    Ok(digests[0].blake3)
+}
+
+/// [`blake3_file`] through a memory map of the whole file; an empty file is hashed directly,
+/// since mapping zero bytes fails
+#[cfg(feature = "mmap")]
+fn blake3_file_mapped(path: &Path) -> Result<Blake3Hex> {
+    // blake3 opens the path again to map it; this open only refuses what is not a regular file
+    let (_, len) = open_regular(path)?;
     if len == 0 {
         return Ok(Blake3Hex::digest(b""));
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = Hasher::new();
     hasher
         .update_mmap_rayon(path)
         .wrap_err_with(|| format!("hashing {}", path.display()))?;
     Ok(Blake3Hex::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Opens `path` for hashing with its length, refusing anything but a regular file
+fn open_regular(path: &Path) -> Result<(File, u64)> {
+    // non-blocking, so a FIFO with no writer reaches the regular-file check instead of
+    // hanging the open; the flag changes nothing for reads of a regular file
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .wrap_err_with(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .wrap_err_with(|| format!("reading the metadata of {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    Ok((file, meta.len()))
 }
 
 /// Inputs below this hash faster on one thread than through rayon's fork-join
@@ -330,15 +396,95 @@ mod tests {
     #[test]
     fn hashes_files_including_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        std::fs::write(&empty, b"").unwrap();
-        assert_eq!(blake3_file(&empty).unwrap(), Blake3Hex::digest(b""));
-        assert_eq!(sha256_file(&empty).unwrap(), Sha256Hex::digest(b""));
+        // empty, below one BLAKE3 chunk, below the rayon cutoff, exactly one 4 MiB read, one
+        // byte either side of it, and several reads with a ragged tail
+        let buffer = HASH_BUFFER;
+        for len in [
+            0,
+            1,
+            1000,
+            RAYON_MIN - 1,
+            RAYON_MIN,
+            buffer - 1,
+            buffer,
+            buffer + 1,
+            3 * buffer + 12_345,
+        ] {
+            let data = bytes(len);
+            let path = dir.path().join(format!("file-{len}"));
+            std::fs::write(&path, &data).unwrap();
+            assert_eq!(
+                blake3_file(&path).unwrap(),
+                Blake3Hex::digest(&data),
+                "BLAKE3 of {len} bytes"
+            );
+            // the read path, whichever one blake3_file takes in this build
+            assert_eq!(
+                blake3_file_read(&path).unwrap(),
+                Blake3Hex::digest(&data),
+                "BLAKE3 of {len} bytes read positionally"
+            );
+            assert_eq!(
+                sha256_file(&path).unwrap(),
+                Sha256Hex::digest(&data),
+                "SHA-256 of {len} bytes"
+            );
+        }
+        assert!(blake3_file(&dir.path().join("missing")).is_err());
+    }
 
-        let data: Vec<u8> = (0..(5u32 << 20)).map(|index| (index % 251) as u8).collect();
-        let big = dir.path().join("big");
-        std::fs::write(&big, &data).unwrap();
-        assert_eq!(blake3_file(&big).unwrap(), Blake3Hex::digest(&data));
-        assert_eq!(sha256_file(&big).unwrap(), Sha256Hex::digest(&data));
+    #[test]
+    fn hashing_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        // no writer ever opens the FIFO, so a blocking open would never return
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let errors = [
+                blake3_file(&fifo).unwrap_err(),
+                blake3_file_read(&fifo).unwrap_err(),
+                sha256_file(&fifo).map(|_| ()).unwrap_err(),
+            ];
+            let _ = sender.send(errors.map(|error| format!("{error:#}")));
+        });
+        let errors = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("hashing a FIFO blocked");
+        for error in errors {
+            assert!(error.contains("is not a regular file"), "{error}");
+        }
+    }
+
+    #[test]
+    fn hashing_files_from_every_rayon_worker_finishes() {
+        // every worker of rayon's global pool hashes a multi-chunk file at once; were the
+        // chunks hashed through that pool, each worker would block on readers waiting for it
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes(2 * HASH_BUFFER + 12_345);
+        let path = dir.path().join("f");
+        std::fs::write(&path, &data).unwrap();
+        let expected = Blake3Hex::digest(&data);
+        let (done, finished) = std::sync::mpsc::channel();
+        let workers = rayon_core::current_num_threads();
+        std::thread::spawn(move || {
+            rayon_core::scope(|scope| {
+                for _ in 0..workers {
+                    let (path, done) = (&path, done.clone());
+                    scope.spawn(move |_| done.send(blake3_file_read(path).unwrap()).unwrap());
+                }
+            });
+        });
+        for _ in 0..workers {
+            let hash = finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("hashing from inside rayon deadlocked");
+            assert_eq!(hash, expected);
+        }
     }
 }
