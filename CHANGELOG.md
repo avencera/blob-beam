@@ -11,15 +11,15 @@ All notable changes to blob-beam are listed here. The format follows
 ### Added
 
 - An opt-in `mmap` feature (off by default) that hashes a whole file for its BLAKE3 through a
-  memory map, about twice as fast from page cache, for hosts where mapping large files is
+  memory map, about 1.5 times as fast from page cache, for hosts where mapping large files is
   safe.
 - `Uploader::list_objects(&bucket, prefix, limit)`: a signed, retried `ListObjectsV2` listing
   of the keys that start with any prefix (`runs/r1/` or `runs/r1/a.bin.part-`), as
   `s3proto::BucketObject`s with key, size, and the ETag and last-modified time when listed.
   It follows continuation tokens to the end or until `limit` objects are in, asking each page
   for no more than the limit still needs. A `403` or `404` fails at once with a `StatusError`
-  in the report; a cut-off page, a key outside the prefix, or a repeated continuation token
-  fails the listing.
+  in the report; a cut-off page, an empty key, keys encoded without being asked for, a key
+  outside the prefix, or a repeated continuation token fails the listing.
 - `s3proto::parse_list_objects` and `ListObjectsPage`, the strict `ListObjectsV2` page parser
   that `sync::list_objects` and `Uploader::list_objects` share.
 
@@ -42,12 +42,13 @@ All notable changes to blob-beam are listed here. The format follows
   literal needs them or `..TransportConfig::default()`.
 - BLAKE3 file hashing (`digest::blake3_file`, and the read-back check of a download that
   cannot use its chunk hashes) no longer memory-maps the file by default. It reads 4 MiB
-  chunks positionally on up to 32 threads and hashes each on every core, as uploads hash
-  ahead, so it holds at most 128 MiB of buffers per file however large, and a file truncated
-  mid-hash is a read error rather than a `SIGBUS`. blake3 is built without its `mmap`
-  feature unless blob-beam's opt-in `mmap` feature asks. On a 4 GiB file (24 cores, NVMe)
-  this reads from disk as fast as a mapped hash (1.3 s against 1.2 to 1.4 s) and hashes from
-  page cache at about half its speed (0.45 s against about 0.21 s).
+  chunks positionally on up to 32 threads, each hashed on the thread that read it, so it holds
+  at most 128 MiB of buffers per file however large, a file truncated mid-hash is a read error
+  rather than a `SIGBUS`, and it never waits on rayon's pool, so it is safe to call from
+  inside a rayon task. blake3 is built without its `mmap` feature unless blob-beam's opt-in
+  `mmap` feature asks. On a 4 GiB file (24 cores, NVMe) it reads from disk as fast as a
+  mapped hash (0.87 s against 0.96 s for `b3sum`) and hashes from page cache at about two
+  thirds of its speed (0.23 s against 0.15 s).
 - `bulk::check_layout`, and so every `manifest`, `sync` and `pull-stage` run, compares names
   without regard to case: two names that differ only in case, or a file whose directory
   matches another file in another case (`Dir` and `dir/x`), are refused on every host, since

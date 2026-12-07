@@ -71,10 +71,11 @@ pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
 /// The BLAKE3 of a file, hashed on every core
 ///
 /// By default the file is never memory-mapped: 4 MiB chunks are read positionally on up to 32
-/// threads at once and each is hashed through rayon (as uploads hash ahead), so hashing holds at most 128 MiB of buffers however large the file is, and a file
-/// truncated mid-hash is a read error rather than a `SIGBUS`. From disk this reads as fast as
-/// a mapped hash; from page cache a mapped hash is about twice as fast, which the opt-in
-/// `mmap` feature trades for mapping the whole file
+/// threads at once, each hashed on the thread that read it, so hashing holds at most 128 MiB
+/// of buffers however large the file is, a file truncated mid-hash is a read error rather than
+/// a `SIGBUS`, and it never waits on rayon's pool (it may run inside a rayon task). From disk
+/// this reads as fast as a mapped hash; from page cache a mapped hash is about 1.5 times as
+/// fast, which the opt-in `mmap` feature trades for mapping the whole file
 pub fn blake3_file(path: &Path) -> Result<Blake3Hex> {
     #[cfg(feature = "mmap")]
     {
@@ -105,7 +106,7 @@ fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
         range: LocalRange { offset: 0, len },
         crc: false,
     };
-    let digests = ChunkedHash::UPLOAD
+    let digests = ChunkedHash::FILE
         .hash_ranges(
             &[whole],
             |buf, at| {
@@ -416,5 +417,32 @@ mod tests {
             );
         }
         assert!(blake3_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn hashing_files_from_every_rayon_worker_finishes() {
+        // every worker of rayon's global pool hashes a multi-chunk file at once; were the
+        // chunks hashed through that pool, each worker would block on readers waiting for it
+        let dir = tempfile::tempdir().unwrap();
+        let data = bytes(2 * HASH_BUFFER + 12_345);
+        let path = dir.path().join("f");
+        std::fs::write(&path, &data).unwrap();
+        let expected = Blake3Hex::digest(&data);
+        let (done, finished) = std::sync::mpsc::channel();
+        let workers = rayon_core::current_num_threads();
+        std::thread::spawn(move || {
+            rayon_core::scope(|scope| {
+                for _ in 0..workers {
+                    let (path, done) = (&path, done.clone());
+                    scope.spawn(move |_| done.send(blake3_file_read(path).unwrap()).unwrap());
+                }
+            });
+        });
+        for _ in 0..workers {
+            let hash = finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("hashing from inside rayon deadlocked");
+            assert_eq!(hash, expected);
+        }
     }
 }

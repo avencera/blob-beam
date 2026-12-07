@@ -291,8 +291,8 @@ impl Blake3Hex {
 pub enum ExpectedDigest {
     /// SHA-256, hashed sequentially
     Sha256(Sha256Hex),
-    /// BLAKE3, read in bounded chunks on several threads (memory-mapped only with the `mmap`
-    /// feature) and hashed on every core through rayon
+    /// BLAKE3, read and hashed in bounded chunks on several threads (memory-mapped only with
+    /// the `mmap` feature)
     Blake3(Blake3Hex),
 }
 

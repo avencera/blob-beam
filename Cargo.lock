@@ -152,6 +152,7 @@ dependencies = [
  "percent-encoding",
  "quick-xml",
  "rand 0.9.5",
+ "rayon-core",
  "reqwest",
  "ring",
  "serde",

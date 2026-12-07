@@ -30,8 +30,8 @@ cli = ["dep:clap", "dep:color-eyre"]
 # HTTP/2 is opt-in at build time: turning on reqwest's `http2` here would otherwise unify into every
 # downstream workspace crate's reqwest and make their HTTPS clients negotiate h2 through ALPN
 http2 = ["reqwest/http2"]
-# hashes a whole file for its BLAKE3 through a memory map, about twice as fast from page cache
-# as the default bounded positional reads; off by default, since mapping several large files at
+# hashes a whole file for its BLAKE3 through a memory map, about 1.5 times as fast from page
+# cache as the default bounded positional reads; off by default, since mapping several large files at
 # once can push a host into swap and a file truncated under a map raises SIGBUS
 mmap = ["blake3/mmap"]
 
@@ -76,6 +76,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 url = "2"
 
 [dev-dependencies]
+# saturates blake3's rayon pool in the BLAKE3 file-hash deadlock test
+rayon-core = "1.13"
 tempfile = "3"
 # paused time for the DNS pool's refresh and timeout tests
 tokio = { version = "1", features = ["test-util"] }

@@ -666,15 +666,25 @@ pub struct ListObjectsPage {
 
 /// Parses a `ListBucketResult` page strictly: the root must close, `IsTruncated` must be `true`
 /// or `false`, a truncated page needs a non-empty `NextContinuationToken`, and every object
-/// needs a `Key` and a `Size`, so a cut-off body never passes for the last page
+/// needs a non-empty `Key` and a `Size`, so a cut-off body never passes for the last page
 /// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html>)
+///
+/// Keys are taken as sent, so a page that says they are encoded (`EncodingType`, which is only
+/// sent when the request asks for it) is refused rather than read as other keys
 pub fn parse_list_objects(body: &[u8]) -> Result<S3Reply<ListObjectsPage>> {
     parse_reply(body, "ListBucketResult", |root| {
+        if let Some(encoding) = root.optional("EncodingType")? {
+            bail!("ListObjectsV2 sent keys in encoding {encoding:?}, which was not asked for");
+        }
         let objects = root
             .children_named("Contents")
             .map(|object| {
+                let key = object.required_exact("Key")?;
+                if key.is_empty() {
+                    bail!("ListObjectsV2 lists an object with an empty Key");
+                }
                 Ok(BucketObject {
-                    key: object.required_exact("Key")?.to_string(),
+                    key: key.to_string(),
                     size: parse_decimal(object.required("Size")?)
                         .ok_or_else(|| eyre!("bad object Size"))?,
                     etag: object
@@ -966,14 +976,7 @@ impl Element {
     /// The trimmed text of child `name`: `None` when absent, an error when repeated, so a
     /// duplicate never passes for a missing field
     fn optional<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>> {
-        let mut matches = self.children_named(name);
-        let Some(first) = matches.next() else {
-            return Ok(None);
-        };
-        if matches.next().is_some() {
-            bail!("<{}> has more than one <{name}>", self.name);
-        }
-        Ok(Some(first.text.trim()))
+        Ok(self.optional_exact(name)?.map(str::trim))
     }
 
     fn required<'a>(&'a self, name: &'a str) -> Result<&'a str> {
@@ -982,7 +985,8 @@ impl Element {
     }
 
     /// The text of child `name` exactly as sent, for object keys, which may begin or end with
-    /// whitespace
+    /// whitespace; a field with elements inside is an error, since its text alone would drop
+    /// them
     fn optional_exact<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>> {
         let mut matches = self.children_named(name);
         let Some(first) = matches.next() else {
@@ -990,6 +994,9 @@ impl Element {
         };
         if matches.next().is_some() {
             bail!("<{}> has more than one <{name}>", self.name);
+        }
+        if let Some(inner) = first.children.first() {
+            bail!("<{name}> has an element <{}> inside", inner.name);
         }
         Ok(Some(&first.text))
     }
@@ -1350,6 +1357,16 @@ mod tests {
             "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Size>1</Size></Contents></ListBucketResult>"
                 .to_string(),
             "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key><Size>-1</Size></Contents></ListBucketResult>"
+                .to_string(),
+            // an empty key, or elements inside a text field, would name another object
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key/><Size>1</Size></Contents></ListBucketResult>"
+                .to_string(),
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/fi<x/>le</Key><Size>1</Size></Contents></ListBucketResult>"
+                .to_string(),
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k</Key><Size>1<x/></Size></Contents></ListBucketResult>"
+                .to_string(),
+            // keys encoded without being asked for would read as other keys
+            "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>test_file%283%29.png</Key><Size>1</Size></Contents></ListBucketResult>"
                 .to_string(),
             // a second document after the first
             format!("{last}{last}"),

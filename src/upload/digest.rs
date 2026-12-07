@@ -73,6 +73,20 @@ impl ContentDigest {
 pub(crate) struct ChunkedHash {
     chunk: u64,
     readers: NonZeroUsize,
+    hashing: ChunkHashing,
+}
+
+/// Where each chunk read is hashed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkHashing {
+    /// Spread across rayon's global pool from the reader; the caller must not be a rayon
+    /// worker, since it blocks on readers that wait for that pool
+    Rayon,
+    /// On the reader thread that read it, so the readers are the parallelism and hashing never
+    /// waits on rayon's pool (safe to call from inside a rayon task); only file hashing uses
+    /// it, which the `mmap` feature replaces
+    #[cfg(any(not(feature = "mmap"), test))]
+    OnReader,
 }
 
 /// A byte range [`ChunkedHash::hash_ranges`] hashes, and whether it also takes the range's
@@ -126,6 +140,18 @@ impl ChunkedHash {
     pub(crate) const UPLOAD: Self = Self {
         chunk: 4 << 20,
         readers: NonZeroUsize::new(32).expect("non-zero"),
+        hashing: ChunkHashing::Rayon,
+    };
+
+    /// 4 MiB chunks on 32 readers, each hashing its own chunks: a library call such as
+    /// [`crate::digest::blake3_file`] may run on a rayon worker, where blocking on readers that
+    /// wait for the same pool could deadlock. From disk it reads as fast as a memory map; from
+    /// page cache the 32 readers hash on every core
+    #[cfg(any(not(feature = "mmap"), test))]
+    pub(crate) const FILE: Self = Self {
+        chunk: 4 << 20,
+        readers: NonZeroUsize::new(32).expect("non-zero"),
+        hashing: ChunkHashing::OnReader,
     };
 
     /// The BLAKE3 of each range of one input, in order, with the CRC-64/NVME of each range that
@@ -167,7 +193,12 @@ impl ChunkedHash {
                 }
                 for target in &chunk.targets {
                     let bytes = &bytes[..target.len];
-                    let hash = trees[target.range].hash_part_rayon(target.part, bytes);
+                    let tree = &trees[target.range];
+                    let hash = match self.hashing {
+                        ChunkHashing::Rayon => tree.hash_part_rayon(target.part, bytes),
+                        #[cfg(any(not(feature = "mmap"), test))]
+                        ChunkHashing::OnReader => tree.hash_part(target.part, bytes),
+                    };
                     let crc = ranges[target.range].crc.then(|| Crc64Nvme::of(bytes));
                     hashes.push((target.range, target.part, (hash, crc)));
                 }
@@ -298,6 +329,7 @@ mod tests {
         ChunkedHash {
             chunk,
             readers: NonZeroUsize::new(readers).unwrap(),
+            hashing: ChunkHashing::Rayon,
         }
     }
 

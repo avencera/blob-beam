@@ -22,8 +22,9 @@ workspace, whose HTTPS clients would then negotiate h2 through ALPN.
 
 `mmap` is opt-in because a memory map of a large file can push a host into swap when several
 are hashed at once, and a file truncated under a map raises `SIGBUS`. Without it, a file's
-BLAKE3 is read in 4 MiB chunks on up to 32 threads (at most 128 MiB of buffers per file),
-which reads from disk as fast as a map; from page cache a map hashes about twice as fast.
+BLAKE3 is read in 4 MiB chunks on up to 32 threads, each hashing what it read (at most
+128 MiB of buffers per file, and safe inside a rayon task), which reads from disk as fast as a
+map; from page cache a map hashes about 1.5 times as fast.
 
 ## Downloads
 
