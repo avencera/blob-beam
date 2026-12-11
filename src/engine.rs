@@ -15,7 +15,7 @@
 //! read back when a chunk is not one of those subtrees (a joined file whose part, other than
 //! the last, is not a whole number of chunks)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -38,15 +38,17 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::cache::drop_page_cache;
+use crate::checksum::Crc32c;
 use crate::client::{Response, status_error};
 use crate::digest::{HASH_BUFFER, PartHash, PartTree, digest_file_like};
+use crate::gcs::{GcsSnapshot, http::check_range};
 use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
-use crate::state::{ResumeState, SourceRecord, Validator};
+use crate::state::{ResumeState, SourceRecord, SourceVersion, Validator};
 use crate::transport::{LaneCap, ObjectReply, RequestSlot, Transport, TransportConfig};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
-use crate::writer::{ChunkWriter, PartFile, Sink};
+use crate::writer::{ChunkHasher, ChunkWriter, PartFile, Sink};
 
 /// The smallest chunk the auto-scaler picks for a medium file
 pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
@@ -236,7 +238,7 @@ pub fn silent() -> EventSink {
 pub enum Verification {
     /// Hash it and require this digest
     Digest(ExpectedDigest),
-    /// No content hash (byte counts, ranges and validators are still enforced)
+    /// No user digest (GCS CRC32C, lengths and version checks still apply)
     None,
 }
 
@@ -368,7 +370,7 @@ impl PartPaths {
 pub(crate) struct RemoteMeta {
     total: u64,
     accepts_ranges: bool,
-    validator: Validator,
+    version: SourceVersion<GcsSnapshot>,
 }
 
 impl RemoteMeta {
@@ -377,7 +379,11 @@ impl RemoteMeta {
     /// requests, so without either the file comes from one whole-body GET
     fn ranges_are_safe(&self, verification: &Verification) -> bool {
         self.accepts_ranges
-            && (verification.digest().is_some() || self.validator.strong_etag().is_some())
+            && (verification.digest().is_some()
+                || match &self.version {
+                    SourceVersion::Http(v) => v.strong_etag().is_some(),
+                    SourceVersion::Gcs(_) => true,
+                })
     }
 
     /// The object's size
@@ -490,6 +496,31 @@ struct Segment {
     offset: u64,
 }
 
+impl Segment {
+    fn record(&self) -> SourceRecord {
+        let url = self.object.url();
+        match &self.meta.version {
+            SourceVersion::Http(v) => SourceRecord::new(url, self.meta.total, v.clone()),
+            SourceVersion::Gcs(snapshot) => SourceRecord::gcs(url, snapshot),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChunkDigest {
+    hash: Option<PartHash>,
+    crc: Option<Crc32c>,
+}
+
+impl ChunkDigest {
+    fn finish(tree: Option<PartTree>, hasher: ChunkHasher) -> Self {
+        Self {
+            hash: tree.zip(hasher.blake3).map(|(tree, h)| tree.close(&h)),
+            crc: hasher.crc,
+        }
+    }
+}
+
 /// What [`Fetcher::download_ranges`] did
 struct RangeOutcome {
     chunks_total: u64,
@@ -549,7 +580,7 @@ impl Fetcher {
         self.inner.bytes_total.load(Ordering::Relaxed)
     }
 
-    fn emit(&self, event: FetchEvent) {
+    pub(crate) fn emit(&self, event: FetchEvent) {
         (self.inner.events)(&event);
     }
 
@@ -592,7 +623,7 @@ impl Fetcher {
         limit: usize,
     ) -> Result<ObjectReply<Bytes>> {
         let headers = HeaderMap::new();
-        self.with_retries(&object.url, None, || {
+        self.with_retries(object.url(), None, || {
             self.inner.transport.get_bytes(object, &headers, limit)
         })
         .await
@@ -600,15 +631,20 @@ impl Fetcher {
 
     /// Probes `object`, holding each request's slot under `lane` as well as the budget
     async fn probe(&self, object: &RemoteObject, lane: Option<&Arc<LaneCap>>) -> Result<Probe> {
-        self.with_retries(&object.url, None, || self.probe_once(object, lane))
+        self.with_retries(object.url(), None, || self.probe_once(object, lane))
             .await
     }
 
     /// The size a probe of `object` finds, if it finds one; a failed probe is `None`, and the
     /// download that follows reports why
-    pub(crate) async fn probe_size(&self, object: &RemoteObject) -> Option<u64> {
+    pub(crate) async fn probe_size(&self, object: &mut RemoteObject) -> Option<u64> {
         match self.probe(object, None).await {
-            Ok(Probe::Known(meta)) => Some(meta.total),
+            Ok(Probe::Known(meta)) => {
+                if let SourceVersion::Gcs(snapshot) = meta.version {
+                    object.bind_snapshot(snapshot);
+                }
+                Some(meta.total)
+            }
             Ok(Probe::Streaming { total, .. }) => total,
             Err(_) => None,
         }
@@ -644,6 +680,26 @@ impl Fetcher {
             .request_slot(lane)
             .await
             .map_err(AttemptError::Fatal)?;
+        if let Some((identity, selection)) = object.gcs() {
+            let gcs = self.inner.transport.gcs(object.auth()).await?;
+            let head = gcs
+                .send(
+                    Method::HEAD,
+                    object,
+                    HeaderMap::new(),
+                    selection.generation(),
+                )
+                .await?;
+            if head.status() != StatusCode::OK {
+                return Err(status_error(client, head, "GCS HEAD").await);
+            }
+            let snapshot = gcs.snapshot(identity, selection, &head).await?;
+            return Ok(Probe::Known(RemoteMeta {
+                total: snapshot.stored_size(),
+                accepts_ranges: true,
+                version: SourceVersion::Gcs(snapshot),
+            }));
+        }
         let head = client.send(Method::HEAD, object, &HeaderMap::new()).await?;
         match head.status() {
             status if status.is_success() => {
@@ -659,7 +715,7 @@ impl Fetcher {
                     return Ok(Probe::Known(RemoteMeta {
                         total,
                         accepts_ranges,
-                        validator: validator_of(&head),
+                        version: SourceVersion::Http(validator_of(&head)),
                     }));
                 }
             }
@@ -691,14 +747,14 @@ impl Fetcher {
                 Ok(Probe::Known(RemoteMeta {
                     total,
                     accepts_ranges: true,
-                    validator: validator_of(&response),
+                    version: SourceVersion::Http(validator_of(&response)),
                 }))
             }
             StatusCode::RANGE_NOT_SATISFIABLE => match parse_content_range(&response)? {
                 ContentRange::Unsatisfied { total: 0 } => Ok(Probe::Known(RemoteMeta {
                     total: 0,
                     accepts_ranges: true,
-                    validator: validator_of(&response),
+                    version: SourceVersion::Http(validator_of(&response)),
                 })),
                 other => Err(AttemptError::fatal(eyre!(
                     "{} refused bytes=0-0 with Content-Range {other:?}",
@@ -734,7 +790,7 @@ impl Fetcher {
         create_parent(&job.dest).await?;
         let stats = Arc::new(RunStats::default());
         let present = |size: u64| DownloadReport {
-            source: job.object.url.clone(),
+            source: job.object.url().clone(),
             dest: job.dest.clone(),
             outcome: DownloadOutcome::AlreadyPresent,
             size,
@@ -748,7 +804,7 @@ impl Fetcher {
             sources: 1,
         };
 
-        // an existing destination only ever got there after a full download and check
+        // the same local length cannot prove which GCS generation is on disk
         let existing_len = match (job.force, tokio::fs::metadata(&job.dest).await) {
             (false, Ok(meta)) if meta.is_file() => Some(meta.len()),
             _ => None,
@@ -761,6 +817,7 @@ impl Fetcher {
                         return Ok(present(len));
                     }
                 }
+                (Verification::None, _) if job.object.gcs().is_some() => {}
                 (Verification::None, Some(size)) if size == len => return Ok(present(len)),
                 (Verification::None, Some(_)) => {}
                 (Verification::None, None) => compare_remote_size = Some(len),
@@ -782,7 +839,7 @@ impl Fetcher {
         {
             bail!(
                 "{} is {remote} bytes but {expected} were expected",
-                job.object.url
+                job.object.url()
             );
         }
         if let (Some(local), Some(remote)) = (compare_remote_size, remote_total)
@@ -840,21 +897,21 @@ impl Fetcher {
         {
             bail!(
                 "{} delivered {size} bytes but {expected} were expected",
-                job.object.url
+                job.object.url()
             );
         }
 
         let write_mode = part.written_mode();
         self.finalize(
             &paths,
-            &job.object.url,
+            job.object.url(),
             &job.verification,
             outcome.digest,
             part,
         )
         .await?;
         Ok(DownloadReport {
-            source: job.object.url.clone(),
+            source: job.object.url().clone(),
             dest: job.dest.clone(),
             outcome: DownloadOutcome::Downloaded,
             size,
@@ -884,7 +941,7 @@ impl Fetcher {
             .first()
             .ok_or_else(|| eyre!("{} has no parts", job.dest.display()))?
             .object
-            .url
+            .url()
             .clone();
         let paths = PartPaths::for_dest(&job.dest);
         create_parent(&job.dest).await?;
@@ -1033,11 +1090,11 @@ impl Fetcher {
         // a stream is never resumed, so no state may outlive it
         remove_if_exists(&PartPaths::for_dest(&job.dest).state)?;
         let client = self.inner.transport.client();
-        self.with_retries(&job.object.url, Some(stats), || {
+        self.with_retries(job.object.url(), Some(stats), || {
             let first = first.take();
             async move {
-                let (mut response, _slot) = match first {
-                    Some(pair) => pair,
+                let (mut response, _slot, snapshot) = match first {
+                    Some((response, slot)) => (response, slot, None),
                     None => {
                         let slot = self
                             .inner
@@ -1045,16 +1102,21 @@ impl Fetcher {
                             .request_slot(lane)
                             .await
                             .map_err(AttemptError::Fatal)?;
-                        let response = client
-                            .send(Method::GET, &job.object, &HeaderMap::new())
+                        let (response, snapshot) = self
+                            .inner
+                            .transport
+                            .whole(&job.object, &HeaderMap::new())
                             .await?;
                         if response.status() != StatusCode::OK {
                             return Err(status_error(client, response, "GET").await);
                         }
-                        (response, slot)
+                        (response, slot, snapshot)
                     }
                 };
-                let length = header_u64(&response, CONTENT_LENGTH.as_str());
+                let length = snapshot
+                    .as_ref()
+                    .map(GcsSnapshot::stored_size)
+                    .or_else(|| header_u64(&response, CONTENT_LENGTH.as_str()));
                 if let (Some(length), Some(total)) = (length, total)
                     && length != total
                 {
@@ -1071,7 +1133,7 @@ impl Fetcher {
                     0,
                     self.inner.config.write_buffer.get(),
                     Sink::Buffered,
-                    None,
+                    ChunkHasher::new(None, snapshot.is_some()),
                 );
                 let streamed: Result<(), AttemptError> = async {
                     while let Some(data) = client.next_chunk(&mut response).await? {
@@ -1092,7 +1154,7 @@ impl Fetcher {
                 let received = writer.next_offset();
                 let landed = writer.finish().await;
                 streamed?;
-                landed?;
+                let hashes = landed?;
                 if let Some(expected) = expected
                     && received != expected
                 {
@@ -1100,6 +1162,11 @@ impl Fetcher {
                         "{} ended after {received} of {expected} bytes",
                         response.url
                     )));
+                }
+                if let Some(snapshot) = snapshot
+                    && hashes.crc != Some(snapshot.crc32c())
+                {
+                    return Err(AttemptError::fatal(eyre!("GCS CRC32C mismatch")));
                 }
                 part.set_len(received)?;
                 part.sync().await?;
@@ -1126,7 +1193,7 @@ impl Fetcher {
             ));
         }
         for (saved, segment) in state.sources.iter().zip(segments) {
-            if saved.source_fingerprint != segment.object.url.fingerprint() {
+            if saved.source_fingerprint != segment.object.url().fingerprint() {
                 return Some(format!(
                     "the partial download came from another source, {}",
                     saved.source
@@ -1138,8 +1205,14 @@ impl Fetcher {
                     segment.meta.total, saved.size
                 ));
             }
-            if !segment.meta.validator.same_version(&saved.validator) {
-                return Some("the remote ETag/Last-Modified changed".to_string());
+            match (&segment.meta.version, &saved.version) {
+                (SourceVersion::Http(current), SourceVersion::Http(old))
+                    if current.same_version(old) => {}
+                (SourceVersion::Gcs(_), SourceVersion::Gcs(_)) => {}
+                (SourceVersion::Http(_), _) => {
+                    return Some("the remote ETag/Last-Modified changed".to_string());
+                }
+                _ => return Some("the partial download has no GCS generation".into()),
             }
         }
         None
@@ -1154,13 +1227,13 @@ impl Fetcher {
         &self,
         paths: &PartPaths,
         plan: &ChunkPlan,
-        tree: PartTree,
-        state: &ResumeState,
+        tree: Option<PartTree>,
+        state: &mut ResumeState,
         flags: &mut [bool],
         hashes: &mut [Option<PartHash>],
     ) -> Result<u64> {
         let finished: Vec<u64> = (0..plan.count())
-            .filter(|index| flags[*index as usize])
+            .filter(|index| flags[*index as usize] && (tree.is_some() || plan.chunk(*index).gcs))
             .collect();
         if finished.is_empty() {
             return Ok(0);
@@ -1173,14 +1246,28 @@ impl Fetcher {
         })
         .await??;
         let mut changed = 0;
-        for (index, hash) in on_disk {
+        for (index, digest) in on_disk {
             let slot = index as usize;
-            match state.chunk_hashes.get(&index) {
-                Some(saved) if *saved != hash => {
-                    flags[slot] = false;
-                    changed += 1;
+            let hash_changed = digest.hash.is_some_and(|hash| {
+                state
+                    .chunk_hashes
+                    .get(&index)
+                    .is_some_and(|saved| *saved != hash)
+            });
+            let crc_changed = digest.crc.is_some_and(|crc| {
+                state
+                    .chunk_crc32c
+                    .get(&index)
+                    .is_some_and(|saved| *saved != crc)
+            });
+            if hash_changed || crc_changed {
+                flags[slot] = false;
+                changed += 1;
+            } else {
+                hashes[slot] = digest.hash;
+                if let Some(crc) = digest.crc {
+                    state.chunk_crc32c.insert(index, crc);
                 }
-                _ => hashes[slot] = Some(hash),
             }
         }
         Ok(changed)
@@ -1196,7 +1283,7 @@ impl Fetcher {
         lane: Option<&Arc<LaneCap>>,
         stats: &Arc<RunStats>,
     ) -> Result<RangeOutcome> {
-        let source = segments[0].object.url.clone();
+        let source = segments[0].object.url().clone();
         // segment offsets were checked when the segments were laid out
         let total = segments
             .last()
@@ -1243,16 +1330,7 @@ impl Fetcher {
                 let plan = ChunkPlan::new(&segments, fresh_chunk)
                     .map_err(|reason| eyre!("{source} cannot be downloaded in chunks: {reason}"))?;
                 let state = ResumeState::new(
-                    segments
-                        .iter()
-                        .map(|segment| {
-                            SourceRecord::new(
-                                &segment.object.url,
-                                segment.meta.total,
-                                segment.meta.validator.clone(),
-                            )
-                        })
-                        .collect(),
+                    segments.iter().map(Segment::record).collect(),
                     plan.chunk_size,
                 );
                 let count = plan.count() as usize;
@@ -1266,9 +1344,23 @@ impl Fetcher {
             _ => None,
         };
         let mut hashes: Vec<Option<PartHash>> = vec![None; flags.len()];
-        if let Some(tree) = tree {
+        let has_gcs = segments
+            .iter()
+            .any(|s| matches!(s.meta.version, SourceVersion::Gcs(_)));
+        if has_gcs {
+            let current: Vec<_> = segments.iter().map(Segment::record).collect();
+            for (index, chunk) in plan.chunks.iter().enumerate() {
+                if chunk.gcs
+                    && state.sources[chunk.segment].version != current[chunk.segment].version
+                {
+                    flags[index] = false;
+                }
+            }
+            state.sources = current;
+        }
+        if tree.is_some() || has_gcs {
             let changed = self
-                .rehash_finished(paths, &plan, tree, &state, &mut flags, &mut hashes)
+                .rehash_finished(paths, &plan, tree, &mut state, &mut flags, &mut hashes)
                 .await?;
             if changed > 0 {
                 self.emit(FetchEvent::Restarting {
@@ -1300,6 +1392,9 @@ impl Fetcher {
             _ => Sink::Buffered,
         };
 
+        state
+            .chunk_crc32c
+            .retain(|index, _| flags.get(*index as usize) == Some(&true));
         state.set_completed(&flags);
         state.set_chunk_hashes(&flags, &hashes);
         {
@@ -1323,6 +1418,7 @@ impl Fetcher {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let checkpointer = tokio::spawn(checkpoint_loop(
             done_rx,
+            plan.clone(),
             part.clone(),
             Checkpoint {
                 state,
@@ -1375,7 +1471,13 @@ impl Fetcher {
         if let Some(err) = first_error {
             return Err(err);
         }
-        let hashes = checkpoint?;
+        let mut checkpoint = checkpoint?;
+        if let Err(invalid) = checkpoint.verify(&plan) {
+            checkpoint.invalidate(&plan, invalid);
+            persist(part, &mut checkpoint, &paths.state).await?;
+            bail!("GCS CRC32C mismatch for source {}", invalid + 1);
+        }
+        let hashes = checkpoint.hashes;
         let digest = match tree {
             Some(tree) => {
                 let hashes = hashes
@@ -1420,6 +1522,7 @@ async fn create_parent(dest: &Path) -> Result<()> {
 /// One chunk: a range of the file inside one segment
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlannedChunk {
+    gcs: bool,
     segment: usize,
     /// The file range
     range: ByteRange,
@@ -1462,6 +1565,7 @@ impl ChunkPlan {
                 // bounded before adding, so a huge saved chunk size cannot overflow
                 let last = start + chunk_size.min(end - start) - 1;
                 chunks.push(PlannedChunk {
+                    gcs: matches!(segment.meta.version, SourceVersion::Gcs(_)),
                     segment: index,
                     range: ByteRange::new(start, last).expect("a non-empty chunk"),
                 });
@@ -1515,7 +1619,7 @@ struct RangeTask {
     plan: ChunkPlan,
     part: Arc<PartFile>,
     queue: Mutex<VecDeque<u64>>,
-    done: mpsc::UnboundedSender<(u64, Option<PartHash>)>,
+    done: mpsc::UnboundedSender<ChunkEvent>,
     stats: Arc<RunStats>,
     sink: Sink,
     /// The file's BLAKE3 tree, when chunks are hashed as they arrive
@@ -1532,16 +1636,16 @@ impl RangeTask {
             };
             let hash = self.download_chunk(index).await?;
             // the checkpointer only goes away once every worker is done
-            let _ = self.done.send((index, hash));
+            let _ = self.done.send(ChunkEvent::Complete(index, hash));
         }
     }
 
-    async fn download_chunk(&self, index: u64) -> Result<Option<PartHash>> {
+    async fn download_chunk(&self, index: u64) -> Result<ChunkDigest> {
         let chunk = self.plan.chunk(index);
         let range = chunk.range;
         let segment = &self.segments[chunk.segment];
         let config = &self.fetcher.inner.config;
-        let hasher = || self.tree.map(|tree| tree.part_hasher(index));
+        let hasher = || ChunkHasher::new(self.tree.map(|tree| tree.part_hasher(index)), chunk.gcs);
         let mut writer = self.part.writer(
             range.start(),
             config.write_buffer.get(),
@@ -1574,6 +1678,9 @@ impl RangeTask {
             match result {
                 Ok(()) => break,
                 Err(AttemptError::Fatal(err)) => {
+                    if chunk.gcs {
+                        let _ = self.done.send(ChunkEvent::Invalid(chunk.segment));
+                    }
                     return Err(err.wrap_err(format!("chunk {index} ({range:?})")));
                 }
                 Err(AttemptError::Transient {
@@ -1600,7 +1707,7 @@ impl RangeTask {
                     self.stats.retries.fetch_add(1, Ordering::Relaxed);
                     let delay = config.retry.delay(retries, retry_after);
                     self.fetcher.emit(FetchEvent::Retrying {
-                        source: segment.object.url.clone(),
+                        source: segment.object.url().clone(),
                         attempt: retries,
                         delay,
                         reason: format!(
@@ -1612,11 +1719,7 @@ impl RangeTask {
                 }
             }
         }
-        let hasher = writer.finish().await?;
-        Ok(match (self.tree, hasher) {
-            (Some(tree), Some(hasher)) => Some(tree.close(&hasher)),
-            _ => None,
-        })
+        Ok(ChunkDigest::finish(self.tree, writer.finish().await?))
     }
 
     /// Fetches the file range `range` of `segment`'s object
@@ -1635,18 +1738,31 @@ impl RangeTask {
             HeaderValue::from_str(&remote.header_value())
                 .map_err(|err| AttemptError::fatal(eyre!("{err}")))?,
         );
-        let validator = &segment.meta.validator;
-        if let Some(etag) = validator.strong_etag()
-            && let Ok(value) = HeaderValue::from_str(etag)
-        {
-            headers.insert(IF_MATCH, value);
-        }
-        let mut response = client.send(Method::GET, &segment.object, &headers).await?;
+        let mut response = match &segment.meta.version {
+            SourceVersion::Http(validator) => {
+                if let Some(etag) = validator.strong_etag()
+                    && let Ok(value) = HeaderValue::from_str(etag)
+                {
+                    headers.insert(IF_MATCH, value);
+                }
+                client.send(Method::GET, &segment.object, &headers).await?
+            }
+            SourceVersion::Gcs(snapshot) => {
+                let gcs = self.fetcher.transport().gcs(segment.object.auth()).await?;
+                gcs.send(
+                    Method::GET,
+                    &segment.object,
+                    headers,
+                    Some(snapshot.generation()),
+                )
+                .await?
+            }
+        };
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {}
             StatusCode::PRECONDITION_FAILED => {
                 return Err(AttemptError::fatal(eyre!(
-                    "{} changed while downloading (If-Match failed); rerun to start over",
+                    "{} changed while downloading (version precondition failed); rerun to start over",
                     response.url
                 )));
             }
@@ -1670,7 +1786,12 @@ impl RangeTask {
                 remote.header_value()
             )));
         }
-        check_validator(validator, &response)?;
+        match &segment.meta.version {
+            SourceVersion::Http(validator) => check_validator(validator, &response)?,
+            SourceVersion::Gcs(snapshot) => {
+                check_range(&response, snapshot, remote.len()).map_err(AttemptError::Fatal)?
+            }
+        }
 
         let mut received = 0u64;
         loop {
@@ -1744,15 +1865,16 @@ const MAX_REHASH_READERS: usize = 8;
 fn hash_chunks_on_disk(
     path: &Path,
     plan: &ChunkPlan,
-    tree: PartTree,
+    tree: Option<PartTree>,
     indices: &[u64],
     drop_cache: bool,
-) -> Result<Vec<(u64, PartHash)>> {
+) -> Result<Vec<(u64, ChunkDigest)>> {
     let file = File::open(path).wrap_err_with(|| format!("opening {}", path.display()))?;
     let block = usize::try_from(plan.chunk_size).map_or(HASH_BUFFER, |size| size.min(HASH_BUFFER));
-    let hash_chunk = |index: u64, buffer: &mut [u8]| -> Result<PartHash> {
+    let hash_chunk = |index: u64, buffer: &mut [u8]| -> Result<ChunkDigest> {
         let range = plan.chunk(index).range;
-        let mut hasher = tree.part_hasher(index);
+        let mut hasher =
+            ChunkHasher::new(tree.map(|t| t.part_hasher(index)), plan.chunk(index).gcs);
         let mut offset = range.start();
         while offset <= range.end() {
             let take = usize::try_from(range.end() - offset + 1)
@@ -1765,7 +1887,7 @@ fn hash_chunks_on_disk(
         if drop_cache {
             drop_page_cache(&file, range.start(), range.len());
         }
-        Ok(tree.close(&hasher))
+        Ok(ChunkDigest::finish(tree, hasher))
     };
     let readers = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
@@ -1800,22 +1922,72 @@ fn hash_chunks_on_disk(
     })
 }
 
+enum ChunkEvent {
+    Complete(u64, ChunkDigest),
+    Invalid(usize),
+}
+
+impl Checkpoint {
+    fn invalidate(&mut self, plan: &ChunkPlan, segment: usize) {
+        for (index, chunk) in plan.chunks.iter().enumerate() {
+            if chunk.segment == segment {
+                self.flags[index] = false;
+                self.state.chunk_crc32c.remove(&(index as u64));
+            }
+        }
+    }
+
+    fn verify(&self, plan: &ChunkPlan) -> Result<(), usize> {
+        let mut crcs = vec![Crc32c::default(); self.state.sources.len()];
+        for (index, chunk) in plan
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, chunk)| chunk.gcs)
+        {
+            let span = self
+                .state
+                .chunk_crc32c
+                .get(&(index as u64))
+                .ok_or(chunk.segment)?;
+            let crc = &mut crcs[chunk.segment];
+            *crc = crc.combine(*span, chunk.range.len());
+        }
+        for (i, source) in self.state.sources.iter().enumerate() {
+            if let SourceVersion::Gcs(record) = &source.version
+                && crcs[i] != record.crc32c
+            {
+                return Err(i);
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn checkpoint_loop(
-    mut done: mpsc::UnboundedReceiver<(u64, Option<PartHash>)>,
+    mut done: mpsc::UnboundedReceiver<ChunkEvent>,
+    plan: ChunkPlan,
     part: Arc<PartFile>,
     mut checkpoint: Checkpoint,
     path: PathBuf,
     interval: Duration,
-) -> Result<Vec<Option<PartHash>>> {
+) -> Result<Checkpoint> {
+    let mut invalid = BTreeSet::new();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut dirty = false;
     loop {
         tokio::select! {
             finished = done.recv() => match finished {
-                Some((index, hash)) => {
+                Some(ChunkEvent::Invalid(segment)) => {
+                    invalid.insert(segment);
+                }
+                Some(ChunkEvent::Complete(index, digest)) => {
                     checkpoint.flags[index as usize] = true;
-                    checkpoint.hashes[index as usize] = hash;
+                    checkpoint.hashes[index as usize] = digest.hash;
+                    if let Some(crc) = digest.crc {
+                        checkpoint.state.chunk_crc32c.insert(index, crc);
+                    }
                     dirty = true;
                 }
                 None => break,
@@ -1828,8 +2000,11 @@ async fn checkpoint_loop(
             }
         }
     }
+    for segment in invalid {
+        checkpoint.invalidate(&plan, segment);
+    }
     persist(&part, &mut checkpoint, &path).await?;
-    Ok(checkpoint.hashes)
+    Ok(checkpoint)
 }
 
 async fn persist(part: &PartFile, checkpoint: &mut Checkpoint, path: &Path) -> Result<()> {
@@ -1886,7 +2061,7 @@ mod tests {
                     meta: RemoteMeta {
                         total,
                         accepts_ranges: true,
-                        validator: Validator::default(),
+                        version: SourceVersion::Http(Validator::default()),
                     },
                     offset,
                 };

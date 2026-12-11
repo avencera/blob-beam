@@ -44,6 +44,7 @@ blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --skip-existing checksum
 
 # download many files
 blob-beam sync s3://bucket/run7/ /data/run7
+blob-beam sync gs://my-bucket/images/ /data/images --suffix .jpg
 blob-beam manifest files.json /data/out
 blob-beam pull-stage "$RUN" /data/run-1
 
@@ -59,12 +60,16 @@ or the GCE/GKE metadata server, with tokens refreshed on demand
 ([details](docs/cli.md#gcs-credentials)). `--json` prints a machine-readable
 report. The [CLI reference](docs/cli.md) has every command and flag.
 
+Use `gs://` with `get`, `sync`, or a mixed `manifest`. Each download checks the stored
+object's generation and CRC32C before it publishes the file. Gzip objects stay compressed.
+Uploads and multipart administration require S3-compatible targets.
+
 ## What it handles
 
 - **Resumes.** Kill a download or a file upload and run it again: finished chunks and parts
   are kept. If the remote object changed in between, the download starts over rather than
-  mixing two versions. (A download resumes only when the server accepts ranges and sends a
-  strong `ETag`, or you pass a digest. Stdin uploads never resume.)
+  mixing two versions. GCS uses generation numbers. Other downloads need range support and
+  a strong `ETag` or a supplied digest. Stdin uploads never resume.
 - **Verifies.** Downloads check SHA-256 or BLAKE3, and the destination appears only once the
   check passes. BLAKE3 is hashed as chunks land, so a fresh download isn't read back. On AWS,
   uploads send CRC-64/NVME for every part and the whole object, and S3 checks it; `--blake3`

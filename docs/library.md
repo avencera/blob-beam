@@ -67,6 +67,41 @@ let transport = Transport::new(TransportConfig {
 let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
 ```
 
+### Cloud Storage reads
+
+Use `SourceResolver::resolve` for the current generation or `resolve_gcs` with
+`GcsSelection::Pinned` for a specific `Generation`. The generation must be a positive
+decimal integer that fits in a signed 64-bit value. A `GcsSnapshot` holds the bucket,
+literal key, generation, stored size, CRC32C, content encoding and custom metadata.
+`Verification::None` still checks GCS integrity. A signed URL passed to
+`RemoteObject::plain` stays an HTTP request.
+
+```rust
+use blob_beam::bulk::{BulkOptions, run_bulk};
+use blob_beam::sync::{PrefixUrl, SyncFilter, list_objects, plan_sync};
+
+let prefix: PrefixUrl = "gs://my-bucket/data/".parse()?;
+let filter = SyncFilter::default();
+let entries = list_objects(&fetcher, &resolver, &prefix, &filter).await?;
+let plan = plan_sync(&resolver, &prefix, entries, &filter)?;
+run_bulk(&fetcher, plan, std::path::Path::new("out"), BulkOptions::default()).await?;
+```
+
+A shared `Transport` reuses the HTTP pool and request budget. Each credential provider
+gets its own GCS client. Clones of that provider share the client across token refreshes.
+Set `TransportConfig::gcs_transport` to `GcsTransportMode::Http` to require HTTP.
+`Auto` also uses HTTP in this build.
+
+#### Migrating callers
+
+- Replace direct reads of `RemoteObject` fields with `url()`, `auth()` and `coding()`.
+  Use `RemoteObject::http` to specify a coding for an HTTP request.
+- Parse sync targets as `PrefixUrl`. Use `ListedObject::key()` and `size()` for listing
+  results. Keys from a file have no size until a probe succeeds.
+- Use `GcsBucketName` and `GcsKey` for `GcsObject`. Use `S3Provider` for an
+  `S3ObjectTarget` override and convert it to `Provider` for part planning.
+- Read `SourceRecord::source_version()` to distinguish HTTP validators from a GCS generation.
+
 ### GCS credentials
 
 `GcsAuth::discover` finds credentials in Google's application default credentials order and
@@ -158,7 +193,8 @@ after a lost reply can delete an object another writer put there meanwhile). `Up
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
 `StateDir::journaled_uploads` names the ones a local journal will resume.
 
-`Uploader::list_objects(&bucket, prefix, limit)` lists the objects whose keys start with
+`Uploader::list_objects(&bucket, prefix, limit)` returns `GcsSnapshot` values for a
+`GcsBucketTarget`. For an `S3BucketTarget` it lists the objects whose keys start with
 `prefix` as `s3proto::BucketObject`s (key, size, and the ETag and last-modified time when the
 store gives them), following `ListObjectsV2` continuation tokens to the end or until `limit`
 objects are in, and asking each page for no more than the limit still needs. The prefix is any
@@ -305,14 +341,15 @@ plan.growing.push(GrowingJob {
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
 | `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver`, `Auth`, `BearerToken` |
+| `gcs` | `GcsBucketTarget`, `GcsObjectTarget`, `GcsPrefixUrl`, `GcsSelection`, `Generation`, `GcsSnapshot` |
 | `gcs_auth` | `GcsAuth::discover` (Google application default credentials), `GcsTokenProvider` (cached, single-flight, refreshed tokens), `CredentialsFile`, `MetadataProbe`/`MetadataServer`, `TokenEndpoint`, `TokenError` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
 | `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts`, `ListMultipartUploads` and `ListObjectsV2` (`BucketObject`, `ListObjectsPage`) reply parsers, `S3Timestamp` |
-| `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
+| `checksum` | `Crc32c` for GCS and `Crc64Nvme` for S3. SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |
 | `cloudfront` | `CloudFrontSigner` for custom-policy signed queries |
 | `bulk` | `run_bulk`: many files under one connection budget, then part joins |
 | `manifest` | `Manifest::load` / `Manifest::plan`: a JSON file list into a `BulkPlan` |
-| `sync` | `list_objects` (ListObjectsV2) or `read_keys_file`, then `plan_sync` |
+| `sync` | `list_objects` (S3 or GCS) or `read_keys_file`, then `plan_sync` |
 | `stage` | `pull_stage`: a sealed `BLAKE3SUMS` + `ASSEMBLE` staging run through CloudFront |
 | `cli` | `run`, `run_as`, `run_from` and `Cli` (feature `cli`) |
 

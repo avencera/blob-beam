@@ -34,16 +34,16 @@ use crate::source::{
     Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, S3Key, SourceResolver,
 };
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
-use crate::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use crate::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
     AbortOutcome, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
     JournaledUpload, MetadataName, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize,
-    PayloadSigning, Provider, S3BucketTarget, S3ObjectTarget, SinglePutMax, StateDir, StreamDigest,
-    StreamPartSize, UploadBudget, UploadConfig, UploadEvent, UploadEventSink, UploadJob,
-    UploadLeftOpen, UploadMethod, UploadOutcome, UploadPlan, UploadReport, UploadSource, Uploader,
-    WriterJob, endpoint_label, walk_tree,
+    PayloadSigning, S3BucketTarget, S3ObjectTarget, S3Provider, SinglePutMax, StateDir,
+    StreamDigest, StreamPartSize, UploadBudget, UploadConfig, UploadEvent, UploadEventSink,
+    UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome, UploadPlan, UploadReport, UploadSource,
+    Uploader, WriterJob, endpoint_label, walk_tree,
 };
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
@@ -91,6 +91,9 @@ struct EngineArgs {
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
     #[arg(long, global = true)]
     http2: bool,
+    /// Cloud Storage transport (auto, http or grpc)
+    #[arg(long, global = true, default_value = "auto")]
+    gcs_transport: crate::gcs::GcsTransportMode,
     /// Spread new connections round-robin across a pool of each host's resolved addresses,
     /// refreshed as answers expire, instead of the system resolver's first answer
     #[arg(long, global = true)]
@@ -271,9 +274,9 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// Download everything under an s3://bucket/prefix (ListObjectsV2 or --keys-file)
+    /// Download an s3:// or gs:// prefix from a listing or --keys-file
     Sync {
-        prefix: S3PrefixUrl,
+        prefix: PrefixUrl,
         out_dir: PathBuf,
         /// Full object keys, one per line, instead of listing
         #[arg(long)]
@@ -382,7 +385,7 @@ struct UploadSharedArgs {
     checksum: Option<ChecksumMode>,
     /// The store behind the endpoint: aws, r2, minio or other [default: from the endpoint host]
     #[arg(long)]
-    provider: Option<Provider>,
+    provider: Option<S3Provider>,
     /// Sign every body's SHA-256 instead of sending UNSIGNED-PAYLOAD, for buckets whose policy
     /// requires it
     #[arg(long)]
@@ -657,8 +660,12 @@ impl S3Args {
         } else {
             Addressing::Auto
         };
-        let s3_endpoint = S3Endpoint::new(endpoint.as_deref(), &region, addressing)?;
-        let s3_auth = if self.no_sign_request {
+        let s3_endpoint = if schemes.s3 {
+            S3Endpoint::new(endpoint.as_deref(), &region, addressing)?
+        } else {
+            S3Endpoint::default()
+        };
+        let s3_auth = if !schemes.s3 || self.no_sign_request {
             S3Auth::Unsigned
         } else {
             match load_credentials(
@@ -722,6 +729,7 @@ impl EngineArgs {
             connections,
             stall_timeout: self.stall_timeout.0,
             http2: self.http2,
+            gcs_transport: self.gcs_transport,
             dns: self.dns_mode()?,
             max_connection_age: self.max_connection_age.map(|age| age.0),
         })
@@ -1251,6 +1259,7 @@ impl Cli {
         let engine = &cli.engine;
         // global flags, so a command that builds no transport must still refuse a bad mix
         engine.dns_mode()?;
+        engine.gcs_transport.supported()?;
         let started = Instant::now();
         match &cli.command {
             Command::Get {
@@ -1287,8 +1296,10 @@ impl Cli {
                 put,
                 s3,
             } => {
-                let ObjectSource::S3(object) = target.parse::<ObjectSource>()? else {
-                    bail!("put needs an s3://bucket/key target");
+                let object = match target.parse::<ObjectSource>()? {
+                    ObjectSource::S3(object) => object,
+                    ObjectSource::Gcs(_) => return Err(crate::gcs::UnsupportedGcsWrite.into()),
+                    ObjectSource::Http(_) => bail!("put needs an s3://bucket/key target"),
                 };
                 let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
                 let mut target = S3ObjectTarget::new(
@@ -1541,7 +1552,14 @@ impl Cli {
                 bulk,
                 s3,
             } => {
-                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
+                let schemes = match prefix {
+                    PrefixUrl::S3(_) => Schemes::S3,
+                    PrefixUrl::Gcs(_) => Schemes {
+                        s3: false,
+                        gcs: true,
+                    },
+                };
+                let resolver = s3.resolver(program, engine.quiet, schemes)?;
                 let fetcher = engine.fetcher(program)?;
                 let filter = SyncFilter {
                     suffix: suffix.clone(),
@@ -1553,11 +1571,7 @@ impl Cli {
                 };
                 let plan = plan_sync(&resolver, prefix, objects, &filter)?;
                 if plan.files.is_empty() {
-                    bail!(
-                        "nothing to download under s3://{}/{}",
-                        prefix.bucket,
-                        prefix.prefix.as_str()
-                    );
+                    bail!("nothing to download under the selected prefix");
                 }
                 let _ticker = Ticker::start(&fetcher, program, engine.quiet);
                 let options = BulkOptions {
@@ -1584,6 +1598,43 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+
+    #[tokio::test]
+    async fn gcs_rejects_writes_and_unsupported_routes_before_io() {
+        for file in ["missing-file", "-"] {
+            let cli = Cli::try_parse_as("bb", ["bb", "put", file, "gs://bucket/key"]).unwrap();
+            let err = cli.execute().await.unwrap_err();
+            assert!(err.is::<crate::gcs::UnsupportedGcsWrite>());
+        }
+        for args in [
+            ["bb", "put-tree", "missing-dir", "gs://bucket/"],
+            ["bb", "uploads", "list", "gs://bucket/"],
+        ] {
+            let err = Cli::try_parse_as("bb", args)
+                .err()
+                .expect("GCS write target");
+            assert!(err.to_string().contains("downloads only"));
+        }
+        let cli = Cli::try_parse_as(
+            "bb",
+            [
+                "bb",
+                "manifest",
+                "missing-file",
+                "out",
+                "--gcs-transport",
+                "grpc",
+            ],
+        )
+        .unwrap();
+        assert!(
+            cli.execute()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("gRPC")
+        );
+    }
 
     #[test]
     fn wrapper_name_shows_in_help_and_version() {

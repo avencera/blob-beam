@@ -261,7 +261,7 @@ impl Binding {
             endpoint: endpoint_label(&job.target.endpoint),
             bucket: job.target.bucket.to_string(),
             key: job.target.key.to_string(),
-            provider: job.target.provider,
+            provider: job.target.provider.into(),
             source: source_digest(job.source.canonical_path()),
             offset: job.source.offset(),
             len: job.source.len(),

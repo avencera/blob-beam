@@ -248,7 +248,7 @@ impl Pipeline {
         let plan = match PartPlan::with_exact_part_size(
             len,
             self.layout.part_size(),
-            session.spec.target.provider,
+            session.spec.target.provider.into(),
         ) {
             Ok(plan) => plan,
             Err(error) => return Err(session.abort_after(&upload, error).await),
@@ -457,7 +457,7 @@ pub(crate) async fn run_growing(
             return Err(session.abort_after(&upload, error).await.wrap_err(context));
         }
     };
-    let plan = match PartPlan::with_exact_part_size(len, part_size, job.target.provider) {
+    let plan = match PartPlan::with_exact_part_size(len, part_size, job.target.provider.into()) {
         Ok(plan) => plan,
         Err(error) => return Err(session.abort_after(&upload, error).await.wrap_err(context)),
     };

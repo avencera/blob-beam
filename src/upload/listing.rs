@@ -8,13 +8,16 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use eyre::{Result, WrapErr, bail, eyre};
 use http::{HeaderMap, StatusCode};
 
-use crate::retry::{AttemptError, GaveUp, retry};
+use crate::gcs::{GcsBucketTarget, GcsSnapshot, listing::GcsCursor};
+use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::s3proto::{
     BucketObject, ListObjectsCursor, NextListPage, S3Reply, S3Timestamp, UploadId,
     parse_list_multipart_uploads,
 };
 use crate::source::{Auth, BucketName, RemoteObject, S3Auth, S3Endpoint, S3Key};
+use crate::transport::Transport;
 use crate::transport::{ObjectReply, WriteBody, WriteMethod, WriteRequest};
+use crate::types::RedactedUrl;
 use crate::upload::target::{ObjectUrls, S3ObjectTarget};
 use crate::upload::{UploadEvent, Uploader};
 
@@ -60,6 +63,165 @@ impl S3BucketTarget {
     }
 }
 
+/// A bucket with its provider-specific credentials
+#[derive(Clone, Debug)]
+pub enum BucketTarget {
+    /// S3-compatible bucket
+    S3(S3BucketTarget),
+    /// Cloud Storage bucket
+    Gcs(GcsBucketTarget),
+}
+
+/// A listed object with its provider's version evidence
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListedEntry {
+    /// S3 object information
+    S3(BucketObject),
+    /// Cloud Storage version and checksum
+    Gcs(GcsSnapshot),
+}
+
+/// A bucket whose type determines the listing result
+pub trait ListBucket {
+    /// The provider's object record
+    type Entry;
+    /// The target for this listing
+    fn target(&self) -> BucketTarget;
+    /// Extracts a provider-specific entry
+    fn entry(record: ListedEntry) -> Result<Self::Entry>;
+}
+
+impl ListBucket for S3BucketTarget {
+    type Entry = BucketObject;
+    fn target(&self) -> BucketTarget {
+        BucketTarget::S3(self.clone())
+    }
+    fn entry(record: ListedEntry) -> Result<Self::Entry> {
+        let ListedEntry::S3(object) = record else {
+            bail!("expected S3 listing")
+        };
+        Ok(object)
+    }
+}
+
+impl ListBucket for GcsBucketTarget {
+    type Entry = GcsSnapshot;
+    fn target(&self) -> BucketTarget {
+        BucketTarget::Gcs(self.clone())
+    }
+    fn entry(record: ListedEntry) -> Result<Self::Entry> {
+        let ListedEntry::Gcs(object) = record else {
+            bail!("expected GCS listing")
+        };
+        Ok(object)
+    }
+}
+
+impl ListBucket for BucketTarget {
+    type Entry = ListedEntry;
+    fn target(&self) -> BucketTarget {
+        self.clone()
+    }
+    fn entry(record: ListedEntry) -> Result<Self::Entry> {
+        Ok(record)
+    }
+}
+
+pub(crate) enum Pages {
+    S3 {
+        bucket: S3BucketTarget,
+        prefix: String,
+        cursor: ListObjectsCursor,
+    },
+    Gcs(GcsCursor),
+}
+
+impl Pages {
+    pub(crate) fn new(bucket: BucketTarget, prefix: &str) -> Self {
+        match bucket {
+            BucketTarget::S3(bucket) => Self::S3 {
+                bucket,
+                prefix: prefix.into(),
+                cursor: ListObjectsCursor::new(prefix),
+            },
+            BucketTarget::Gcs(bucket) => Self::Gcs(GcsCursor::new(bucket, prefix)),
+        }
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+        transport: &Transport,
+        policy: &RetryPolicy,
+        remaining: Option<usize>,
+        mut notify: impl FnMut(&RedactedUrl, RetryNotice),
+    ) -> Result<Option<Vec<ListedEntry>>> {
+        let headers = HeaderMap::new();
+        match self {
+            Self::S3 {
+                bucket,
+                prefix,
+                cursor,
+            } => {
+                if *cursor.next() == NextListPage::Finished {
+                    return Ok(None);
+                }
+                let max_keys = remaining
+                    .filter(|&n| n < LIST_OBJECTS_PAGE)
+                    .and_then(|n| NonZeroU16::new(u16::try_from(n).ok()?));
+                let url = bucket.endpoint.list_url(
+                    &bucket.bucket,
+                    prefix,
+                    cursor.next().token(),
+                    max_keys,
+                )?;
+                let object = RemoteObject::new(url, bucket.read_auth());
+                let body = retry(
+                    policy,
+                    |notice| notify(object.url(), notice),
+                    |_| transport.get_bytes(&object, &headers, LIST_OBJECTS_LIMIT),
+                )
+                .await
+                .map_err(GaveUp::into_report)
+                .and_then(ObjectReply::into_found)
+                .wrap_err_with(|| format!("listing s3://{}/{prefix}", bucket.bucket))?;
+                Ok(Some(
+                    cursor
+                        .advance(&body)?
+                        .into_iter()
+                        .map(ListedEntry::S3)
+                        .collect(),
+                ))
+            }
+            Self::Gcs(cursor) => {
+                if cursor.finished() {
+                    return Ok(None);
+                }
+                let source = RedactedUrl::parse("https://storage.googleapis.com/storage/v1/b/")?;
+                let body = retry(
+                    policy,
+                    |notice| notify(&source, notice),
+                    |_| async {
+                        let object = cursor.request(transport).await?;
+                        transport
+                            .get_bytes(&object, &headers, LIST_OBJECTS_LIMIT)
+                            .await
+                    },
+                )
+                .await
+                .map_err(GaveUp::into_report)?
+                .into_found()?;
+                Ok(Some(
+                    cursor
+                        .advance(&body)?
+                        .into_iter()
+                        .map(ListedEntry::Gcs)
+                        .collect(),
+                ))
+            }
+        }
+    }
+}
+
 /// One open multipart upload
 #[derive(Clone)]
 pub struct MultipartUploadInfo {
@@ -96,66 +258,47 @@ pub enum AbortOutcome {
 }
 
 impl Uploader {
-    /// The objects whose keys start with `prefix`, in the order the store lists them (key
-    /// order on S3), through `ListObjectsV2` pages followed to the end of the listing or until
-    /// `limit` objects are listed
+    /// Lists a key prefix up to the optional object limit, following provider page tokens
     ///
-    /// `prefix` is any string, not only a directory: `staging/run-1/` lists a "directory",
-    /// `staging/run-1/a.bin.part-` lists the keys that continue it, and `""` lists the whole
-    /// bucket. Each page is retried like any other request. A `403` or `404` (say, a missing
-    /// bucket) fails at once with a [`crate::transport::StatusError`] in the report, as does
-    /// any other status that retrying cannot fix; a page that is cut off, lists a key outside
-    /// `prefix`, or repeats an earlier continuation token is an error rather than a short or
-    /// endless listing
-    pub async fn list_objects(
+    /// An S3 bucket returns S3 records and a Cloud Storage bucket returns snapshots
+    pub async fn list_objects<B: ListBucket>(
         &self,
-        bucket: &S3BucketTarget,
+        bucket: &B,
         prefix: &str,
         limit: Option<NonZeroUsize>,
-    ) -> Result<Vec<BucketObject>> {
-        let auth = bucket.read_auth();
-        let headers = HeaderMap::new();
+    ) -> Result<Vec<B::Entry>> {
         let mut objects = Vec::new();
-        let mut cursor = ListObjectsCursor::new(prefix);
-        while *cursor.next() != NextListPage::Finished {
-            let remaining = limit.map(|limit| limit.get() - objects.len());
-            // ask for no more than the limit still needs, so a small limit reads a small page
-            let max_keys = remaining
-                .filter(|&remaining| remaining < LIST_OBJECTS_PAGE)
-                .and_then(|remaining| NonZeroU16::new(u16::try_from(remaining).ok()?));
-            let url = bucket.endpoint.list_url(
-                &bucket.bucket,
-                prefix,
-                cursor.next().token(),
-                max_keys,
-            )?;
-            let object = RemoteObject::new(url, auth.clone());
-            let body = retry(
-                &self.inner.config.retry,
-                |notice| {
-                    self.emit(UploadEvent::Retrying {
-                        target: object.url.clone(),
-                        attempt: notice.attempt,
-                        delay: notice.delay,
-                        reason: format!("ListObjectsV2: {}", notice.reason),
-                    });
-                },
-                |_| {
-                    self.inner
-                        .transport
-                        .get_bytes(&object, &headers, LIST_OBJECTS_LIMIT)
-                },
-            )
-            .await
-            .map_err(GaveUp::into_report)
-            .and_then(ObjectReply::into_found)
-            .wrap_err_with(|| format!("listing s3://{}/{prefix}", bucket.bucket))?;
-            objects.extend(cursor.advance(&body)?);
-            if let Some(limit) = limit
-                && objects.len() >= limit.get()
-            {
-                objects.truncate(limit.get());
+        let target = bucket.target();
+        let operation = match &target {
+            BucketTarget::S3(_) => "ListObjectsV2",
+            BucketTarget::Gcs(_) => "GCS list",
+        };
+        let mut pages = Pages::new(target, prefix);
+        loop {
+            let remaining = limit.map(|n| n.get() - objects.len());
+            if remaining == Some(0) {
                 break;
+            }
+            let Some(page) = pages
+                .next(
+                    self.transport(),
+                    &self.config().retry,
+                    remaining,
+                    |url, notice| {
+                        self.emit(UploadEvent::Retrying {
+                            target: url.clone(),
+                            attempt: notice.attempt,
+                            delay: notice.delay,
+                            reason: format!("{operation}: {}", notice.reason),
+                        });
+                    },
+                )
+                .await?
+            else {
+                break;
+            };
+            for entry in page.into_iter().take(remaining.unwrap_or(usize::MAX)) {
+                objects.push(B::entry(entry)?);
             }
         }
         Ok(objects)
@@ -185,7 +328,7 @@ impl Uploader {
                 &self.inner.config.retry,
                 |notice| {
                     self.emit(UploadEvent::Retrying {
-                        target: object.url.clone(),
+                        target: object.url().clone(),
                         attempt: notice.attempt,
                         delay: notice.delay,
                         reason: format!("ListMultipartUploads: {}", notice.reason),

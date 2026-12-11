@@ -11,7 +11,7 @@ use blob_beam::sigv4::{
     AmzDate, AwsCredentials, CanonicalRequest, S3Signer, Secret, authorization, canonical_query,
 };
 use blob_beam::source::{Addressing, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
-use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use blob_beam::sync::{PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 
 use crate::server::{Logged, Reply, TestServer};
 use crate::support::{CHUNK, DEADLOCK_GUARD, config, data, fetcher, fetcher_on, transport_config};
@@ -90,7 +90,7 @@ async fn sigv4_signed_path_style_requests_verify_on_the_wire() {
     let source: ObjectSource = "s3://bucket/dir/a b+c.bin".parse().unwrap();
     let object = resolver.resolve(&source).unwrap();
     assert_eq!(
-        object.url.to_string(),
+        object.url().to_string(),
         format!("{}/bucket/dir/a%20b%2Bc.bin", server.base())
     );
 
@@ -214,7 +214,7 @@ async fn listing_that_cycles_through_tokens_fails_and_max_files_stops_early() {
     }));
     let (fetcher, _) = fetcher(config());
     let resolver = resolver(&server, false);
-    let target: S3PrefixUrl = "s3://bucket/data/".parse().unwrap();
+    let target: PrefixUrl = "s3://bucket/data/".parse().unwrap();
     let err = tokio::time::timeout(
         DEADLOCK_GUARD,
         list_objects(&fetcher, &resolver, &target, &SyncFilter::default()),
@@ -295,7 +295,7 @@ async fn sync_lists_paginated_prefix_and_downloads_everything() {
     let dir = tempfile::tempdir().unwrap();
     let (fetcher, _) = fetcher(config());
     let resolver = resolver(&server, true);
-    let target: S3PrefixUrl = "s3://bucket/data/".parse().unwrap();
+    let target: PrefixUrl = "s3://bucket/data/".parse().unwrap();
     let listed = list_objects(&fetcher, &resolver, &target, &SyncFilter::default())
         .await
         .unwrap();

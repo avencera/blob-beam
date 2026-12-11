@@ -198,12 +198,12 @@ impl HttpClient {
         target: &RemoteObject,
         headers: &HeaderMap,
     ) -> Result<Response, AttemptError> {
-        let auth = AttemptAuth::for_request(&target.auth).await?;
+        let auth = AttemptAuth::for_request(target.auth()).await?;
         let response = self
             .send_hops(method.clone(), target, headers, &auth)
             .await?;
         if response.status() != StatusCode::UNAUTHORIZED
-            || response.url.origin_key() != target.url.origin_key()
+            || response.url.origin_key() != target.url().origin_key()
         {
             return Ok(response);
         }
@@ -224,13 +224,13 @@ impl HttpClient {
         headers: &HeaderMap,
         auth: &AttemptAuth<'_>,
     ) -> Result<Response, AttemptError> {
-        let origin = target.url.origin_key();
-        let mut url = target.url.clone();
+        let origin = target.url().origin_key();
+        let mut url = target.url().clone();
         let mut method = method;
         for _ in 0..=MAX_REDIRECTS {
             let same_origin = url.origin_key() == origin;
             let mut hop_headers = headers.clone();
-            if target.coding == StoredCoding::AcceptGzip {
+            if target.coding() == StoredCoding::AcceptGzip {
                 hop_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
             }
             if same_origin {
@@ -291,7 +291,7 @@ impl HttpClient {
                     AttemptError::fatal(eyre!("bad redirect Location from {url}: {err}"))
                 })?;
                 let next = RedactedUrl::from_url(next).map_err(AttemptError::Fatal)?;
-                check_redirect(&target.url, auth, &url, &next).map_err(AttemptError::Fatal)?;
+                check_redirect(target.url(), auth, &url, &next).map_err(AttemptError::Fatal)?;
                 url = next;
                 if status == StatusCode::SEE_OTHER && method != Method::HEAD {
                     method = Method::GET;
@@ -305,7 +305,7 @@ impl HttpClient {
         }
         Err(AttemptError::fatal(eyre!(
             "more than {MAX_REDIRECTS} redirects from {}",
-            target.url
+            target.url()
         )))
     }
 

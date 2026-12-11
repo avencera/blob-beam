@@ -171,9 +171,12 @@ pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
 pub use limits::{
     ChecksumMode, MAX_PART_SIZE, MAX_PARTS, MAX_SINGLE_PUT, MIN_PART_SIZE, Overwrite, PartPlan,
-    PartSize, PayloadSigning, Provider, SinglePutMax, UploadBudget,
+    PartSize, PayloadSigning, Provider, S3Provider, SinglePutMax, UploadBudget,
 };
-pub use listing::{AbortOutcome, MultipartUploadInfo, S3BucketTarget};
+pub(crate) use listing::Pages;
+pub use listing::{
+    AbortOutcome, BucketTarget, ListBucket, ListedEntry, MultipartUploadInfo, S3BucketTarget,
+};
 pub use metadata::{
     META_PREFIX, MetadataName, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
 };
@@ -183,7 +186,7 @@ pub use plan::{
     WholeFileDigestMode, WholeFileDigestReport, walk_tree,
 };
 pub use streaming::{StreamDigest, StreamLayout, StreamPartSize, UploadWriter, WriterJob};
-pub use target::{RemoteObjectInfo, S3ObjectTarget};
+pub use target::{ObjectTarget, RemoteObjectInfo, S3ObjectTarget};
 
 use crate::pool::BufferPool;
 use file::PartReads;
@@ -780,13 +783,13 @@ impl Uploader {
             (UploadMethod::Single, len)
         } else {
             let plan = match terms.part_size {
-                Some(size) => PartPlan::with_exact_part_size(len, size, provider)?,
+                Some(size) => PartPlan::with_exact_part_size(len, size, provider.into())?,
                 None => match &job.digest {
                     ContentDigest::None | ContentDigest::Metadata { .. } => {
-                        PartPlan::new(len, config.budget.part_size(), provider)?
+                        PartPlan::new(len, config.budget.part_size(), provider.into())?
                     }
                     ContentDigest::Report => {
-                        PartPlan::power_of_two(len, config.budget.part_size(), provider)?
+                        PartPlan::power_of_two(len, config.budget.part_size(), provider.into())?
                     }
                 },
             };
@@ -846,7 +849,7 @@ impl Uploader {
             job.part_size,
             job.digest,
             config.budget.part_size(),
-            provider,
+            provider.into(),
         )?
         .with_max_parts(max_parts);
         let max_in_flight = self.stream_workers(layout)?;
@@ -883,7 +886,7 @@ impl Uploader {
             StreamPartSize::SizeHint(job.expected_len),
             job.digest,
             config.budget.part_size(),
-            provider,
+            provider.into(),
         )?;
         let workers = self.stream_workers(layout)?;
         Ok(PreparedGrowing {
