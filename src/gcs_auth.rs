@@ -77,6 +77,9 @@ pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// The lifetime assumed when a token response leaves out `expires_in`, Google's usual one
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
 
+/// The longest lifetime believed; a larger `expires_in` would overflow the cache's deadlines
+const MAX_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+
 /// How long a failed proactive refresh waits before the next try while the old token still
 /// works, so every request in that window does not wait on a failing endpoint
 const REFRESH_RETRY: Duration = Duration::from_secs(10);
@@ -914,7 +917,10 @@ fn parse_token(body: &[u8]) -> Result<IssuedToken, &'static str> {
             .map_err(|_| "expires_in is not a whole number of seconds")?,
         Some(_) => return Err("expires_in is not a whole number of seconds"),
     };
-    Ok(IssuedToken { token, lifetime })
+    Ok(IssuedToken {
+        token,
+        lifetime: lifetime.min(MAX_LIFETIME),
+    })
 }
 
 /// OAuth's `error` code (letters, digits, `_`, `-`, `.`) and its `error_description`, unless the
@@ -1369,6 +1375,8 @@ mod tests {
         assert!(parse_token(br#"{"access_token":""}"#).is_err());
         assert!(parse_token(br#"{"access_token":"t","token_type":"mac"}"#).is_err());
         assert!(parse_token(br#"{"access_token":"t","expires_in":-1}"#).is_err());
+        let huge = format!(r#"{{"access_token":"t","expires_in":{}}}"#, u64::MAX);
+        assert_eq!(parse_token(huge.as_bytes()).unwrap().lifetime, MAX_LIFETIME);
         assert!(parse_token(b"not json").is_err());
     }
 
