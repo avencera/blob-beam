@@ -12,6 +12,7 @@ use blob_beam::engine::{DownloadJob, Verification};
 use blob_beam::gcs_auth::{
     BearerAuth, CredentialsFile, GcsTokenProvider, MetadataProbe, MetadataServer, TokenEndpoint,
 };
+use blob_beam::retry::AttemptError;
 use blob_beam::source::{Auth, BearerToken, RemoteObject};
 use blob_beam::transport::{ObjectReply, Transport, WriteBody, WriteMethod, WriteRequest};
 use blob_beam::types::RedactedUrl;
@@ -489,8 +490,37 @@ async fn a_failed_token_replacement_preserves_the_write_response() {
         "<Error><Code>AuthenticationRequired</Code></Error>"
     );
     assert_eq!(response.header("connection"), Some("close"));
+    assert!(matches!(response.into_error("PUT"), AttemptError::Fatal(_)));
     assert_eq!(gcp.requests_to("/upload/obj").len(), 1);
     assert_eq!(gcp.requests_to("/token").len(), 2);
+}
+
+#[tokio::test]
+async fn a_write_401_remains_retryable_after_a_token_endpoint_outage() {
+    let gcp = gcp().await;
+    let provider = service_account(&gcp);
+    provider.token().await.unwrap();
+    gcp.revoke_all();
+    gcp.set(|state| state.token_failures.push((503, "{}".into())));
+    let transport = Transport::new(transport_config()).unwrap();
+    let url = RedactedUrl::parse(&format!("{}/upload/obj", gcp.base())).unwrap();
+    let auth = bearer(provider);
+    let put = || {
+        transport.send_write(WriteRequest::new(
+            WriteMethod::Put,
+            &url,
+            &auth,
+            WriteBody::unsigned(Bytes::from_static(b"hello")),
+        ))
+    };
+    let response = put().await.unwrap();
+    assert_eq!(response.status, 401);
+    assert_eq!(gcp.requests_to("/upload/obj").len(), 1);
+    assert!(
+        matches!(response.into_error("PUT"), AttemptError::Transient { reason, .. } if reason.contains("503"))
+    );
+    assert_eq!(put().await.unwrap().status, 200);
+    assert_eq!(gcp.requests_to("/upload/obj").len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -590,6 +620,36 @@ async fn a_missing_metadata_account_after_expiry_restores_unsigned_downloads() {
     gcp.set(|state| state.metadata_status = 503);
     assert!(probe.provider().await.unwrap_err().is_transient());
     assert_eq!(gcp.requests_to(METADATA_PATH).len(), 6);
+}
+
+#[tokio::test]
+async fn a_refused_metadata_token_can_retry_a_public_read_unsigned() {
+    let gcp = gcp().await;
+    let probe = MetadataProbe::new(MetadataServer::new(&gcp.base()).unwrap());
+    assert!(probe.provider().await.unwrap().is_some());
+    gcp.set(|state| state.metadata_status = 404);
+    let server = TestServer::start().await;
+    server.put("/public/x", "open", None);
+    server.state.lock().unwrap().custom = Some(Arc::new(|request| {
+        request
+            .headers
+            .contains_key("authorization")
+            .then(|| Reply::new(401, "refused"))
+    }));
+    let target = object(
+        &server,
+        "/public/x",
+        Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe.clone())),
+    );
+    let (fetcher, _) = fetcher(config());
+    let reply = fetcher.fetch_bytes(&target, 64).await.unwrap();
+    assert!(matches!(reply, ObjectReply::Found(ref bytes) if bytes == "open"));
+    assert_eq!(
+        authorizations(&server),
+        [Some("Bearer ya29.meta-1".into()), None]
+    );
+    assert!(probe.provider().await.unwrap().is_none());
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 2);
 }
 
 #[tokio::test]

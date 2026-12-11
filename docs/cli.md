@@ -58,7 +58,8 @@ port without credentials, a query or a fragment.
 Service accounts ask for the `devstorage.read_write` scope. Requests share a cached token.
 For refreshable tokens, the next request triggers refresh within 5 minutes of expiry, or
 halfway through the token's lifetime if it lasts less than 10 minutes. If GCS answers `401`
-and a different token is available, the request is sent once more. A second `401` fails it.
+and a different token is available, the request is sent once more. If the metadata server
+confirms the service account is gone, a download retries unsigned. A second `401` fails it.
 Unless `-q` is given, `get` and `manifest` print where the credentials
 came from (`blob-beam: gs:// credentials: service account sa@p.iam.gserviceaccount.com from
 /keys/sa.json (GOOGLE_APPLICATION_CREDENTIALS)`). Keys, tokens and secrets are never printed.

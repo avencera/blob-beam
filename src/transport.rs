@@ -21,6 +21,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{HttpClient, failure, read_status_error, status_error};
 use crate::dns::{DnsMode, HostLookup};
+use crate::gcs_auth::TokenError;
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::s3proto::{S3Error, S3Reply};
 use crate::sigv4::PayloadHash;
@@ -33,8 +34,8 @@ use crate::types::{RedactedUrl, Sha256Hex};
 /// When a status fails a read, [`crate::upload::Uploader::head`],
 /// [`crate::upload::Uploader::delete_object`] or [`WriteResponse::into_error`], the
 /// [`eyre::Report`] carries this, so `report.downcast_ref::<StatusError>()` gives the status
-/// without matching on its text. Redirects, and `408`, `429` and `5xx` once retries run out,
-/// end as text
+/// without matching on its text. Redirects and transient errors (including token replacement
+/// outages) end as text once retries run out
 #[derive(Clone, Debug)]
 pub struct StatusError {
     status: StatusCode,
@@ -699,6 +700,8 @@ pub struct WriteResponse {
     pub body: Bytes,
     /// The URL the request went to, redacted
     pub url: RedactedUrl,
+    /// Why the bearer token could not be replaced after this write returned `401`
+    pub token_error: Option<TokenError>,
 }
 
 impl WriteResponse {
@@ -713,10 +716,17 @@ impl WriteResponse {
     }
 
     /// Classifies an unexpected status like the read path does: `408`, `429` and `5xx` are
-    /// transient (honoring `Retry-After`), anything else is fatal; the message carries only the
+    /// transient (honoring `Retry-After`), as is a `401` with a transient token replacement
+    /// error. Other statuses are fatal. The status message carries only the
     /// S3 error code and safe request ID, since an error `Message` can quote the request's
     /// query (an upload ID) that the redacted URL hides
     pub fn into_error(self, context: &str) -> AttemptError {
+        if self.status == StatusCode::UNAUTHORIZED
+            && let Some(error) = &self.token_error
+            && error.is_transient()
+        {
+            return AttemptError::transient(error.to_string());
+        }
         failure(
             self.status,
             &self.url,

@@ -12,14 +12,15 @@ All notable changes to blob-beam are listed here. The format follows
   (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
   files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
   `application_default_credentials.json`), then the GCE/GKE metadata server on first use.
-  If the server does not answer within 2 s, requests go unsigned. Checks resume after 10 s
+  If the first check gets no answer within 2 s, requests go unsigned. Checks resume after 10 s
   and get less frequent if the server stays unavailable. A missing or unsupported credentials
   file named by the user is an error.
   `get` and `manifest` print where the credentials came from unless `-q` is given.
 - `gcs_auth::GcsTokenProvider`: concurrent requests share a cached token. The next request
   triggers refresh within 5 minutes of expiry, or after half the token's lifetime if it lasts
   less than 10 minutes. After a `401`, a read or write retries once with a different token
-  if one is available.
+  if one is available. A read can also retry unsigned if the metadata server confirms the
+  service account is gone.
 
 ### Changed
 
@@ -27,6 +28,9 @@ All notable changes to blob-beam are listed here. The format follows
   holds a `gcs_auth::BearerAuth`. `BearerToken::new` is now `BearerToken::parse`, which refuses
   a token that cannot be an `Authorization` header value.
 - `--no-sign-request` also sends `gs://` requests unsigned.
+- Breaking: `WriteResponse` has a new `token_error` field. Set it to `None` in struct literals
+  without a token replacement error. The original `401` remains available, and `into_error()`
+  now preserves a temporary token failure for the retry policy.
 
 ## [0.5.0] - 2026-12-07
 

@@ -996,6 +996,15 @@ enum ProbeOutcome {
     Found,
 }
 
+impl ProbeOutcome {
+    fn unsigned(delay: Duration) -> Self {
+        Self::Unsigned {
+            retry_at: Instant::now() + delay,
+            next_delay: (delay * 2).min(MAX_METADATA_PROBE_RETRY),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ProbeMode {
     Discover { delay: Duration },
@@ -1025,15 +1034,16 @@ impl MetadataProbe {
         Ok(self.resolve().await?.map(|(provider, _)| provider))
     }
 
+    fn outcome(&self) -> MutexGuard<'_, ProbeOutcome> {
+        self.inner
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     async fn resolve(&self) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
-        let outcome = || {
-            self.inner
-                .outcome
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
         let (flight, mode) = {
-            let mut state = outcome();
+            let mut state = self.outcome();
             let (flight, mode) = match &*state {
                 ProbeOutcome::Found => (Flight::default(), ProbeMode::Refresh),
                 ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < *retry_at => {
@@ -1063,13 +1073,10 @@ impl MetadataProbe {
                     ProbeMode::Discover { delay } => delay,
                     ProbeMode::Refresh => METADATA_PROBE_RETRY,
                 };
-                let result = self.probe(mode).await;
-                *outcome() = match &result {
+                let result = self.probe(mode, None).await;
+                *self.outcome() = match &result {
                     Ok(Some(_)) => ProbeOutcome::Found,
-                    Ok(None) => ProbeOutcome::Unsigned {
-                        retry_at: Instant::now() + delay,
-                        next_delay: (delay * 2).min(MAX_METADATA_PROBE_RETRY),
-                    },
+                    Ok(None) => ProbeOutcome::unsigned(delay),
                     Err(_) => match mode {
                         ProbeMode::Discover { .. } => ProbeOutcome::Unchecked,
                         ProbeMode::Refresh => ProbeOutcome::Found,
@@ -1081,9 +1088,31 @@ impl MetadataProbe {
             .clone()
     }
 
+    /// Registers a refusal directly with the token cache even during a shared probe
+    pub(crate) async fn replace(
+        &self,
+        refused: &BearerToken,
+    ) -> Result<Option<BearerToken>, TokenError> {
+        if matches!(*self.outcome(), ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < retry_at)
+        {
+            return Ok(None);
+        }
+        match self.probe(ProbeMode::Refresh, Some(refused)).await? {
+            Some((_, token)) => Ok(Some(token)),
+            None => {
+                let mut outcome = self.outcome();
+                if matches!(*outcome, ProbeOutcome::Found) {
+                    *outcome = ProbeOutcome::unsigned(METADATA_PROBE_RETRY);
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn probe(
         &self,
         mode: ProbeMode,
+        refused: Option<&BearerToken>,
     ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
         let server = &self.inner.server;
         let timeout = match mode {
@@ -1101,7 +1130,9 @@ impl MetadataProbe {
             .await?;
         let result = refreshing
             .cache
-            .get(None, || metadata_token(&refreshing.http, server, timeout))
+            .get(refused, || {
+                metadata_token(&refreshing.http, server, timeout)
+            })
             .await;
         match result {
             Ok(token) => Ok(Some((
@@ -1133,13 +1164,11 @@ pub enum BearerAuth {
 }
 
 impl BearerAuth {
-    /// Resolves the provider and token together so a request needs only one cache lookup
-    pub(crate) async fn resolve(
-        &self,
-    ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
+    /// Resolves this request's token with a single cache lookup
+    pub(crate) async fn token(&self) -> Result<Option<BearerToken>, TokenError> {
         match self {
-            Self::Provider(provider) => Ok(Some((provider.clone(), provider.token().await?))),
-            Self::MetadataOrUnsigned(probe) => probe.resolve().await,
+            Self::Provider(provider) => provider.token().await.map(Some),
+            Self::MetadataOrUnsigned(probe) => Ok(probe.resolve().await?.map(|(_, token)| token)),
         }
     }
 

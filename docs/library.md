@@ -208,6 +208,8 @@ match uploader.head(&target).await {
 `blob_beam::retry::retry` runs any request built on `Transport::send_write` with the same
 backoff as the built-in calls: each attempt returns an `AttemptError` (from
 `WriteResponse::into_error`, say), and `408`, `429`, `5xx` and transport failures are retried.
+A failed token replacement leaves the original `401` response intact. `token_error` gives
+the cause, and `into_error()` allows a retry if that error is transient.
 
 ## Upload plans
 

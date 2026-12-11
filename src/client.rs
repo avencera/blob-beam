@@ -23,7 +23,7 @@ use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
 use crate::dns::{AddrPool, DnsMode, HostLookup, LookupResolver, SystemLookup};
-use crate::gcs_auth::GcsTokenProvider;
+use crate::gcs_auth::{BearerAuth, TokenError};
 use crate::retry::AttemptError;
 use crate::sigv4::{AmzDate, PayloadHash, S3Signer};
 use crate::source::{Auth, BearerToken, RemoteObject, StoredCoding};
@@ -190,7 +190,8 @@ impl HttpClient {
     /// for the hops refused outright
     ///
     /// A bearer token is fetched once per call; when the original origin answers `401` to a
-    /// token that can be refreshed, the token is replaced and the request sent once more
+    /// token that can be refreshed, the request retries once with its replacement, or unsigned
+    /// if optional metadata confirms the account no longer exists
     pub(crate) async fn send(
         &self,
         method: Method,
@@ -342,13 +343,19 @@ impl HttpClient {
             progress: progress.as_ref(),
             response_limit,
         };
-        let response = self.send_write_once(&parts, &attempt_auth).await?;
+        let mut response = self.send_write_once(&parts, &attempt_auth).await?;
         if response.status != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
         match attempt_auth.after_unauthorized().await {
-            Ok(Some(refreshed)) => self.send_write_once(&parts, &refreshed).await,
-            Ok(None) | Err(_) => Ok(response),
+            Ok(Some(refreshed @ AttemptAuth::Bearer { .. })) => {
+                self.send_write_once(&parts, &refreshed).await
+            }
+            Ok(_) => Ok(response),
+            Err(error) => {
+                response.token_error = Some(error);
+                Ok(response)
+            }
         }
     }
 
@@ -459,6 +466,7 @@ impl HttpClient {
             headers,
             body,
             url: url.clone(),
+            token_error: None,
         })
     }
 
@@ -663,9 +671,9 @@ pub(crate) enum AttemptAuth<'a> {
     None,
     /// SigV4 headers
     SigV4(&'a S3Signer),
-    /// `Authorization: Bearer <token>`, from `provider`
+    /// `Authorization: Bearer <token>`, from `source`
     Bearer {
-        provider: GcsTokenProvider,
+        source: &'a BearerAuth,
         token: BearerToken,
     },
 }
@@ -676,23 +684,28 @@ impl<'a> AttemptAuth<'a> {
         Ok(match auth {
             Auth::None => Self::None,
             Auth::SigV4(signer) => Self::SigV4(signer),
-            Auth::Bearer(bearer) => match bearer.resolve().await? {
-                Some((provider, token)) => Self::Bearer { provider, token },
+            Auth::Bearer(source) => match source.token().await? {
+                Some(token) => Self::Bearer { source, token },
                 None => Self::None,
             },
         })
     }
 
-    /// The auth to send again with after a `401`: a new token when the provider can replace the
-    /// refused one, `None` when it cannot (or hands back the same token), so a request is
-    /// retried at most once
-    pub(crate) async fn after_unauthorized(&self) -> Result<Option<Self>, AttemptError> {
-        let Self::Bearer { provider, token } = self else {
+    /// A replacement token after a `401`, or unsigned read access if metadata lost its account
+    pub(crate) async fn after_unauthorized(&self) -> Result<Option<Self>, TokenError> {
+        let Self::Bearer { source, token } = self else {
             return Ok(None);
         };
-        Ok(match provider.force_refresh(token).await? {
+        let fresh = match source {
+            BearerAuth::Provider(provider) => provider.force_refresh(token).await?,
+            BearerAuth::MetadataOrUnsigned(probe) => match probe.replace(token).await? {
+                Some(token) => Some(token),
+                None => return Ok(Some(Self::None)),
+            },
+        };
+        Ok(match fresh {
             Some(fresh) if fresh != *token => Some(Self::Bearer {
-                provider: provider.clone(),
+                source,
                 token: fresh,
             }),
             Some(_) | None => None,

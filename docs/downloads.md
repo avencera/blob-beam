@@ -174,7 +174,8 @@ Redirects are followed by hand, up to 10:
 
 A bearer token is fetched once per request attempt and sent only to the original origin. When
 that origin answers `401` to a token that refreshes, the request gets a new token and is sent
-once more; a static token's `401` fails the request at once. Token endpoint errors show only
+once more. If automatic discovery used metadata and the server now reports no service account,
+the read retries once without a token. A static token's `401` fails at once. Token endpoint errors show only
 the HTTP status and a recognized OAuth error code. They omit descriptions and unknown codes
 because the server can repeat credentials in either field. The HTTP status determines whether
 to retry even if the error body is too large or incomplete.
