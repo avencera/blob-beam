@@ -17,7 +17,7 @@ use crate::write::{REGION, credentials};
 
 const SECRET_QUERY: &str = "Policy=eyJTRUNSRVQifQ__&Signature=SECRETSIG-_~abc&Key-Pair-Id=K1&X-Amz-Credential=AKIA%2F20250101%2Fus-east-1&X-Amz-Security-Token=SECRETTOKEN%3D%3D";
 
-/// The binary with a clean AWS/STAGE environment, and upload journals kept out of the
+/// The binary with a clean AWS/STAGE/Google environment, and upload journals kept out of the
 /// user's own state directory
 fn command(args: &[String], env: &[(&'static str, String)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_blob-beam"));
@@ -32,6 +32,10 @@ fn command(args: &[String], env: &[(&'static str, String)]) -> Command {
     for (name, _) in std::env::vars() {
         if name.starts_with("AWS_") && name != "AWS_SHARED_CREDENTIALS_FILE"
             || name.starts_with("STAGE_")
+            || name.starts_with("GOOGLE_")
+            || name.starts_with("CLOUDSDK_")
+            || name.starts_with("GCE_")
+            || name == "NO_GCE_CHECK"
         {
             command.env_remove(name);
         }
@@ -1114,4 +1118,108 @@ async fn put_and_put_tree_skip_objects_already_stored() {
         "{}",
         text(&output)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_credentials_are_looked_for_only_for_gs_sources_and_never_printed() {
+    let server = TestServer::start().await;
+    server.put("/plain/x.bin", data(1000, 7), None);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let get = |source: String, out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "get".to_string(),
+            source,
+            dir.path().join(out).display().to_string(),
+            "--max-retries".to_string(),
+            "0".to_string(),
+        ];
+        args.extend(extra.iter().map(|arg| (*arg).to_string()));
+        args
+    };
+    let env = |credentials: &str| {
+        vec![
+            ("HOME", home.display().to_string()),
+            ("GOOGLE_APPLICATION_CREDENTIALS", credentials.to_string()),
+        ]
+    };
+
+    // a broken Google setup never touches a download that is not gs://
+    let output = run(
+        get(server.url("/plain/x.bin"), "x.bin", &[]),
+        env("/nonexistent/key.json"),
+    )
+    .await;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!text(&output).contains("gs://"), "{}", text(&output));
+
+    // for gs:// a named credentials file that is missing fails before any request
+    let output = run(
+        get("gs://bucket/obj".into(), "obj", &[]),
+        env("/nonexistent/key.json"),
+    )
+    .await;
+    assert!(!output.status.success());
+    let shown = text(&output);
+    assert!(
+        shown.contains("GOOGLE_APPLICATION_CREDENTIALS") && shown.contains("/nonexistent/key.json"),
+        "{shown}"
+    );
+
+    // a service account key is reported by email and path, and its token endpoint is tried
+    // before anything is sent to GCS (nothing listens on port 1)
+    let pem = std::fs::read_to_string(fixture("cf-test-pkcs8.pem")).unwrap();
+    let key = dir.path().join("sa.json");
+    std::fs::write(
+        &key,
+        serde_json::json!({
+            "type": "service_account",
+            "private_key": pem,
+            "client_email": "sa@p.iam.gserviceaccount.com",
+            "token_uri": "https://127.0.0.1:1/token",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let key_path = key.display().to_string();
+    let output = run(get("gs://bucket/obj".into(), "obj", &[]), env(&key_path)).await;
+    assert!(!output.status.success());
+    let shown = text(&output);
+    assert!(
+        shown.contains(&format!(
+            "gs:// credentials: service account sa@p.iam.gserviceaccount.com from {key_path} (GOOGLE_APPLICATION_CREDENTIALS)"
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("token request to https://127.0.0.1:1/token failed"),
+        "{shown}"
+    );
+    let key_body = pem.lines().nth(1).unwrap();
+    assert!(
+        !shown.contains("PRIVATE KEY") && !shown.contains(key_body),
+        "{shown}"
+    );
+    let output = run(
+        get("gs://bucket/obj".into(), "obj", &["--quiet"]),
+        env(&key_path),
+    )
+    .await;
+    assert!(!text(&output).contains("gs:// credentials"));
+
+    // a token that cannot be a header value is refused without being echoed
+    let output = run(
+        get(
+            "gs://bucket/obj".into(),
+            "obj",
+            &["--bearer-token", "ya29.SECRET with spaces"],
+        ),
+        env(&key_path),
+    )
+    .await;
+    assert!(!output.status.success());
+    let shown = text(&output);
+    assert!(shown.contains("--bearer-token"), "{shown}");
+    assert!(!shown.contains("SECRET"), "{shown}");
 }

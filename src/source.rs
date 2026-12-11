@@ -7,8 +7,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use eyre::{Result, bail, eyre};
+use http::HeaderValue;
 use url::Url;
 
+use crate::gcs_auth::{BearerAuth, GcsAuth};
 use crate::sigv4::{S3Signer, Secret, encode_path, encode_query_component};
 use crate::types::RedactedUrl;
 
@@ -424,19 +426,34 @@ pub enum S3Auth {
     SigV4(Arc<S3Signer>),
 }
 
-/// An OAuth bearer token for GCS
-#[derive(Clone)]
+/// An OAuth 2.0 bearer token: non-empty visible ASCII without spaces, so it always makes a
+/// valid `Authorization` header; `Debug` never shows it
+#[derive(Clone, PartialEq, Eq)]
 pub struct BearerToken(Secret);
 
 impl BearerToken {
-    /// Wraps a token
-    pub fn new(token: impl Into<String>) -> Self {
-        Self(Secret::new(token))
+    /// Checks `token` can go in an `Authorization: Bearer` header; the error never quotes it
+    pub fn parse(token: &str) -> Result<Self> {
+        if token.is_empty() || token.len() > 8 * 1024 {
+            bail!("a bearer token must be 1-8192 characters");
+        }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            bail!("a bearer token may only hold visible ASCII without spaces");
+        }
+        Ok(Self(Secret::new(token)))
     }
 
     /// The token, for the `Authorization` header only
     pub fn expose(&self) -> &str {
         self.0.expose()
+    }
+
+    /// `Bearer <token>`, marked sensitive so HTTP tooling never logs it
+    pub fn header_value(&self) -> HeaderValue {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.expose()))
+            .expect("parse admits only visible ASCII");
+        value.set_sensitive(true);
+        value
     }
 }
 
@@ -453,8 +470,9 @@ pub enum Auth {
     None,
     /// SigV4 headers, signed per request and per redirect hop
     SigV4(Arc<S3Signer>),
-    /// `Authorization: Bearer ...`
-    Bearer(Arc<BearerToken>),
+    /// `Authorization: Bearer ...`, its token fetched for each attempt and replaced once when
+    /// the server answers `401` to a token that can be refreshed
+    Bearer(BearerAuth),
 }
 
 /// A resolved request target: the URL plus how to authenticate to it
@@ -497,15 +515,15 @@ impl RemoteObject {
     }
 }
 
-/// Turns [`ObjectSource`]s into [`RemoteObject`]s with one S3 endpoint/auth and GCS token
+/// Turns [`ObjectSource`]s into [`RemoteObject`]s with one S3 endpoint/auth and GCS auth
 #[derive(Clone, Debug)]
 pub struct SourceResolver {
     /// The S3 endpoint
     pub s3_endpoint: S3Endpoint,
     /// S3 auth
     pub s3_auth: S3Auth,
-    /// Optional GCS bearer token
-    pub gcs_token: Option<Arc<BearerToken>>,
+    /// GCS auth; [`GcsAuth::discover`] finds it the way Google's client libraries do
+    pub gcs_auth: GcsAuth,
 }
 
 impl Default for SourceResolver {
@@ -513,7 +531,7 @@ impl Default for SourceResolver {
         Self {
             s3_endpoint: S3Endpoint::default(),
             s3_auth: S3Auth::Unsigned,
-            gcs_token: None,
+            gcs_auth: GcsAuth::Unsigned,
         }
     }
 }
@@ -533,12 +551,17 @@ impl SourceResolver {
                     encode_path(bucket.as_str()),
                     encode_path(object.as_str())
                 ))?,
-                auth: match &self.gcs_token {
-                    Some(token) => Auth::Bearer(token.clone()),
-                    None => Auth::None,
-                },
+                auth: self.gcs_request_auth(),
                 coding: StoredCoding::AcceptGzip,
             }),
+        }
+    }
+
+    /// The auth GCS requests carry
+    pub fn gcs_request_auth(&self) -> Auth {
+        match &self.gcs_auth {
+            GcsAuth::Unsigned => Auth::None,
+            GcsAuth::Bearer(bearer) => Auth::Bearer(bearer.clone()),
         }
     }
 

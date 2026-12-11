@@ -67,6 +67,7 @@ pub mod digest;
 mod direct;
 pub mod dns;
 pub mod engine;
+pub mod gcs_auth;
 pub mod manifest;
 mod pool;
 pub mod retry;

@@ -32,7 +32,7 @@ fn resolver(server: &TestServer, signed: bool) -> SourceResolver {
         } else {
             S3Auth::Unsigned
         },
-        gcs_token: None,
+        gcs_auth: blob_beam::gcs_auth::GcsAuth::Unsigned,
     }
 }
 

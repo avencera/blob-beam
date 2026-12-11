@@ -121,19 +121,10 @@ impl CloudFrontSigner {
     /// Loads an unencrypted RSA key from PEM: PKCS#8 (`PRIVATE KEY`, what OpenSSL 3's `genrsa`
     /// writes) or PKCS#1 (`RSA PRIVATE KEY`)
     pub fn from_pem(pem: &str, key_pair_id: KeyPairId) -> Result<Self> {
-        let (label, der) = decode_pem(pem)?;
-        let key = match label.as_str() {
-            "PRIVATE KEY" => {
-                RsaKeyPair::from_pkcs8(&der).map_err(|err| eyre!("bad PKCS#8 RSA key: {err}"))?
-            }
-            "RSA PRIVATE KEY" => {
-                RsaKeyPair::from_der(&der).map_err(|err| eyre!("bad PKCS#1 RSA key: {err}"))?
-            }
-            other => bail!(
-                "unsupported PEM block {other:?}; need an unencrypted RSA PRIVATE KEY or PRIVATE KEY"
-            ),
-        };
-        Ok(Self { key_pair_id, key })
+        Ok(Self {
+            key_pair_id,
+            key: rsa_key_from_pem(pem)?,
+        })
     }
 
     /// Reads [`CloudFrontSigner::from_pem`] input from a file
@@ -183,6 +174,23 @@ impl CloudFrontSigner {
     }
 }
 
+/// Loads an unencrypted RSA key from PEM: PKCS#8 (`PRIVATE KEY`) or PKCS#1
+/// (`RSA PRIVATE KEY`); errors never quote the key
+pub(crate) fn rsa_key_from_pem(pem: &str) -> Result<RsaKeyPair> {
+    let (label, der) = decode_pem(pem)?;
+    match label.as_str() {
+        "PRIVATE KEY" => {
+            RsaKeyPair::from_pkcs8(&der).map_err(|err| eyre!("bad PKCS#8 RSA key: {err}"))
+        }
+        "RSA PRIVATE KEY" => {
+            RsaKeyPair::from_der(&der).map_err(|err| eyre!("bad PKCS#1 RSA key: {err}"))
+        }
+        other => bail!(
+            "unsupported PEM block {other:?}; need an unencrypted RSA PRIVATE KEY or PRIVATE KEY"
+        ),
+    }
+}
+
 fn decode_pem(pem: &str) -> Result<(String, Vec<u8>)> {
     let mut lines = pem
         .lines()
@@ -198,9 +206,10 @@ fn decode_pem(pem: &str) -> Result<(String, Vec<u8>)> {
     let mut body = String::new();
     for line in lines.by_ref() {
         if line == end {
+            // the decode error names an offending byte of the key, so it is dropped
             let der = STANDARD
                 .decode(body.as_bytes())
-                .wrap_err("PEM body is not base64")?;
+                .map_err(|_| eyre!("PEM body is not base64"))?;
             return Ok((label, der));
         }
         if line.contains(':') {

@@ -6,6 +6,26 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Google application default credentials for `gs://` downloads, in pure Rust: a static token
+  (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
+  files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
+  `application_default_credentials.json`), then the GCE/GKE metadata server, asked only on the
+  first `gs://` request and skipped for unsigned requests when nothing answers within 2 s. A
+  named file that is missing or unsupported is an error, never a quiet fall back to unsigned.
+  `get` and `manifest` print where the credentials came from unless `-q` is given.
+- `gcs_auth::GcsTokenProvider`: tokens cached and shared by every request, refreshed once 5
+  minutes before they expire however many requests are waiting, and replaced once when GCS
+  answers `401`, after which the request (read or write) is sent once more.
+
+### Changed
+
+- `SourceResolver::gcs_token` is now `SourceResolver::gcs_auth: GcsAuth`, and `Auth::Bearer`
+  holds a `gcs_auth::BearerAuth`. `BearerToken::new` is now `BearerToken::parse`, which refuses
+  a token that cannot be an `Authorization` header value.
+- `--no-sign-request` also sends `gs://` requests unsigned.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

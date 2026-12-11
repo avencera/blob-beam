@@ -52,8 +52,9 @@ crates.io and as a GitHub release; `.github/workflows/package.yml` has the steps
 ## Tests
 
 The tests are unit tests plus in-process HTTP/1.1 servers (`tests/e2e/`): a generic object
-server and a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and
-CRC-64/NVME checked from the wire). The suite covers:
+server, a mock S3 (`PutObject`, the multipart verbs and `HeadObject`, with SigV4 and
+CRC-64/NVME checked from the wire), and a mock Google token endpoint and metadata server
+(JWT signatures checked against the test key). The suite covers:
 
 - parallel work-stealing ranges with exact bytes and digests
 - interrupted runs resuming only unfinished chunks, stale-`ETag` restarts, and source
@@ -73,6 +74,11 @@ CRC-64/NVME checked from the wire). The suite covers:
 - SigV4 recomputed from the wire, and AWS's official test vectors in `src/sigv4.rs`
 - auth stripped on cross-origin redirects, and signatures never redirected to another origin
 - `Accept-Encoding: gzip` for stored-coding (`gs://`) objects only
+- GCS auth: application default credentials order, service account JWTs and refresh-token
+  grants, the metadata server asked once on first use (and unsigned requests without one),
+  one token refresh shared by 100 callers, refresh before expiry, one new token and one resend
+  after a `401` on reads and writes (never a loop), and no key, token or secret in any error
+  or CLI output
 - the global connection budget
 - `pull-stage` round trips, reruns, and refusals: bad signature, traversal, digest mismatches
 - `manifest` (including joins sharing a part, and `data` next to `data.part`), and paginated

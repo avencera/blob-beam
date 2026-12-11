@@ -23,10 +23,13 @@ use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
 use crate::dns::{AddrPool, DnsMode, HostLookup, LookupResolver, SystemLookup};
+use crate::gcs_auth::GcsTokenProvider;
 use crate::retry::AttemptError;
-use crate::sigv4::{AmzDate, PayloadHash};
-use crate::source::{Auth, RemoteObject, StoredCoding};
-use crate::transport::{SendProgress, StatusError, TransportConfig, WriteRequest, WriteResponse};
+use crate::sigv4::{AmzDate, PayloadHash, S3Signer};
+use crate::source::{Auth, BearerToken, RemoteObject, StoredCoding};
+use crate::transport::{
+    SendProgress, StatusError, TransportConfig, WriteBody, WriteRequest, WriteResponse,
+};
 use crate::types::RedactedUrl;
 
 /// Redirect hops followed before giving up
@@ -185,11 +188,40 @@ impl HttpClient {
     /// Auth is applied on every hop to the original origin and never on another one, and
     /// `Authorization`/`x-amz-*` signing headers never leave the origin; see [`check_redirect`]
     /// for the hops refused outright
+    ///
+    /// A bearer token is fetched once per call; when the original origin answers `401` to a
+    /// token that can be refreshed, the token is replaced and the request sent once more
     pub(crate) async fn send(
         &self,
         method: Method,
         target: &RemoteObject,
         headers: &HeaderMap,
+    ) -> Result<Response, AttemptError> {
+        let auth = AttemptAuth::for_request(&target.auth).await?;
+        let response = self
+            .send_hops(method.clone(), target, headers, &auth)
+            .await?;
+        if response.status() != StatusCode::UNAUTHORIZED
+            || response.url.origin_key() != target.url.origin_key()
+        {
+            return Ok(response);
+        }
+        match auth.after_unauthorized().await? {
+            Some(refreshed) => {
+                drop(response);
+                self.send_hops(method, target, headers, &refreshed).await
+            }
+            None => Ok(response),
+        }
+    }
+
+    /// One pass through the redirect chain with `auth` on every hop to the original origin
+    async fn send_hops(
+        &self,
+        method: Method,
+        target: &RemoteObject,
+        headers: &HeaderMap,
+        auth: &AttemptAuth<'_>,
     ) -> Result<Response, AttemptError> {
         let origin = target.url.origin_key();
         let mut url = target.url.clone();
@@ -209,14 +241,8 @@ impl HttpClient {
                     .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
-                apply_auth(
-                    &target.auth,
-                    &method,
-                    &url,
-                    &mut signed,
-                    PayloadHash::Unsigned,
-                )
-                .map_err(AttemptError::Fatal)?;
+                apply_auth(auth, &method, &url, &mut signed, PayloadHash::Unsigned)
+                    .map_err(AttemptError::Fatal)?;
                 hop_headers.extend(signed);
             } else {
                 for name in CROSS_ORIGIN_STRIP {
@@ -284,6 +310,9 @@ impl HttpClient {
 
     /// Sends one write without following redirects; see
     /// [`crate::transport::Transport::send_write`] for the contract
+    ///
+    /// Like [`HttpClient::send`], a `401` to a token that can be refreshed is sent once more
+    /// with a new token; the server refused the request, so the write never happened
     pub(crate) async fn send_write(
         &self,
         request: WriteRequest<'_>,
@@ -292,23 +321,58 @@ impl HttpClient {
             method,
             url,
             auth,
-            mut headers,
+            headers,
             body,
             progress,
             response_limit,
         } = request;
         let method = method.as_method();
-        let len = body.len();
         if headers.contains_key(HOST) {
             // SigV4 signs the URL's authority, so a different Host would be refused
             return Err(AttemptError::fatal(eyre!(
                 "{method} {url}: a write takes its Host from the URL, not from a header"
             )));
         }
+        let attempt_auth = AttemptAuth::for_request(auth).await?;
+        let parts = WriteParts {
+            method: &method,
+            url,
+            headers: &headers,
+            body: &body,
+            progress: progress.as_ref(),
+            response_limit,
+        };
+        let response = self.send_write_once(&parts, &attempt_auth).await?;
+        if response.status != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        match attempt_auth.after_unauthorized().await? {
+            Some(refreshed) => self.send_write_once(&parts, &refreshed).await,
+            None => Ok(response),
+        }
+    }
+
+    /// Sends one write with `auth` and reads its response
+    async fn send_write_once(
+        &self,
+        parts: &WriteParts<'_>,
+        auth: &AttemptAuth<'_>,
+    ) -> Result<WriteResponse, AttemptError> {
+        let WriteParts {
+            method,
+            url,
+            headers,
+            body,
+            progress,
+            response_limit,
+        } = *parts;
+        let mut headers = headers.clone();
+        let body = body.clone();
+        let progress = progress.cloned();
+        let len = body.len();
         headers.remove(TRANSFER_ENCODING);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-        apply_auth(auth, &method, url, &mut headers, body.payload())
-            .map_err(AttemptError::Fatal)?;
+        apply_auth(auth, method, url, &mut headers, body.payload()).map_err(AttemptError::Fatal)?;
         let watch = Arc::new(BodyWatch::new(len));
         let counting = CountingBody {
             bytes: body.into_bytes(),
@@ -580,27 +644,82 @@ pub(crate) fn check_redirect(
     Ok(())
 }
 
+/// A write request's parts, borrowed so a `401` retry can send them again
+#[derive(Clone, Copy)]
+struct WriteParts<'a> {
+    method: &'a Method,
+    url: &'a RedactedUrl,
+    headers: &'a HeaderMap,
+    body: &'a WriteBody,
+    progress: Option<&'a SendProgress>,
+    response_limit: usize,
+}
+
+/// A request's auth for one attempt: SigV4 signs each hop, and a bearer token is fetched once
+/// so every hop and a `401` retry agree on which token was sent
+pub(crate) enum AttemptAuth<'a> {
+    /// No auth headers
+    None,
+    /// SigV4 headers
+    SigV4(&'a S3Signer),
+    /// `Authorization: Bearer <token>`, from `provider`
+    Bearer {
+        provider: GcsTokenProvider,
+        token: BearerToken,
+    },
+}
+
+impl<'a> AttemptAuth<'a> {
+    /// Fetches this attempt's token, if `auth` takes one
+    pub(crate) async fn for_request(auth: &'a Auth) -> Result<Self, AttemptError> {
+        Ok(match auth {
+            Auth::None => Self::None,
+            Auth::SigV4(signer) => Self::SigV4(signer),
+            Auth::Bearer(bearer) => match bearer.provider().await? {
+                Some(provider) => {
+                    let token = provider.token().await?;
+                    Self::Bearer { provider, token }
+                }
+                None => Self::None,
+            },
+        })
+    }
+
+    /// The auth to send again with after a `401`: a new token when the provider can replace the
+    /// refused one, `None` when it cannot (or hands back the same token), so a request is
+    /// retried at most once
+    pub(crate) async fn after_unauthorized(&self) -> Result<Option<Self>, AttemptError> {
+        let Self::Bearer { provider, token } = self else {
+            return Ok(None);
+        };
+        Ok(match provider.force_refresh(token).await? {
+            Some(fresh) if fresh != *token => Some(Self::Bearer {
+                provider: provider.clone(),
+                token: fresh,
+            }),
+            Some(_) | None => None,
+        })
+    }
+}
+
 fn apply_auth(
-    auth: &Auth,
+    auth: &AttemptAuth<'_>,
     method: &Method,
     url: &RedactedUrl,
     headers: &mut HeaderMap,
     payload: PayloadHash,
 ) -> Result<()> {
     match auth {
-        Auth::None => Ok(()),
-        Auth::SigV4(signer) => signer.sign_request(
+        AttemptAuth::None => Ok(()),
+        AttemptAuth::SigV4(signer) => signer.sign_request(
             method.as_str(),
             url.expose(),
             headers,
             payload,
             &AmzDate::now(),
         ),
-        Auth::Bearer(token) => {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                .map_err(|_| eyre!("bearer token has characters not allowed in a header"))?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
+        AttemptAuth::Bearer { token, .. } => {
+            headers.insert(AUTHORIZATION, token.header_value());
             Ok(())
         }
     }

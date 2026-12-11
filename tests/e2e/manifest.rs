@@ -47,7 +47,7 @@ async fn manifest_downloads_verifies_and_joins() {
     let resolver = SourceResolver {
         s3_endpoint: S3Endpoint::new(Some(&server.base()), "us-east-1", Addressing::Auto).unwrap(),
         s3_auth: S3Auth::Unsigned,
-        gcs_token: None,
+        gcs_auth: blob_beam::gcs_auth::GcsAuth::Unsigned,
     };
     let dir = tempfile::tempdir().unwrap();
     let (fetcher, _) = fetcher(config());
