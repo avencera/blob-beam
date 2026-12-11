@@ -361,7 +361,7 @@ impl UploadSource {
     /// [`UploadSource::digest_file_ranges`] hashes them
     pub(crate) fn digest_range(
         &self,
-        crc: bool,
+        crc: crate::upload::UploadChecksum,
         stopped: Option<&AtomicBool>,
     ) -> Result<Option<RangeDigest>> {
         let range = HashRange {
@@ -664,7 +664,10 @@ mod tests {
         let source = UploadSource::open(&path).unwrap();
         let len = source.len();
         let split = len.div_ceil(3).next_multiple_of(16 << 20);
-        let whole = |range| HashRange { range, crc: false };
+        let whole = |range| HashRange {
+            range,
+            crc: crate::upload::UploadChecksum::None,
+        };
         let mut group = vec![whole(LocalRange { offset: 0, len })];
         let mut offset = 0;
         while offset < len {

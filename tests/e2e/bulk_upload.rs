@@ -99,9 +99,11 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
                     },
                 )
                 .unwrap(),
-                target: target(&mock, "m.part-0"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "m.part-0"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
             UploadJob {
@@ -113,9 +115,11 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
                     },
                 )
                 .unwrap(),
-                target: target(&mock, "m.part-1"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "m.part-1"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
         ],
@@ -139,9 +143,11 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
                 },
             )
             .unwrap(),
-            target: target(&mock, "g.part-0"),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, "g.part-0"),
+                Overwrite::Always,
+            ),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::Report,
         }],
         whole_files: vec![WholeFileDigest {
@@ -157,9 +163,8 @@ async fn plan_preparation_refuses_collisions_and_bad_groups_before_sending() {
     let meta_clash = UploadPlan {
         jobs: vec![UploadJob {
             source: UploadSource::open(&b_path).unwrap(),
-            target: target(&mock, "clash"),
+            target: blob_beam::upload::UploadTarget::s3(target(&mock, "clash"), Overwrite::Always),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::metadata("blake3").unwrap(),
         }],
         whole_files: vec![WholeFileDigest {
@@ -539,9 +544,11 @@ async fn split_ranges_report_exact_object_and_whole_file_blake3_concurrently() {
     for (i, &range) in ranges.iter().enumerate() {
         plan.jobs.push(UploadJob {
             source: UploadSource::open_range(&file_path, range).unwrap(),
-            target: target(&mock, &format!("split.bin.part-{i:04}")),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, &format!("split.bin.part-{i:04}")),
+                Overwrite::Always,
+            ),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::Report,
         });
     }
@@ -633,9 +640,11 @@ async fn metadata_hash_ahead_attaches_digest_fields_and_respects_budget() {
     for (i, &range) in [r0, r1, r2].iter().enumerate() {
         plan.jobs.push(UploadJob {
             source: UploadSource::open_range(&split_path, range).unwrap(),
-            target: target(&mock, &format!("blocks.zst.part-{i:04}")),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, &format!("blocks.zst.part-{i:04}")),
+                Overwrite::Always,
+            ),
             metadata: split_meta.clone(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::metadata("blake3").unwrap(),
         });
     }
@@ -645,9 +654,8 @@ async fn metadata_hash_ahead_attaches_digest_fields_and_respects_budget() {
     });
     plan.jobs.push(UploadJob {
         source: UploadSource::open(&standalone_path).unwrap(),
-        target: target(&mock, "index.bin"),
+        target: blob_beam::upload::UploadTarget::s3(target(&mock, "index.bin"), Overwrite::Always),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::Always,
         digest: ContentDigest::metadata("blake3").unwrap(),
     });
 
@@ -658,9 +666,8 @@ async fn metadata_hash_ahead_attaches_digest_fields_and_respects_budget() {
         small_files.push((name.clone(), bytes));
         plan.jobs.push(UploadJob {
             source: UploadSource::deferred(&path).unwrap(),
-            target: target(&mock, &name),
+            target: blob_beam::upload::UploadTarget::s3(target(&mock, &name), Overwrite::Always),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::metadata("blake3").unwrap(),
         });
     }
@@ -767,23 +774,29 @@ async fn fatal_error_drains_and_keeps_interrupted_multipart_journals_for_resume(
         jobs: vec![
             UploadJob {
                 source: UploadSource::open(&keep_path).unwrap(),
-                target: target(&mock, "keep"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "keep"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
             UploadJob {
                 source: UploadSource::open(&boom_path).unwrap(),
-                target: target(&mock, "boom"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "boom"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
             UploadJob {
                 source: UploadSource::open(&later_path).unwrap(),
-                target: target(&mock, "later"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "later"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::Report,
             },
             job(&fail_small_path, target(&mock, "fail"), Overwrite::Always),
@@ -916,16 +929,20 @@ async fn resumed_split_plan_keeps_exact_whole_file_blake3_without_resending_part
         jobs: vec![
             UploadJob {
                 source: UploadSource::open_range(&split_path, r0).unwrap(),
-                target: target(&mock, "rs.part-0"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "rs.part-0"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::None,
             },
             UploadJob {
                 source: UploadSource::open_range(&split_path, r1).unwrap(),
-                target: target(&mock, "rs.part-1"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "rs.part-1"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::None,
             },
             job(&small_path, target(&mock, "trigger"), Overwrite::Always),
@@ -1111,9 +1128,8 @@ async fn truncating_source_during_metadata_hashing_returns_error() {
     let plan = UploadPlan {
         jobs: vec![UploadJob {
             source: src,
-            target: target(&mock, "shrink"),
+            target: blob_beam::upload::UploadTarget::s3(target(&mock, "shrink"), Overwrite::Always),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::Metadata {
                 key: MetadataName::new("blake3").unwrap(),
             },
@@ -1183,23 +1199,29 @@ async fn hash_ahead_overlaps_units_larger_than_the_budget_and_keeps_multipart_lp
         jobs: vec![
             UploadJob {
                 source: UploadSource::open(&big1_path).unwrap(),
-                target: target(&mock, "big1"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "big1"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: meta_digest(),
             },
             UploadJob {
                 source: UploadSource::open(&big2_path).unwrap(),
-                target: target(&mock, "big2"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "big2"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: meta_digest(),
             },
             UploadJob {
                 source: UploadSource::open(&small_path).unwrap(),
-                target: target(&mock, "small-meta"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock, "small-meta"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: meta_digest(),
             },
         ],
@@ -1267,9 +1289,11 @@ async fn hash_ahead_overlaps_units_larger_than_the_budget_and_keeps_multipart_lp
             ),
             UploadJob {
                 source: UploadSource::open(&larger_meta).unwrap(),
-                target: target(&mock2, "larger-meta"),
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(&mock2, "larger-meta"),
+                    Overwrite::Always,
+                ),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: meta_digest(),
             },
         ],
@@ -1330,9 +1354,11 @@ async fn hashed_jobs_waiting_for_a_slot_do_not_starve_the_hash_stage() {
     for (i, &range) in ranges.iter().enumerate() {
         plan.jobs.push(UploadJob {
             source: UploadSource::open_range(&split_path, range).unwrap(),
-            target: target(&mock, &format!("split.part-{i}")),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, &format!("split.part-{i}")),
+                Overwrite::Always,
+            ),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::None,
         });
     }
@@ -1342,9 +1368,8 @@ async fn hashed_jobs_waiting_for_a_slot_do_not_starve_the_hash_stage() {
     });
     plan.jobs.push(UploadJob {
         source: UploadSource::open(&single_path).unwrap(),
-        target: target(&mock, "single"),
+        target: blob_beam::upload::UploadTarget::s3(target(&mock, "single"), Overwrite::Always),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::Always,
         digest: ContentDigest::metadata("blake3").unwrap(),
     });
 
@@ -1490,9 +1515,8 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
         jobs: vec![
             UploadJob {
                 source: UploadSource::open(&file_path).unwrap(),
-                target: target(&mock, "rw"),
+                target: blob_beam::upload::UploadTarget::s3(target(&mock, "rw"), Overwrite::Always),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: ContentDigest::None,
             },
             job(&fail_path, target(&mock, "fail"), Overwrite::Always),
@@ -1544,9 +1568,8 @@ async fn resumed_whole_file_report_rejects_same_length_rewrite_before_complete()
     let plan2 = UploadPlan {
         jobs: vec![UploadJob {
             source: UploadSource::open(&file_path).unwrap(),
-            target: target(&mock, "rw"),
+            target: blob_beam::upload::UploadTarget::s3(target(&mock, "rw"), Overwrite::Always),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::Always,
             digest: ContentDigest::None,
         }],
         whole_files: vec![WholeFileDigest {

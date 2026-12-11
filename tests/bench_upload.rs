@@ -915,9 +915,8 @@ fn make_job(obj: &ExpectedObject, server: &SinkServer) -> UploadJob {
     };
     UploadJob {
         source,
-        target: target(server, &obj.key),
+        target: blob_beam::upload::UploadTarget::s3(target(server, &obj.key), Overwrite::Always),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::Always,
         digest: ContentDigest::None,
     }
 }
@@ -1807,9 +1806,11 @@ async fn bench_read_path() {
                 .unwrap();
                 UploadJob {
                     source,
-                    target: target(&server, &object.key),
+                    target: blob_beam::upload::UploadTarget::s3(
+                        target(&server, &object.key),
+                        Overwrite::Always,
+                    ),
                     metadata: ObjectMetadata::new(),
-                    overwrite: Overwrite::Always,
                     digest: ContentDigest::None,
                 }
             })

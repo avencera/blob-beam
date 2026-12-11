@@ -13,8 +13,8 @@ use tokio::sync::Semaphore;
 
 use blob_beam::transport::TransportConfig;
 use blob_beam::upload::{
-    ChecksumMode, Confirmation, ObjectMetadata, Overwrite, PartSize, S3Provider, StreamDigest,
-    StreamPartSize, UploadMethod, UploadOutcome, UploadWriter, Uploader, WriterJob,
+    Confirmation, ObjectMetadata, Overwrite, PartSize, S3Provider, StreamDigest, StreamPartSize,
+    UploadMethod, UploadOutcome, UploadWriter, Uploader, WriterJob,
 };
 
 use crate::crc64::crc64nvme;
@@ -39,9 +39,8 @@ fn uploader(buffers: u64, connections: usize) -> (Uploader, Events) {
 
 pub fn writer_job(mock: &MockS3, key: &str, overwrite: Overwrite) -> WriterJob {
     WriterJob {
-        target: target(mock, key),
+        target: blob_beam::upload::UploadTarget::s3(target(mock, key), overwrite),
         metadata: ObjectMetadata::new(),
-        overwrite,
         digest: StreamDigest::None,
         part_size: StreamPartSize::Default,
     }
@@ -103,7 +102,10 @@ async fn a_multipart_stream_equals_its_bytes_with_exact_crc() {
     assert_eq!(stored.checksum_type.as_deref(), Some("FULL_OBJECT"));
     assert_eq!(confirmed_by, Confirmation::Reply);
     assert!(matches!(report.method, UploadMethod::Multipart { .. }));
-    assert_eq!(report.checksum, ChecksumMode::Crc64Nvme);
+    assert_eq!(
+        report.checksum,
+        blob_beam::upload::UploadChecksum::Crc64Nvme
+    );
     assert_eq!(
         (report.source.as_deref(), report.size),
         (None, bytes.len() as u64)
@@ -480,7 +482,10 @@ async fn infeasible_writers_are_refused_before_anything_is_sent() {
     assert!(error.contains("memory budget"), "{error}");
     // a stream larger than R2 stores
     let mut r2 = writer_job(&mock, "k", Overwrite::Always);
-    r2.target.provider = S3Provider::R2;
+    let blob_beam::upload::UploadTarget::S3(target, _) = &mut r2.target else {
+        unreachable!()
+    };
+    target.provider = S3Provider::R2;
     let error = refused(WriterJob {
         part_size: StreamPartSize::SizeHint(6 << 40),
         ..r2
@@ -488,7 +493,10 @@ async fn infeasible_writers_are_refused_before_anything_is_sent() {
     assert!(error.contains("larger than"), "{error}");
     // a condition the provider may not honor
     let mut other = writer_job(&mock, "k", Overwrite::IfAbsent);
-    other.target.provider = S3Provider::Other;
+    let blob_beam::upload::UploadTarget::S3(target, _) = &mut other.target else {
+        unreachable!()
+    };
+    target.provider = S3Provider::Other;
     let error = refused(other);
     assert!(error.contains("conditional writes"), "{error}");
     // a size hint grows the part size until 10,000 parts cover it

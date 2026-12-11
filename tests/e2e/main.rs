@@ -9,6 +9,7 @@ mod dns_pool;
 mod download;
 mod gcs_auth;
 mod gcs_read;
+mod gcs_write;
 mod growing;
 mod list_objects;
 mod manifest;

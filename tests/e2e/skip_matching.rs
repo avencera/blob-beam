@@ -606,9 +606,11 @@ async fn streams_and_growing_files_cannot_skip() {
 
     let err = uploader
         .writer(WriterJob {
-            target: target(&mock, "stream"),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, "stream"),
+                Overwrite::IfChecksumDiffers,
+            ),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::IfChecksumDiffers,
             digest: StreamDigest::None,
             part_size: StreamPartSize::Default,
         })
@@ -622,9 +624,11 @@ async fn streams_and_growing_files_cannot_skip() {
     let err = uploader
         .prepare_growing(GrowingJob {
             source: GrowingFile::open(&path, follow).unwrap(),
-            target: target(&mock, "growing"),
+            target: blob_beam::upload::UploadTarget::s3(
+                target(&mock, "growing"),
+                Overwrite::IfChecksumDiffers,
+            ),
             metadata: ObjectMetadata::new(),
-            overwrite: Overwrite::IfChecksumDiffers,
             digest: StreamDigest::None,
             expected_len: 10,
         })

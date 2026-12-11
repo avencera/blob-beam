@@ -44,13 +44,13 @@ impl GcsTransportMode {
     }
 }
 
-/// A write or multipart administration request for a read-only target
+/// An S3 multipart administration request for Cloud Storage
 #[derive(Debug)]
 pub struct UnsupportedGcsWrite;
 
 impl std::fmt::Display for UnsupportedGcsWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("gs:// supports downloads only, use an s3:// target for uploads")
+        f.write_str("multipart upload administration requires an s3:// target")
     }
 }
 

@@ -1,6 +1,6 @@
 //! High-throughput, resumable blob downloads from AWS S3, S3-compatible stores (R2, B2, MinIO,
 //! Wasabi, Tigris, GCS interop), CloudFront signed URLs, GCS and plain HTTPS, and checksummed
-//! uploads to S3
+//! uploads to S3 and Google Cloud Storage
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
 //! over one HTTP/1.1 connection each, writes them positionally into a locked
@@ -13,7 +13,9 @@
 //! anywhere is a [`types::RedactedUrl`]
 //!
 //! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
-//! [`upload::UploadPlan`] to S3 through one global two-lane scheduler: LPT-ordered multipart
+//! [`upload::UploadPlan`] to S3 or GCS through one global two-lane scheduler. Cloud Storage uses
+//! XML PUT or ordered JSON resumable writes with CRC32C and generation conditions.
+//! S3 uses LPT-ordered multipart
 //! sessions sharing an oldest-open-first part queue alongside an independent small-PUT lane,
 //! CRC-64/NVME checked end to end, optional single-pass or hash-ahead BLAKE3 (including split
 //! ranges and whole-file digests), conditional writes, journaled resume, and lost replies

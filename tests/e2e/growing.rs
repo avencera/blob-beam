@@ -84,9 +84,8 @@ fn growing_job(
 ) -> GrowingJob {
     GrowingJob {
         source,
-        target: target(mock, key),
+        target: blob_beam::upload::UploadTarget::s3(target(mock, key), Overwrite::Always),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::Always,
         digest,
         expected_len,
     }

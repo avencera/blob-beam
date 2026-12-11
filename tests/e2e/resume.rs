@@ -813,7 +813,10 @@ async fn an_object_stored_meanwhile_is_skipped_and_its_journaled_upload_aborted(
     let mark = mock.mark();
     let (uploader, events) = setup.uploader(POW2_PART);
     let skipping = UploadJob {
-        overwrite: Overwrite::IfChecksumDiffers,
+        target: blob_beam::upload::UploadTarget::s3(
+            crate::upload::target(&mock, "six"),
+            Overwrite::IfChecksumDiffers,
+        ),
         ..report_job(&path, &mock, "six")
     };
     let report = run(&uploader, skipping).await;

@@ -221,9 +221,8 @@ fn plan(args: &UploadArgs) -> Result<StagedPlan> {
             keys.push(file.rel_path.to_string());
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred(&file.path)?,
-                target: target(base)?,
+                target: blob_beam::upload::UploadTarget::s3(target(base)?, Overwrite::Always),
                 metadata: ObjectMetadata::new(),
-                overwrite: Overwrite::Always,
                 digest: digest.clone(),
             });
             continue;
@@ -245,9 +244,11 @@ fn plan(args: &UploadArgs) -> Result<StagedPlan> {
             keys.push(format!("{}.part-{index:04}", file.rel_path));
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred_range(&file.path, range)?,
-                target: target(format!("{base}.part-{index:04}"))?,
+                target: blob_beam::upload::UploadTarget::s3(
+                    target(format!("{base}.part-{index:04}"))?,
+                    Overwrite::Always,
+                ),
                 metadata: metadata.clone(),
-                overwrite: Overwrite::Always,
                 digest: digest.clone(),
             });
         }

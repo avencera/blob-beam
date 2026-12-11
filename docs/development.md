@@ -11,6 +11,27 @@ just package       # the crate as crates.io receives it, built as a dependency w
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
 
+## Cloud Storage writes
+
+Run `cargo test --locked --test e2e gcs_write` for the loopback tests. They bind a
+test credential provider to the emulator. The ordinary read emulator stays unsigned.
+
+The ignored `live_resumable_finalization_barriers` test needs an authenticated
+gcloud CLI and a disposable bucket named `bbgcs-<12 hex digits>-data`.
+Set `CLOUDSDK_CORE_PROJECT` to the project ID, `BB_GCS_RACE_BUCKET` to the bucket
+name and `GOOGLE_OAUTH_ACCESS_TOKEN` to a Google OAuth token. The test writes
+two objects with a random prefix. Remove the bucket and its contents on exit.
+
+```sh
+cargo test --locked --test e2e gcs_write::live_resumable_finalization_barriers -- --ignored --exact --nocapture
+```
+
+On December 11, 2026, the live test passed both conditions in a regional
+STANDARD bucket. After GCS acknowledged 8 MiB with 308, a competing write
+created the first key or replaced the second. Both final PUTs returned 412.
+Both competing generations and their bytes remained intact. This permits
+direct conditional resumable uploads.
+
 ## Benchmarks
 
 `just bench-upload` runs the `#[ignore]`d harness in `tests/bench_upload.rs` against an

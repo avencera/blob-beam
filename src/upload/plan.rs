@@ -179,11 +179,11 @@ impl BulkUploadReport {
         }
     }
 
-    /// Whether any object ended in [`UploadOutcome::Conflict`] or [`UploadOutcome::Unknown`]
+    /// Whether any object lacks confirmation or has local work pending
     pub fn has_unsettled(&self) -> bool {
         self.objects
             .iter()
-            .any(|object| !object.outcome.holds_source())
+            .any(|object| !object.outcome.holds_source() || object.cleanup_pending.is_some())
     }
 
     /// Objects [`crate::upload::Overwrite::IfChecksumDiffers`] found already stored
@@ -192,7 +192,12 @@ impl BulkUploadReport {
     pub fn already_stored(&self) -> usize {
         self.objects
             .iter()
-            .filter(|object| matches!(object.outcome, UploadOutcome::Skipped { .. }))
+            .filter(|object| {
+                matches!(
+                    object.outcome,
+                    UploadOutcome::Skipped { .. } | UploadOutcome::GcsSkipped { .. }
+                )
+            })
             .count()
     }
 }
@@ -252,13 +257,25 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
     let mut seen_logical: HashSet<(String, String, String)> = HashSet::with_capacity(count);
     let mut seen_urls: HashSet<String> = HashSet::with_capacity(count);
     for (index, target) in targets.enumerate() {
-        let logical = (
-            endpoint_label(&target.endpoint),
-            target.bucket.to_string(),
-            target.key.to_string(),
-        );
-        let url = target
-            .url()
+        let (logical, url) = match target {
+            super::UploadTarget::S3(t, _) => (
+                (
+                    endpoint_label(&t.endpoint),
+                    t.bucket.to_string(),
+                    t.key.to_string(),
+                ),
+                t.url(),
+            ),
+            super::UploadTarget::Gcs(t, _) => (
+                (
+                    "gs".to_owned(),
+                    t.identity().bucket.to_string(),
+                    t.identity().object.to_string(),
+                ),
+                super::gcs::object_url(t),
+            ),
+        };
+        let url = url
             .wrap_err_with(|| format!("plan object {index} ({target})"))?
             .expose()
             .to_string();
@@ -428,7 +445,10 @@ fn group_report_part_size(
     let mut any_multipart = false;
     for &job_idx in job_indices {
         let job = &plan.jobs[job_idx];
-        let provider = job.target.provider;
+        let super::UploadTarget::S3(target, _) = &job.target else {
+            continue;
+        };
+        let provider = target.provider;
         let len = job.source.len();
         let single_max = config.single_put_max.get().min(provider.max_request());
         let is_multipart = !(len <= single_max && uploader.pool_fits(len));

@@ -2,7 +2,7 @@
 //! [`ChunkedHash`], which hashes byte ranges of a file before upload: each range is cut into
 //! power-of-two chunks from its own start, the chunks are read and hashed on several threads at
 //! once, and each range's chunk values are merged into its BLAKE3 with [`PartTree`] (and, when
-//! asked, its chunk CRC-64/NVMEs into the range's CRC)
+//! asked, its chunk checksums into the range's CRC)
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -11,11 +11,63 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::checksum::Crc64Nvme;
+use super::ChecksumMode;
+use crate::checksum::{Crc32c, Crc64Nvme};
 pub(crate) use crate::digest::{PartHash, PartTree};
 use crate::types::Blake3Hex;
 use crate::upload::file::LocalRange;
 use crate::upload::metadata::MetadataName;
+
+/// The checksum requested for an upload or a hash pass
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadChecksum {
+    /// No checksum
+    None,
+    /// S3 full-object checksum
+    Crc64Nvme,
+    /// Google Cloud Storage full-object checksum
+    Crc32c,
+}
+
+impl From<ChecksumMode> for UploadChecksum {
+    fn from(value: ChecksumMode) -> Self {
+        match value {
+            ChecksumMode::None => Self::None,
+            ChecksumMode::Crc64Nvme => Self::Crc64Nvme,
+        }
+    }
+}
+impl UploadChecksum {
+    fn compute(self, bytes: &[u8]) -> RangeChecksum {
+        match self {
+            Self::None => RangeChecksum::None,
+            Self::Crc64Nvme => RangeChecksum::Nvme(Crc64Nvme::of(bytes)),
+            Self::Crc32c => RangeChecksum::Castagnoli(Crc32c::of(bytes)),
+        }
+    }
+}
+
+/// The checksum of exactly one contiguous range
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeChecksum {
+    /// No checksum requested
+    None,
+    /// CRC-64/NVME
+    Nvme(Crc64Nvme),
+    /// CRC-32C
+    Castagnoli(Crc32c),
+}
+impl RangeChecksum {
+    fn combine(self, next: Self, len: u64) -> Result<Self> {
+        Ok(match (self, next) {
+            (Self::None, Self::None) => Self::None,
+            (Self::Nvme(a), Self::Nvme(b)) => Self::Nvme(a.combine(b, len)),
+            (Self::Castagnoli(a), Self::Castagnoli(b)) => Self::Castagnoli(a.combine(b, len)),
+            _ => eyre::bail!("inconsistent checksum algorithms within one range"),
+        })
+    }
+}
 
 /// Whether an upload also computes the object's BLAKE3
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,11 +142,11 @@ enum ChunkHashing {
 }
 
 /// A byte range [`ChunkedHash::hash_ranges`] hashes, and whether it also takes the range's
-/// CRC-64/NVME in the same pass
+/// provider checksum in the same pass
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HashRange {
     pub(crate) range: LocalRange,
-    pub(crate) crc: bool,
+    pub(crate) crc: UploadChecksum,
 }
 
 /// What [`ChunkedHash::hash_ranges`] gives for one [`HashRange`]
@@ -102,11 +154,11 @@ pub(crate) struct HashRange {
 pub(crate) struct RangeDigest {
     pub(crate) blake3: Blake3Hex,
     /// Set exactly when [`HashRange::crc`] asked for it
-    pub(crate) crc: Option<Crc64Nvme>,
+    pub(crate) crc: RangeChecksum,
 }
 
-/// One chunk's BLAKE3 subtree hash and, when its range asked, its CRC-64/NVME
-type ChunkValue = (PartHash, Option<Crc64Nvme>);
+/// One chunk's BLAKE3 subtree hash and, when its range asked, its provider checksum
+type ChunkValue = (PartHash, RangeChecksum);
 
 /// A [`ChunkValue`] with its range index and chunk number in that range
 type ChunkDigest = (usize, u64, ChunkValue);
@@ -154,7 +206,7 @@ impl ChunkedHash {
         hashing: ChunkHashing::OnReader,
     };
 
-    /// The BLAKE3 of each range of one input, in order, with the CRC-64/NVME of each range that
+    /// The BLAKE3 of each range of one input, in order, with the checksum of each range that
     /// asks for it; `read` fills a buffer from a file offset and fails if the input is shorter.
     /// Returns `Ok(None)` once `stopped` says so, checked before every chunk
     pub(crate) fn hash_ranges<R, S>(
@@ -199,7 +251,7 @@ impl ChunkedHash {
                         #[cfg(any(not(feature = "mmap"), test))]
                         ChunkHashing::OnReader => tree.hash_part(target.part, bytes),
                     };
-                    let crc = ranges[target.range].crc.then(|| Crc64Nvme::of(bytes));
+                    let crc = ranges[target.range].crc.compute(bytes);
                     hashes.push((target.range, target.part, (hash, crc)));
                 }
             }
@@ -260,21 +312,13 @@ impl ChunkedHash {
                     .expect("every chunk of every range was read");
                 let hashes: Vec<PartHash> = chunks.iter().map(|&(hash, _)| hash).collect();
                 // chunks are cut from the range's start, so each is `chunk` bytes but the last
-                let crc = chunks
-                    .iter()
-                    .enumerate()
-                    .map(|(part, &(_, crc))| {
+                let crc = chunks.iter().enumerate().skip(1).try_fold(
+                    chunks[0].1,
+                    |whole, (part, &(_, crc))| {
                         let from = part as u64 * self.chunk;
-                        crc.map(|crc| (crc, (range.len - from).min(self.chunk)))
-                    })
-                    .try_fold(None, |whole: Option<Crc64Nvme>, chunk| {
-                        let (crc, len) = chunk?;
-                        Some(Some(match whole {
-                            None => crc,
-                            Some(before) => before.combine(crc, len),
-                        }))
-                    })
-                    .flatten();
+                        whole.combine(crc, (range.len - from).min(self.chunk))
+                    },
+                )?;
                 Ok(RangeDigest {
                     blake3: tree.finish(&hashes)?,
                     crc,
@@ -333,14 +377,18 @@ mod tests {
         }
     }
 
-    /// Every other range of `ranges` (the first, third, ...) also asks for its CRC
+    /// Rotate through both checksums and the hash-only mode
     fn hash_ranges(ranges: &[LocalRange]) -> Vec<HashRange> {
         ranges
             .iter()
             .enumerate()
             .map(|(index, &range)| HashRange {
                 range,
-                crc: index % 2 == 0,
+                crc: match index % 3 {
+                    0 => UploadChecksum::Crc64Nvme,
+                    1 => UploadChecksum::Crc32c,
+                    _ => UploadChecksum::None,
+                },
             })
             .collect()
     }
@@ -372,7 +420,7 @@ mod tests {
                 let bytes = &data[start..start + hashed.range.len as usize];
                 RangeDigest {
                     blake3: Blake3Hex::from_bytes(*blake3::hash(bytes).as_bytes()),
-                    crc: hashed.crc.then(|| Crc64Nvme::of(bytes)),
+                    crc: hashed.crc.compute(bytes),
                 }
             })
             .collect()

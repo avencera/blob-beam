@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clap::builder::{BoolishValueParser, TypedValueParser};
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use eyre::{WrapErr, bail, eyre};
 
@@ -25,26 +26,27 @@ use crate::engine::{
     DownloadJob, DownloadOutcome, DownloadReport, EventSink, FetchConfig, Fetcher, Verification,
     WriteMode,
 };
-use crate::gcs_auth::GcsAuth;
+use crate::gcs::{GcsBucketTarget, Generation};
+use crate::gcs_auth::{BearerAuth, GcsAuth};
 use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
 use crate::s3proto::{ETag, S3Timestamp};
 use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
-use crate::source::{
-    Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, S3Key, SourceResolver,
-};
+use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
 use crate::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
-    AbortOutcome, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
-    JournaledUpload, MetadataName, MultipartUploadInfo, ObjectMetadata, Overwrite, PartSize,
-    PayloadSigning, S3BucketTarget, S3ObjectTarget, S3Provider, SinglePutMax, StateDir,
-    StreamDigest, StreamPartSize, UploadBudget, UploadConfig, UploadEvent, UploadEventSink,
-    UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome, UploadPlan, UploadReport, UploadSource,
-    Uploader, WriterJob, endpoint_label, walk_tree,
+    AbortOutcome, BucketTarget, BulkUploadOptions, BulkUploadReport, ChecksumMode, ContentDigest,
+    ContentHeader, GcsWritePolicy, JournaledUpload, ListedEntry, MetadataName, MultipartUploadInfo,
+    ObjectMetadata, Overwrite, PartSize, PayloadSigning, S3BucketTarget, S3ObjectTarget,
+    S3Provider, SinglePutMax, StateDir, StreamDigest, StreamPartSize, UploadBudget, UploadConfig,
+    UploadEvent, UploadEventSink, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome,
+    UploadPlan, UploadReport, UploadSource, UploadTarget, Uploader, WritePrecondition, WriterJob,
+    endpoint_label, walk_tree,
 };
+
 /// The result every command returns; errors print as `color-eyre` reports
 pub use eyre::Result;
 
@@ -56,7 +58,7 @@ pub const DEFAULT_NAME: &str = "blob-beam";
 #[command(
     name = DEFAULT_NAME,
     version,
-    about = "Fast resumable downloads from S3, S3-compatible stores, CloudFront, GCS and HTTPS, and checksummed uploads to S3"
+    about = "Fast resumable downloads from S3, S3-compatible stores, CloudFront, GCS and HTTPS, and checksummed uploads to S3 and GCS"
 )]
 pub struct Cli {
     /// The program name that prefixes progress lines on stderr
@@ -132,7 +134,8 @@ struct S3Args {
     #[arg(long)]
     region: Option<String>,
     /// Always address buckets path-style (automatic for IP/localhost endpoints and dotted buckets)
-    #[arg(long, env = "AWS_S3_FORCE_PATH_STYLE")]
+    /// [env: AWS_S3_FORCE_PATH_STYLE]
+    #[arg(long)]
     path_style: bool,
     /// Send unsigned requests even when AWS or Google credentials exist
     #[arg(long)]
@@ -186,13 +189,13 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// Upload one local FILE to an s3://bucket/key TARGET (one PUT, or a multipart upload);
+    /// Upload one local FILE to an s3:// or gs:// TARGET
     /// FILE `-` streams stdin until it closes
     Put {
         /// A local file, or `-` for stdin (streamed as it arrives: no journal and no resume, and
         /// a killed run leaves its multipart upload for `uploads abort` or a lifecycle rule)
         file: PathBuf,
-        /// An s3://bucket/key URL
+        /// An s3://bucket/key or gs://bucket/key URL
         // parsed after clap, like get's source
         #[arg(value_name = "TARGET")]
         target: String,
@@ -201,11 +204,11 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// Upload every regular file under DIR to an s3://bucket/prefix/
+    /// Upload every regular file under DIR to an s3:// or gs:// prefix
     PutTree {
         dir: PathBuf,
-        /// An s3://bucket/prefix/ URL
-        prefix: S3PrefixUrl,
+        /// An s3://bucket/prefix/ or gs://bucket/prefix/ URL
+        prefix: PrefixUrl,
         #[command(flatten)]
         tree: PutTreeArgs,
         #[command(flatten)]
@@ -351,10 +354,10 @@ impl StateDirArg {
 /// How `put-tree` decides whether an object already in the bucket is skipped
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum SkipExisting {
-    /// One `ListObjectsV2` of the prefix; skip files whose remote object has the same size
+    /// List the prefix and skip objects of the same size
     Size,
     /// One HEAD per file; skip files whose remote object has the same size, metadata and
-    /// full-object CRC64NVME, read once to compare, and replace the others
+    /// full-object checksum, read once to compare, and replace the others
     Checksum,
 }
 
@@ -362,13 +365,22 @@ enum SkipExisting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PutSkipExisting {
     /// One HEAD; skip the file if the remote object has the same size, metadata and
-    /// full-object CRC64NVME (the file is read once to compare), and replace it otherwise
+    /// full-object checksum (the file is read once to compare), and replace it otherwise
     Checksum,
 }
 
 #[derive(Args)]
 struct UploadSharedArgs {
-    /// User metadata, sent as x-amz-meta-NAME (repeatable)
+    /// Local directory for receipts and BLAKE3 by GCS object generation
+    #[arg(long, value_name = "DIR")]
+    gcs_sidecars: Option<PathBuf>,
+    /// Media type of the stored GCS object
+    #[arg(long)]
+    content_type: Option<String>,
+    /// Encoding of the stored GCS bytes
+    #[arg(long)]
+    content_encoding: Option<String>,
+    /// User metadata (repeatable)
     #[arg(long = "meta", value_name = "NAME=VALUE")]
     meta: Vec<String>,
     /// Part size for multipart uploads, 5MiB to 5GiB (grown if 10,000 parts would not cover the file)
@@ -380,7 +392,7 @@ struct UploadSharedArgs {
     /// Files up to this size go as one PUT
     #[arg(long, default_value = "64MiB")]
     single_put_max: ByteSize,
-    /// End-to-end checksum: crc64nvme or none [default: crc64nvme on AWS, none elsewhere]
+    /// S3 checksum override (GCS always uses CRC32C)
     #[arg(long)]
     checksum: Option<ChecksumMode>,
     /// The store behind the endpoint: aws, r2, minio or other [default: from the endpoint host]
@@ -409,11 +421,21 @@ struct UploadSharedArgs {
 }
 
 impl UploadSharedArgs {
+    fn check_s3(&self) -> Result<()> {
+        if self.gcs_sidecars.is_some()
+            || self.content_type.is_some()
+            || self.content_encoding.is_some()
+        {
+            bail!("--gcs-sidecars and content headers require gs://")
+        }
+        Ok(())
+    }
     fn config(&self, max_retries: u32, drop_page_cache: bool) -> Result<UploadConfig> {
         Ok(UploadConfig {
             budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
             single_put_max: SinglePutMax::new(self.single_put_max.0)?,
             checksum: self.checksum,
+            gcs_sidecars: self.gcs_sidecars.clone(),
             payload: if self.signed_payload {
                 PayloadSigning::Sha256
             } else {
@@ -442,6 +464,12 @@ impl UploadSharedArgs {
 
     fn metadata(&self) -> Result<ObjectMetadata> {
         let mut metadata = ObjectMetadata::new();
+        if let Some(v) = &self.content_type {
+            metadata.set_content_header(ContentHeader::Type, v)?;
+        }
+        if let Some(v) = &self.content_encoding {
+            metadata.set_content_header(ContentHeader::Encoding, v)?;
+        }
         for pair in &self.meta {
             metadata.insert_pair(pair)?;
         }
@@ -451,18 +479,21 @@ impl UploadSharedArgs {
 
 #[derive(Args)]
 struct PutArgs {
-    /// With FILE `-`: the size stdin is expected to reach, which grows the part size so 10,000
+    /// With FILE `-`: the expected length of stdin. On S3 this grows part size so 10,000
     /// parts cover it (without it, a stream may reach 10,000 parts of --part-size)
     #[arg(long, value_name = "BYTES")]
     size_hint: Option<ByteSize>,
-    /// Only create the object; if the key exists nothing is written (If-None-Match: *)
+    /// Replace a single GCS object only at this positive generation
+    #[arg(long, value_name = "N", conflicts_with_all = ["if_absent", "if_match", "skip_existing"])]
+    if_generation_match: Option<Generation>,
+    /// Only create the object if no live object exists
     #[arg(long, conflicts_with = "if_match")]
     if_absent: bool,
     /// Only replace the object with this ETag (If-Match); quotes are added when missing
     #[arg(long, value_name = "ETAG", value_parser = parse_etag_arg)]
     if_match: Option<ETag>,
-    /// Skip the upload when the object already holds the file's bytes (`checksum`: HEAD, then
-    /// compare the full-object CRC64NVME; not for `put -`)
+    /// Skip the upload when the object already holds the file's bytes (`checksum`: check metadata, then
+    /// compare the full-object checksum; not for `put -`)
     #[arg(long, value_enum, conflicts_with_all = ["if_absent", "if_match"])]
     skip_existing: Option<PutSkipExisting>,
     #[command(flatten)]
@@ -472,10 +503,10 @@ struct PutArgs {
 #[derive(Args)]
 struct PutTreeArgs {
     /// Skip objects already in the prefix (`size` lists the prefix once and skips size matches;
-    /// `checksum` HEADs each object and skips CRC64NVME matches, replacing the others)
+    /// `checksum` checks object metadata and the full checksum, replacing the others)
     #[arg(long, value_enum)]
     skip_existing: Option<SkipExisting>,
-    /// Only create each object; existing keys are not overwritten (If-None-Match: *)
+    /// Only create objects that have no live version
     #[arg(long)]
     if_absent: bool,
     /// Most multipart uploads open at once
@@ -501,6 +532,22 @@ fn parse_etag_arg(text: &str) -> Result<ETag> {
 }
 
 impl PutArgs {
+    fn gcs_policy(&self) -> Result<GcsWritePolicy> {
+        if self.if_match.is_some() {
+            bail!("--if-match is an S3 ETag condition, use --if-generation-match for GCS")
+        }
+        Ok(if self.skip_existing.is_some() {
+            GcsWritePolicy::SkipIfChecksumMatches
+        } else if self.if_absent {
+            GcsWritePolicy::Write(WritePrecondition::IfAbsent)
+        } else {
+            GcsWritePolicy::Write(self.if_generation_match.map_or(
+                WritePrecondition::Unconditional,
+                WritePrecondition::IfGenerationMatch,
+            ))
+        })
+    }
+
     fn overwrite(&self) -> Overwrite {
         match (&self.if_match, self.if_absent, self.skip_existing) {
             (Some(etag), _, _) => Overwrite::IfMatch(etag.clone()),
@@ -514,9 +561,7 @@ impl PutArgs {
 impl PutTreeArgs {
     fn overwrite(&self) -> Result<Overwrite> {
         match (self.skip_existing, self.if_absent) {
-            (Some(SkipExisting::Checksum), true) => bail!(
-                "--skip-existing checksum replaces objects whose bytes differ, which --if-absent never does; pick one"
-            ),
+            (Some(_), true) => bail!("--skip-existing conflicts with --if-absent, pick one"),
             (Some(SkipExisting::Checksum), false) => Ok(Overwrite::IfChecksumDiffers),
             (_, true) => Ok(Overwrite::IfAbsent),
             (_, false) => Ok(Overwrite::Always),
@@ -583,6 +628,12 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+fn path_style_default(value: &str) -> Result<bool> {
+    BoolishValueParser::new()
+        .parse_ref(&clap::Command::new("blob-beam"), None, value.as_ref())
+        .map_err(|_| eyre!("AWS_S3_FORCE_PATH_STYLE must be a boolean"))
+}
+
 /// Which remote schemes a command reads or writes, so only their credentials are looked for
 /// (and reported)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,6 +694,32 @@ impl S3Args {
         Ok(auth)
     }
 
+    async fn write_auth(
+        &self,
+        shared: &UploadSharedArgs,
+        program: &str,
+        quiet: bool,
+    ) -> Result<GcsAuth> {
+        if self.endpoint_url.is_some()
+            || self.region.is_some()
+            || self.profile.is_some()
+            || self.path_style
+            || shared.provider.is_some()
+            || shared.signed_payload
+            || shared.checksum.is_some()
+        {
+            bail!("S3 endpoint, signing, provider and checksum options cannot be used with gs://")
+        }
+        let GcsAuth::Bearer(source) = self.gcs_auth(program, quiet)? else {
+            bail!("GCS writes require credentials")
+        };
+        let provider = source
+            .provider()
+            .await?
+            .ok_or_else(|| eyre!("GCS writes require credentials"))?;
+        Ok(GcsAuth::Bearer(BearerAuth::Provider(provider)))
+    }
+
     fn resolver(&self, program: &str, quiet: bool, schemes: Schemes) -> Result<SourceResolver> {
         let endpoint = self
             .endpoint_url
@@ -655,7 +732,14 @@ impl S3Args {
             .or_else(|| env_var("AWS_REGION"))
             .or_else(|| env_var("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
-        let addressing = if self.path_style {
+        let addressing = if self.path_style
+            || schemes.s3
+                && env_var("AWS_S3_FORCE_PATH_STYLE")
+                    .as_deref()
+                    .map(path_style_default)
+                    .transpose()?
+                    .unwrap_or(false)
+        {
             Addressing::PathStyle
         } else {
             Addressing::Auto
@@ -863,6 +947,7 @@ fn print_upload(report: &UploadReport) {
         } => {
             let parts = match report.method {
                 UploadMethod::Single => "one PUT".to_string(),
+                UploadMethod::Resumable { .. } => "resumable".to_string(),
                 UploadMethod::Multipart { plan } => format!("{} parts", plan.count()),
             };
             let crc = crc64nvme.map_or(String::new(), |crc| format!(", CRC64NVME {crc}"));
@@ -892,6 +977,21 @@ fn print_upload(report: &UploadReport) {
                 report.elapsed_secs
             )
         }
+        UploadOutcome::GcsUploaded { receipt, .. } | UploadOutcome::GcsSkipped { receipt } => {
+            let verb = if matches!(report.outcome, UploadOutcome::GcsSkipped { .. }) {
+                "already stored"
+            } else {
+                "uploaded"
+            };
+            let digest = report
+                .blake3
+                .map_or(String::new(), |h| format!(", BLAKE3 {h}"));
+            format!(
+                "{verb}: {object}, generation {}, CRC32C {}{digest}",
+                receipt.generation(),
+                receipt.crc32c()
+            )
+        }
         UploadOutcome::Conflict => format!("conflict: {object} was not written"),
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
@@ -901,7 +1001,7 @@ fn print_upload(report: &UploadReport) {
 /// Streams stdin to `target` through an [`UploadWriter`] until stdin closes
 async fn put_stdin(
     uploader: &Uploader,
-    target: S3ObjectTarget,
+    target: UploadTarget,
     put: &PutArgs,
 ) -> Result<UploadReport> {
     if put.shared.blake3_meta.is_some() {
@@ -912,7 +1012,6 @@ async fn put_stdin(
     let mut writer = uploader.writer(WriterJob {
         target,
         metadata: put.shared.metadata()?,
-        overwrite: put.overwrite(),
         digest: if put.shared.blake3 {
             StreamDigest::Report
         } else {
@@ -1296,21 +1395,37 @@ impl Cli {
                 put,
                 s3,
             } => {
-                let object = match target.parse::<ObjectSource>()? {
-                    ObjectSource::S3(object) => object,
-                    ObjectSource::Gcs(_) => return Err(crate::gcs::UnsupportedGcsWrite.into()),
-                    ObjectSource::Http(_) => bail!("put needs an s3://bucket/key target"),
+                let target = match target.parse::<ObjectSource>()? {
+                    ObjectSource::Http(_) => bail!("put needs an s3:// or gs:// target"),
+                    ObjectSource::S3(object) => {
+                        if put.if_generation_match.is_some() {
+                            bail!("--if-generation-match requires a gs:// target")
+                        }
+                        put.shared.check_s3()?;
+                        let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
+                        let mut target = S3ObjectTarget::new(
+                            resolver.s3_endpoint,
+                            object.bucket,
+                            object.key,
+                            resolver.s3_auth,
+                        );
+                        if let Some(provider) = put.shared.provider {
+                            target.provider = provider;
+                        }
+                        UploadTarget::s3(target, put.overwrite())
+                    }
+                    ObjectSource::Gcs(object) => {
+                        let policy = put.gcs_policy()?;
+                        if file.as_os_str() == "-" && put.skip_existing.is_some() {
+                            bail!("--skip-existing requires a closed file")
+                        }
+                        let auth = s3.write_auth(&put.shared, program, engine.quiet).await?;
+                        UploadTarget::gcs(
+                            GcsBucketTarget::new(object.bucket, auth).object(object.object),
+                            policy,
+                        )
+                    }
                 };
-                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
-                let mut target = S3ObjectTarget::new(
-                    resolver.s3_endpoint,
-                    object.bucket,
-                    object.key,
-                    resolver.s3_auth,
-                );
-                if let Some(provider) = put.shared.provider {
-                    target.provider = provider;
-                }
                 let display = target.to_string();
                 let uploader = engine.uploader(
                     program,
@@ -1331,7 +1446,7 @@ impl Cli {
                         source: UploadSource::open(file)?,
                         target,
                         metadata: put.shared.metadata()?,
-                        overwrite: put.overwrite(),
+
                         digest: put.shared.digest()?,
                     })?;
                     uploader.upload(&prepared).await
@@ -1355,8 +1470,14 @@ impl Cli {
                 } else {
                     print_upload(&report);
                 }
+                if report.cleanup_pending.is_some() {
+                    bail!("{display}: confirmed, but the local receipt could not be saved")
+                }
                 match &report.outcome {
-                    UploadOutcome::Uploaded { .. } | UploadOutcome::Skipped { .. } => {}
+                    UploadOutcome::Uploaded { .. }
+                    | UploadOutcome::Skipped { .. }
+                    | UploadOutcome::GcsUploaded { .. }
+                    | UploadOutcome::GcsSkipped { .. } => {}
                     UploadOutcome::Conflict => {
                         bail!("{display}: the write condition failed; nothing was written")
                     }
@@ -1371,57 +1492,71 @@ impl Cli {
                 tree,
                 s3,
             } => {
-                let files = walk_tree(dir)?;
-                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
+                let overwrite = tree.overwrite()?;
+                let bucket = match prefix {
+                    PrefixUrl::S3(_) => {
+                        tree.shared.check_s3()?;
+                        prefix.bucket(&s3.resolver(program, engine.quiet, Schemes::S3)?)
+                    }
+                    PrefixUrl::Gcs(url) => BucketTarget::Gcs(GcsBucketTarget::new(
+                        url.bucket().clone(),
+                        s3.write_auth(&tree.shared, program, engine.quiet).await?,
+                    )),
+                };
+                let metadata = tree.shared.metadata()?;
+                let digest = tree.shared.digest()?;
                 let uploader = engine.uploader(
                     program,
                     tree.shared
                         .config(engine.max_retries, engine.drop_page_cache)?,
                 )?;
+                let files = walk_tree(dir)?;
                 let existing: HashMap<String, u64> = match tree.skip_existing {
-                    Some(SkipExisting::Size) => {
-                        let bucket = S3BucketTarget {
-                            endpoint: resolver.s3_endpoint.clone(),
-                            bucket: prefix.bucket.clone(),
-                            auth: resolver.s3_auth.clone(),
-                        };
-                        uploader
-                            .list_objects(&bucket, prefix.prefix.as_str(), None)
-                            .await?
-                            .into_iter()
-                            .filter(|object| !object.key.ends_with('/'))
-                            .map(|object| (object.key, object.size))
-                            .collect()
-                    }
-                    Some(SkipExisting::Checksum) | None => HashMap::new(),
+                    Some(SkipExisting::Size) => uploader
+                        .list_objects(&bucket, prefix.prefix(), None)
+                        .await?
+                        .into_iter()
+                        .map(|item| match item {
+                            ListedEntry::S3(o) => (o.key, o.size),
+                            ListedEntry::Gcs(o) => {
+                                (o.identity().object.to_string(), o.stored_size())
+                            }
+                        })
+                        .collect(),
+                    _ => HashMap::new(),
                 };
-                let metadata = tree.shared.metadata()?;
-                let overwrite = tree.overwrite()?;
-                let digest = tree.shared.digest()?;
                 let mut plan = UploadPlan::default();
                 let mut skipped = 0usize;
                 for file in files {
-                    let key_text = format!("{}{}", prefix.prefix.as_str(), file.rel_path);
-                    let key: S3Key = key_text.parse()?;
+                    let key = format!("{}{}", prefix.prefix(), file.rel_path);
+                    let target = match &bucket {
+                        BucketTarget::S3(b) => {
+                            let mut t = b.object(key.parse()?);
+                            if let Some(provider) = tree.shared.provider {
+                                t.provider = provider;
+                            }
+                            UploadTarget::s3(t, overwrite.clone())
+                        }
+                        BucketTarget::Gcs(b) => {
+                            let policy = if tree.if_absent {
+                                GcsWritePolicy::Write(WritePrecondition::IfAbsent)
+                            } else if matches!(tree.skip_existing, Some(SkipExisting::Checksum)) {
+                                GcsWritePolicy::SkipIfChecksumMatches
+                            } else {
+                                GcsWritePolicy::Write(WritePrecondition::Unconditional)
+                            };
+                            UploadTarget::gcs(b.object(key.parse()?), policy)
+                        }
+                    };
                     let source = UploadSource::deferred(&file.path)?;
-                    if existing.get(key.as_str()) == Some(&source.len()) {
+                    if existing.get(&key) == Some(&source.len()) {
                         skipped += 1;
                         continue;
-                    }
-                    let mut target = S3ObjectTarget::new(
-                        resolver.s3_endpoint.clone(),
-                        prefix.bucket.clone(),
-                        key,
-                        resolver.s3_auth.clone(),
-                    );
-                    if let Some(provider) = tree.shared.provider {
-                        target.provider = provider;
                     }
                     plan.jobs.push(UploadJob {
                         source,
                         target,
                         metadata: metadata.clone(),
-                        overwrite: overwrite.clone(),
                         digest: digest.clone(),
                     });
                 }
@@ -1448,7 +1583,10 @@ impl Cli {
                     }
                 };
                 report.skipped = skipped;
-                let place = format!("s3://{}/{}", prefix.bucket, prefix.prefix.as_str());
+                let place = match &bucket {
+                    BucketTarget::S3(b) => format!("s3://{}/{}", b.bucket, prefix.prefix()),
+                    BucketTarget::Gcs(b) => format!("gs://{}/{}", b.bucket(), prefix.prefix()),
+                };
                 print_bulk_upload(&report, engine.json, &place)?;
                 if report.has_unsettled() {
                     let conflicts = report
@@ -1461,8 +1599,13 @@ impl Cli {
                         .iter()
                         .filter(|o| matches!(o.outcome, UploadOutcome::Unknown { .. }))
                         .count();
+                    let pending = report
+                        .objects
+                        .iter()
+                        .filter(|o| o.cleanup_pending.is_some())
+                        .count();
                     bail!(
-                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects",
+                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects, {pending} local receipts pending",
                         report.objects.len()
                     );
                 }
@@ -1599,22 +1742,76 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn put_help_documents_path_style_environment() {
+        let help = Cli::try_parse_as("bb", ["bb", "put", "--help"])
+            .err()
+            .unwrap();
+        assert!(help.to_string().contains("AWS_S3_FORCE_PATH_STYLE"));
+        for value in ["true", "1", "YES", "on"] {
+            assert!(path_style_default(value).unwrap());
+        }
+        assert!(!path_style_default("off").unwrap());
+        assert!(path_style_default("typo").is_err());
+    }
+
     #[tokio::test]
-    async fn gcs_rejects_writes_and_unsupported_routes_before_io() {
-        for file in ["missing-file", "-"] {
-            let cli = Cli::try_parse_as("bb", ["bb", "put", file, "gs://bucket/key"]).unwrap();
-            let err = cli.execute().await.unwrap_err();
-            assert!(err.is::<crate::gcs::UnsupportedGcsWrite>());
-        }
-        for args in [
-            ["bb", "put-tree", "missing-dir", "gs://bucket/"],
-            ["bb", "uploads", "list", "gs://bucket/"],
+    async fn invalid_writes_and_unsupported_routes_fail_before_io() {
+        for (flags, expected) in [
+            (&["--if-match", "abc"][..], "--if-generation-match"),
+            (&["--no-sign-request"], "credentials"),
+            (&["--checksum", "crc64nvme"], "S3"),
+            (&["--signed-payload"], "S3"),
+            (&["--endpoint-url", "http://bad"], "S3"),
+            (&["--path-style"], "S3"),
+            (&["--profile", "x"], "S3"),
+            (&["--provider", "aws"], "S3"),
         ] {
+            let args = ["bb", "put", "missing-file", "gs://bucket/key"]
+                .into_iter()
+                .chain(flags.iter().copied());
             let err = Cli::try_parse_as("bb", args)
-                .err()
-                .expect("GCS write target");
-            assert!(err.to_string().contains("downloads only"));
+                .unwrap()
+                .execute()
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
         }
+        for flags in [
+            &["--if-generation-match", "0"][..],
+            &["--if-generation-match", "+2"],
+            &["--if-generation-match", "9223372036854775808"],
+            &["--if-absent", "--if-generation-match", "2"],
+            &["--skip-existing", "checksum", "--if-generation-match", "2"],
+        ] {
+            let err = Cli::try_parse_as(
+                "bb",
+                ["bb", "put", "-", "gs://bucket/key"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("--if-generation-match"));
+        }
+        assert_eq!(
+            Cli::try_parse_as(
+                "bb",
+                [
+                    "bb",
+                    "put-tree",
+                    "dir",
+                    "gs://bucket/",
+                    "--if-generation-match",
+                    "2"
+                ]
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            ErrorKind::UnknownArgument
+        );
+        assert!(Cli::try_parse_as("bb", ["bb", "uploads", "list", "gs://bucket/"]).is_err());
         let cli = Cli::try_parse_as(
             "bb",
             [

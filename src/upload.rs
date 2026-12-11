@@ -1,4 +1,4 @@
-//! S3 uploads: one local file, a byte range of one, or a multi-object [`UploadPlan`] through
+//! S3 and Google Cloud Storage uploads: one local file, a byte range of one, or a multi-object [`UploadPlan`] through
 //! one global two-lane scheduler
 //!
 //! [`Uploader::prepare`] turns an [`UploadJob`] into a [`PreparedUpload`] only if it can run:
@@ -19,7 +19,10 @@
 //! [`Transport`], so disk reads never hold a connection and reading one part overlaps sending
 //! another.
 //!
-//! # Resume
+//! GCS jobs use [`UploadTarget::gcs`] and a [`GcsWritePolicy`]. They verify the generation,
+//! length and CRC32C. Resumable sessions recover offsets during a run and have no journal.
+//!
+//! # S3 resume
 //!
 //! A multipart upload keeps a journal in [`UploadConfig::state_dir`] (see [`StateDir`]): the
 //! upload ID (saved before any part is sent), the write marker, acknowledged parts (saved
@@ -57,9 +60,8 @@
 //! metadata.insert("run", "2026-12-01")?;
 //! let prepared = uploader.prepare(UploadJob {
 //!     source: UploadSource::open("/data/x.bin")?,
-//!     target,
+//!     target: blob_beam::upload::UploadTarget::s3(target,Overwrite::IfAbsent),
 //!     metadata,
-//!     overwrite: Overwrite::IfAbsent,
 //!     digest: ContentDigest::Report,
 //! })?;
 //! let report = uploader.upload(&prepared).await?;
@@ -67,6 +69,7 @@
 //! match report.outcome {
 //!     UploadOutcome::Uploaded { etag, .. } => println!("uploaded, ETag {etag}"),
 //!     UploadOutcome::Skipped { etag, .. } => println!("already stored, ETag {etag}"),
+//!     UploadOutcome::GcsUploaded { .. } | UploadOutcome::GcsSkipped { .. } => unreachable!(),
 //!     UploadOutcome::Conflict => println!("the key already exists"),
 //!     UploadOutcome::Unknown { reason } => println!("could not tell: {reason}"),
 //! }
@@ -154,6 +157,7 @@ use crate::types::{Blake3Hex, RedactedUrl};
 
 pub(crate) mod digest;
 mod file;
+mod gcs;
 mod growing;
 mod journal;
 mod limits;
@@ -165,8 +169,12 @@ mod session;
 mod streaming;
 mod target;
 
-pub use digest::ContentDigest;
+use crate::gcs::{GcsObjectTarget, Generation};
+pub use digest::{ContentDigest, RangeChecksum, UploadChecksum};
 pub use file::{FileIdentity, LocalRange, ReadMode, UploadSource};
+pub use gcs::{
+    ConditionalWriteUnavailable, GcsInfo, GcsReceipt, GcsWritePolicy, WritePrecondition,
+};
 pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
 pub use limits::{
@@ -178,7 +186,8 @@ pub use listing::{
     AbortOutcome, BucketTarget, ListBucket, ListedEntry, MultipartUploadInfo, S3BucketTarget,
 };
 pub use metadata::{
-    META_PREFIX, MetadataName, ObjectMetadata, USER_METADATA_LIMIT, WRITE_MARKER_NAME, WriteMarker,
+    ContentHeader, META_PREFIX, MetadataName, ObjectMetadata, USER_METADATA_LIMIT,
+    WRITE_MARKER_NAME, WriteMarker,
 };
 pub use plan::{
     BulkUploadOptions, BulkUploadReport, DEFAULT_HASH_AHEAD_BYTES, DEFAULT_MAX_OPEN_UPLOADS,
@@ -210,8 +219,7 @@ pub struct UploadConfig {
     pub budget: UploadBudget,
     /// Objects up to this size go as one `PutObject`
     pub single_put_max: SinglePutMax,
-    /// The checksum to send; `None` uses the provider's default (CRC64NVME on AWS, none
-    /// elsewhere until tested)
+    /// S3 checksum override. Leave unset for GCS, which always uses CRC32C
     pub checksum: Option<ChecksumMode>,
     /// Whether bodies are signed (SHA-256) or sent as `UNSIGNED-PAYLOAD`
     pub payload: PayloadSigning,
@@ -224,6 +232,8 @@ pub struct UploadConfig {
     pub read_mode: ReadMode,
     /// Drop what buffered reads put in the page cache once each upload ends
     pub drop_page_cache: bool,
+    /// Directory for atomic, generation-specific GCS receipts with BLAKE3
+    pub gcs_sidecars: Option<PathBuf>,
     /// Where multipart upload journals live
     pub state_dir: StateDir,
     /// How often newly acknowledged parts are written to the journal; must be positive
@@ -244,6 +254,7 @@ impl UploadConfig {
             read_mode: ReadMode::Direct,
             drop_page_cache: true,
             state_dir,
+            gcs_sidecars: None,
             checkpoint_interval: CHECKPOINT_INTERVAL,
         }
     }
@@ -258,17 +269,95 @@ pub(crate) struct PlanTerms {
     pub(crate) hashed_ahead: bool,
 }
 
+/// A destination paired with a policy supported by that provider
+#[derive(Clone, Debug)]
+pub enum UploadTarget {
+    /// An S3-compatible destination
+    S3(S3ObjectTarget, Overwrite),
+    /// A Cloud Storage destination
+    Gcs(GcsObjectTarget, GcsWritePolicy),
+}
+
+impl UploadTarget {
+    /// Binds an S3 overwrite policy to an object
+    pub fn s3(target: S3ObjectTarget, overwrite: Overwrite) -> Self {
+        Self::S3(target, overwrite)
+    }
+    /// Binds a Cloud Storage policy to an object
+    pub fn gcs(target: GcsObjectTarget, policy: GcsWritePolicy) -> Self {
+        Self::Gcs(target, policy)
+    }
+
+    fn comparison(&self) -> UploadChecksum {
+        match self {
+            Self::S3(_, overwrite) if overwrite.skips_matching() => UploadChecksum::Crc64Nvme,
+            Self::Gcs(_, GcsWritePolicy::SkipIfChecksumMatches) => UploadChecksum::Crc32c,
+            _ => UploadChecksum::None,
+        }
+    }
+}
+
+impl fmt::Display for UploadTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::S3(t, _) => t.fmt(f),
+            Self::Gcs(t, _) => write!(f, "gs://{}/{}", t.identity().bucket, t.identity().object),
+        }
+    }
+}
+
+/// Provider-specific metadata from inspecting an object
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ObjectInfo {
+    /// S3 object metadata
+    S3(RemoteObjectInfo),
+    /// Cloud Storage object metadata
+    Gcs(GcsInfo),
+}
+
+/// The object to remove, pinned to the owned version on Cloud Storage
+pub enum DeleteTarget<'a> {
+    /// S3 DeleteObject
+    S3(&'a S3ObjectTarget),
+    /// Delete only this Cloud Storage generation
+    Gcs(&'a GcsObjectTarget, Generation),
+}
+impl<'a> From<&'a S3ObjectTarget> for DeleteTarget<'a> {
+    fn from(target: &'a S3ObjectTarget) -> Self {
+        Self::S3(target)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PreparedKind {
+    S3(ObjectSpec),
+    Gcs(gcs::Plan),
+}
+impl PreparedKind {
+    fn checksum(&self) -> UploadChecksum {
+        match self {
+            Self::S3(spec) => spec.checksum.into(),
+            Self::Gcs(_) => UploadChecksum::Crc32c,
+        }
+    }
+    fn s3(&self) -> &ObjectSpec {
+        let Self::S3(spec) = self else {
+            unreachable!("only S3 jobs enter S3 sessions")
+        };
+        spec
+    }
+}
+
 /// One upload as asked for; [`Uploader::prepare`] checks it can run
 #[derive(Clone, Debug)]
 pub struct UploadJob {
     /// The local bytes
     pub source: UploadSource,
     /// The object to write
-    pub target: S3ObjectTarget,
+    pub target: UploadTarget,
     /// User metadata for the new object
     pub metadata: ObjectMetadata,
-    /// What the upload may replace
-    pub overwrite: Overwrite,
     /// Whether the upload also reports the object's BLAKE3
     pub digest: ContentDigest,
 }
@@ -279,6 +368,11 @@ pub struct UploadJob {
 pub enum UploadMethod {
     /// One `PutObject`
     Single,
+    /// Ordered JSON resumable upload
+    Resumable {
+        /// Maximum payload of a chunk
+        chunk_size: u64,
+    },
     /// A multipart upload
     Multipart {
         /// The parts
@@ -294,7 +388,7 @@ pub struct PreparedUpload {
     job: UploadJob,
     method: UploadMethod,
     reads: PartReads,
-    checksum: ChecksumMode,
+    kind: PreparedKind,
     workers: usize,
 }
 
@@ -316,8 +410,8 @@ impl PreparedUpload {
     }
 
     /// The checksum that will be sent
-    pub fn checksum(&self) -> ChecksumMode {
-        self.checksum
+    pub fn checksum(&self) -> UploadChecksum {
+        self.kind.checksum()
     }
 
     /// Parts read or sent at once: one buffer per connection for sending plus as many read
@@ -363,6 +457,18 @@ pub enum UploadOutcome {
         /// The stored version's ID, on a versioned bucket
         version_id: Option<VersionId>,
     },
+    /// Cloud Storage confirmed this generation
+    GcsUploaded {
+        /// Verified object version
+        receipt: GcsReceipt,
+        /// Evidence of publication
+        confirmed_by: Confirmation,
+    },
+    /// An existing generation matched the requested bytes and metadata
+    GcsSkipped {
+        /// Matching object version
+        receipt: GcsReceipt,
+    },
     /// The condition (`If-None-Match: *` or `If-Match`) failed: the object exists, or is not the
     /// one named, so nothing was written
     Conflict,
@@ -374,11 +480,24 @@ pub enum UploadOutcome {
 }
 
 impl UploadOutcome {
-    /// Whether the object now holds exactly the source bytes: [`UploadOutcome::Uploaded`] or
-    /// [`UploadOutcome::Skipped`]
+    /// Whether either provider confirmed the source bytes or an existing match
     pub fn holds_source(&self) -> bool {
-        matches!(self, Self::Uploaded { .. } | Self::Skipped { .. })
+        matches!(
+            self,
+            Self::Uploaded { .. }
+                | Self::Skipped { .. }
+                | Self::GcsUploaded { .. }
+                | Self::GcsSkipped { .. }
+        )
     }
+}
+
+/// A non-secret reference to local work left after publication
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupRef {
+    /// A generation-specific receipt that could not be saved
+    Sidecar(String),
 }
 
 /// What one upload did
@@ -390,7 +509,7 @@ pub struct UploadReport {
     pub source: Option<PathBuf>,
     /// Where the range starts in the file (0 for a growing file or a stream)
     pub offset: u64,
-    /// The object size
+    /// The object size, or zero for a stream rejected before its length was known
     pub size: u64,
     /// The result
     #[serde(flatten)]
@@ -400,7 +519,10 @@ pub struct UploadReport {
     /// How the file was read: `None` for a stream written through an [`UploadWriter`]
     pub read_mode: Option<ReadMode>,
     /// The checksum sent
-    pub checksum: ChecksumMode,
+    pub checksum: UploadChecksum,
+    /// Local action still needed after a verified publication
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_pending: Option<CleanupRef>,
     /// Body bytes handed to connections, retries and resends included
     pub sent_bytes: u64,
     /// Bytes the store acknowledged (parts or the single PUT); resent parts count again
@@ -661,6 +783,13 @@ fn check_condition(target: &S3ObjectTarget, overwrite: &Overwrite) -> Result<()>
     Ok(())
 }
 
+fn check_s3_metadata(metadata: &ObjectMetadata) -> Result<()> {
+    if !metadata.1.is_empty() {
+        bail!("content properties require a gs:// destination")
+    }
+    Ok(())
+}
+
 struct Inner {
     transport: Transport,
     config: UploadConfig,
@@ -763,8 +892,6 @@ impl Uploader {
     }
 
     pub(crate) fn prepare_inner(&self, job: UploadJob, terms: PlanTerms) -> Result<PreparedUpload> {
-        let provider = job.target.provider;
-        check_condition(&job.target, &job.overwrite)?;
         let config = &self.inner.config;
         if config.checkpoint_interval.is_zero() {
             bail!("the journal checkpoint interval must be positive");
@@ -772,6 +899,12 @@ impl Uploader {
         if let Some(key) = job.digest.metadata_key() {
             job.metadata.check_additional(&[(key, BLAKE3_HEX_LEN)])?;
         }
+        let UploadTarget::S3(target, overwrite) = &job.target else {
+            return gcs::prepare(self, job, terms);
+        };
+        check_condition(target, overwrite)?;
+        check_s3_metadata(&job.metadata)?;
+        let provider = target.provider;
         let checksum = config
             .checksum
             .unwrap_or_else(|| provider.default_checksum());
@@ -804,6 +937,7 @@ impl Uploader {
             (UploadMethod::Multipart { plan }, plan.part_size())
         };
         let parts = match method {
+            UploadMethod::Resumable { .. } => unreachable!(),
             UploadMethod::Single => 1,
             UploadMethod::Multipart { plan } => usize::from(plan.count()),
         };
@@ -817,13 +951,18 @@ impl Uploader {
             {
                 job.source.part_reads(config.read_mode, plan.part_size())
             }
-            UploadMethod::Single | UploadMethod::Multipart { .. } => PartReads::Buffered,
+            _ => PartReads::Buffered,
         };
         Ok(PreparedUpload {
+            kind: PreparedKind::S3(ObjectSpec {
+                target: target.clone(),
+                overwrite: overwrite.clone(),
+                reporting: job.digest.is_report(),
+                checksum,
+            }),
             job,
             method,
             reads,
-            checksum,
             workers,
         })
     }
@@ -841,10 +980,14 @@ impl Uploader {
     /// with a few parts
     #[doc(hidden)]
     pub fn writer_with_max_parts(&self, job: WriterJob, max_parts: u16) -> Result<UploadWriter> {
-        check_streamed_overwrite(&job.target, &job.overwrite, "a stream")?;
-        check_condition(&job.target, &job.overwrite)?;
+        let UploadTarget::S3(target, overwrite) = job.target else {
+            return gcs::writer(self, job);
+        };
+        check_streamed_overwrite(&target, &overwrite, "a stream")?;
+        check_condition(&target, &overwrite)?;
+        check_s3_metadata(&job.metadata)?;
         let config = &self.inner.config;
-        let provider = job.target.provider;
+        let provider = target.provider;
         let layout = StreamLayout::new(
             job.part_size,
             job.digest,
@@ -854,8 +997,8 @@ impl Uploader {
         .with_max_parts(max_parts);
         let max_in_flight = self.stream_workers(layout)?;
         let spec = ObjectSpec {
-            target: job.target,
-            overwrite: job.overwrite,
+            target,
+            overwrite,
             reporting: job.digest == StreamDigest::Report,
             checksum: config
                 .checksum
@@ -878,10 +1021,14 @@ impl Uploader {
     /// upload starts), and a part size (from its expected length) within the provider's limits
     /// and the memory budget
     pub fn prepare_growing(&self, job: GrowingJob) -> Result<PreparedGrowing> {
-        check_streamed_overwrite(&job.target, &job.overwrite, "a growing file")?;
-        check_condition(&job.target, &job.overwrite)?;
+        let UploadTarget::S3(target, overwrite) = &job.target else {
+            return gcs::prepare_growing(self, job);
+        };
+        check_streamed_overwrite(target, overwrite, "a growing file")?;
+        check_condition(target, overwrite)?;
+        check_s3_metadata(&job.metadata)?;
         let config = &self.inner.config;
-        let provider = job.target.provider;
+        let provider = target.provider;
         let layout = StreamLayout::new(
             StreamPartSize::SizeHint(job.expected_len),
             job.digest,
@@ -890,11 +1037,16 @@ impl Uploader {
         )?;
         let workers = self.stream_workers(layout)?;
         Ok(PreparedGrowing {
+            kind: PreparedKind::S3(ObjectSpec {
+                target: target.clone(),
+                overwrite: overwrite.clone(),
+                reporting: job.digest == StreamDigest::Report,
+                checksum: config
+                    .checksum
+                    .unwrap_or_else(|| provider.default_checksum()),
+            }),
             job,
             layout,
-            checksum: config
-                .checksum
-                .unwrap_or_else(|| provider.default_checksum()),
             workers,
         })
     }
@@ -924,7 +1076,7 @@ impl Uploader {
 
     /// Uploads a prepared object on the shared upload scheduler; see [`UploadOutcome`] for
     /// what `Ok` can mean, and the module docs for how a journaled multipart upload resumes.
-    /// Errors are failures this run is sure of: nothing was committed by it. A multipart upload
+    /// An integrity error may follow publication. A failed S3 multipart upload
     /// is then either aborted (and its journal removed) or left to resume, as is an upload whose
     /// future is dropped; an [`UploadLeftOpen`] error says the abort itself failed
     pub async fn upload(&self, prepared: &PreparedUpload) -> Result<UploadReport> {
@@ -955,16 +1107,23 @@ impl Uploader {
         scheduler::run_plan(self, prepared, options).await
     }
 
-    /// What the store holds at `target` (`HeadObject` in checksum mode)
+    /// Inspect S3 with a checksum-mode HEAD or GCS with a JSON metadata request
     ///
     /// A `404` is [`ObjectReply::Missing`]. A `403` is [`ObjectReply::Forbidden`]: S3 answers
     /// it for a missing key when the caller may not `s3:ListBucket` there, so a caller holding
     /// a prefix-scoped grant can fall back to listing the exact key. Other statuses, transport
     /// failures and exhausted retries are errors; [`ObjectReply::into_option`] gives `None` for
     /// a missing object and an error for a `403`
-    pub async fn head(&self, target: &S3ObjectTarget) -> Result<ObjectReply<RemoteObjectInfo>> {
-        let urls = ObjectUrls::new(target)?;
-        self.head_at(&urls).await
+    pub async fn head(&self, target: &ObjectTarget) -> Result<ObjectReply<ObjectInfo>> {
+        match target {
+            ObjectTarget::S3(t) => self
+                .head_at(&ObjectUrls::new(t)?)
+                .await?
+                .try_map(|x| Ok(ObjectInfo::S3(x))),
+            ObjectTarget::Gcs(t) => gcs::head(self, t, None)
+                .await?
+                .try_map(|x| Ok(ObjectInfo::Gcs(x))),
+        }
     }
 
     async fn head_at(&self, urls: &ObjectUrls) -> Result<ObjectReply<RemoteObjectInfo>> {
@@ -981,18 +1140,22 @@ impl Uploader {
             .try_map(|headers| RemoteObjectInfo::from_headers(&headers))
     }
 
-    /// Deletes the object at `target` (`DeleteObject`), retrying transient failures
+    /// Deletes an S3 object or one pinned GCS generation, retrying transient failures
     ///
     /// S3 answers `204` whether or not the key existed, so `Ok` says only that no object is
     /// left there. A `404 NoSuchKey`, which some S3-compatible stores send for a missing key
     /// (or for a retry whose earlier attempt deleted it), counts as done too; any other status
     /// is an error. On a versioned bucket this adds a delete marker
     ///
-    /// The delete is unconditional, and so is each retry, as in the AWS SDKs: when a first
+    /// The S3 delete is unconditional, and so is each retry, as in the AWS SDKs: when a first
     /// attempt deleted the object but its reply was lost, a retry deletes whatever another
     /// writer put at the key in between, and on a versioned bucket it adds a second delete
     /// marker
-    pub async fn delete_object(&self, target: &S3ObjectTarget) -> Result<()> {
+    pub async fn delete_object<'a>(&self, target: impl Into<DeleteTarget<'a>>) -> Result<()> {
+        let target = match target.into() {
+            DeleteTarget::S3(t) => t,
+            DeleteTarget::Gcs(t, generation) => return gcs::delete(self, t, generation).await,
+        };
         let urls = ObjectUrls::new(target)?;
         let notice = |notice: RetryNotice| {
             self.emit(UploadEvent::Retrying {

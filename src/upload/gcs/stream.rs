@@ -1,0 +1,801 @@
+//! Ordered resumable writes with one replay window
+
+use bytes::Bytes;
+use eyre::{Result, bail, ensure, eyre};
+use http::StatusCode;
+use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+
+use super::{
+    CHUNK, Confirmation, Crc32c, GcsWritePolicy, ObjectReply, Origin, Plan, PreparedKind,
+    Publication, RedactedUrl, UploadMethod, UploadOutcome, UploadWriter, Uploader,
+    WRITE_MARKER_NAME, WriteBody, WriteMethod, WriteRequest, WriterJob, encode_query_component,
+    parse_decimal, resource,
+};
+use crate::retry::{AttemptError, is_retryable_status};
+use crate::types::Blake3Hex;
+use crate::upload::digest::{PartHash, PartTree};
+use crate::upload::file::ActiveFile;
+use crate::upload::growing::Growth;
+use crate::upload::scheduler::{FailureSignal, LargeLane, SessionOutput};
+use crate::upload::session::{GrowingInit, SessionInit, SessionRun, WriterMsg};
+use crate::upload::streaming::WriterLink;
+use crate::upload::{RangeChecksum, StreamDigest};
+
+// the capability must never enter diagnostics, even if a server puts it in the path
+struct SessionUrl(RedactedUrl);
+impl SessionUrl {
+    fn parse(origin: &str, raw: &str) -> Result<Self> {
+        let invalid = || eyre!("invalid GCS resumable session location");
+        let url = url::Url::parse(raw).map_err(|_| invalid())?;
+        if url.origin().ascii_serialization() != origin
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Self(RedactedUrl::from_url(url).map_err(|_| invalid())?))
+    }
+}
+impl std::fmt::Debug for SessionUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionUrl(<redacted>)")
+    }
+}
+
+enum Initiation {
+    Open(SessionUrl),
+    Conflict,
+}
+
+enum Step {
+    Data(u64),
+    Status,
+}
+
+fn acknowledged(range: Option<&str>) -> Result<u64> {
+    match range {
+        None => Ok(0),
+        Some(value) => value
+            .strip_prefix("bytes=0-")
+            .and_then(parse_decimal)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| eyre!("invalid GCS acknowledged range")),
+    }
+}
+
+impl Publication {
+    async fn start(&mut self) -> Result<Initiation> {
+        let id = self.plan.target.identity();
+        let condition = self
+            .plan
+            .condition()
+            .wire()
+            .map_or(String::new(), |g| format!("&ifGenerationMatch={g}"));
+        let url = RedactedUrl::parse(&format!(
+            "{}/upload/storage/v1/b/{}/o?uploadType=resumable&name={}{}",
+            self.endpoint.origin,
+            id.bucket,
+            encode_query_component(id.object.as_str()),
+            condition
+        ))?;
+        let mut metadata = json!({});
+        for (name, value) in self.metadata.iter() {
+            metadata[name] = json!(value);
+        }
+        metadata[WRITE_MARKER_NAME] = json!(self.marker.as_str());
+        let mut body = json!({"metadata":metadata});
+        for (name, value) in &self.metadata.1 {
+            body[name.names().1] = json!(value);
+        }
+        let body = Bytes::from(serde_json::to_vec(&body)?);
+        let reply = loop {
+            let mut request = WriteRequest::new(
+                WriteMethod::Post,
+                &url,
+                &self.endpoint.auth,
+                WriteBody::unsigned(body.clone()),
+            );
+            request
+                .headers
+                .insert("content-type", "application/json".parse()?);
+            match self.send(request).await {
+                Ok(reply)
+                    if reply.status == StatusCode::PRECONDITION_FAILED
+                        && self.plan.condition().wire().is_some() =>
+                {
+                    return Ok(Initiation::Conflict);
+                }
+                Ok(reply) if !is_retryable_status(reply.status) => break reply,
+                Err(AttemptError::Fatal(e)) => return Err(e),
+                _ => self.backoff().await?,
+            }
+        };
+        ensure!(
+            reply.status.is_success(),
+            "GCS resumable initiation returned {}",
+            reply.status
+        );
+        SessionUrl::parse(
+            &self.endpoint.origin,
+            reply
+                .header("location")
+                .ok_or_else(|| eyre!("GCS omitted the session location"))?,
+        )
+        .map(Initiation::Open)
+    }
+
+    async fn cancel(&self, url: &SessionUrl) -> Result<()> {
+        let req = WriteRequest::new(
+            WriteMethod::Delete,
+            &url.0,
+            &self.endpoint.auth,
+            WriteBody::empty(),
+        );
+        match self.send(req).await {
+            Ok(r) if r.status.is_success() || matches!(r.status.as_u16(), 404 | 410 | 499) => {
+                Ok(())
+            }
+            _ => bail!("GCS session cancellation failed"),
+        }
+    }
+
+    async fn chunk(
+        &mut self,
+        url: &SessionUrl,
+        bytes: Bytes,
+        first: u64,
+        final_crc: Option<Crc32c>,
+    ) -> Result<Option<UploadOutcome>> {
+        let end = first + bytes.len() as u64;
+        let total = if final_crc.is_some() {
+            end.to_string()
+        } else {
+            "*".into()
+        };
+        let mut step = Step::Data(first);
+        let mut floor = first;
+        let mut ambiguous = false;
+        let mut failures = 0;
+        loop {
+            let (range, body) = match step {
+                Step::Data(offset) => (
+                    format!("bytes {offset}-{}/{total}", end - 1),
+                    bytes.slice((offset - first) as usize..),
+                ),
+                Step::Status => (format!("bytes */{total}"), Bytes::new()),
+            };
+            let mut req = WriteRequest::new(
+                WriteMethod::Put,
+                &url.0,
+                &self.endpoint.auth,
+                WriteBody::unsigned(body),
+            );
+            req.headers.insert("content-range", range.parse()?);
+            if let (Some(crc), Step::Data(_)) = (final_crc, &step) {
+                req.headers
+                    .insert("x-goog-hash", format!("crc32c={crc}").parse()?);
+            }
+            let reply = match self.send(req).await {
+                Ok(r) if !is_retryable_status(r.status) => Some(r),
+                Err(AttemptError::Fatal(_)) => bail!("GCS session request failed"),
+                _ => None,
+            };
+            match reply {
+                Some(r) if r.status == StatusCode::PERMANENT_REDIRECT => {
+                    let next = acknowledged(r.header("range"))?;
+                    ensure!(
+                        (floor..=end).contains(&next),
+                        "GCS acknowledged an offset outside the replay window"
+                    );
+                    if next == end && final_crc.is_none() {
+                        return Ok(None);
+                    }
+                    let progress = next > floor;
+                    let probed = matches!(step, Step::Status);
+                    if progress {
+                        failures = 0;
+                    }
+                    floor = next;
+                    step = if next == end {
+                        Step::Status
+                    } else {
+                        Step::Data(next)
+                    };
+                    // the lost request already paid for the probe and its replay
+                    if next < end && (probed || progress) {
+                        continue;
+                    }
+                }
+                Some(r) if matches!(r.status, StatusCode::OK | StatusCode::CREATED) => {
+                    let crc =
+                        final_crc.ok_or_else(|| eyre!("GCS published an incomplete stream"))?;
+                    let receipt = resource(&r.body, &self.plan.target, None)?
+                        .receipt()?
+                        .verify(end, crc)?;
+                    return Ok(Some(UploadOutcome::GcsUploaded {
+                        receipt,
+                        confirmed_by: Confirmation::Reply,
+                    }));
+                }
+                Some(r) if matches!(r.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
+                    if let Some(crc) = final_crc {
+                        return self.settle(end, crc).await.map(Some);
+                    }
+                    bail!("GCS resumable session expired before the final chunk")
+                }
+                Some(r)
+                    if r.status == StatusCode::PRECONDITION_FAILED
+                        && self.plan.condition().wire().is_some() =>
+                {
+                    if ambiguous && let Some(crc) = final_crc {
+                        return self.settle(end, crc).await.map(Some);
+                    }
+                    return Ok(Some(UploadOutcome::Conflict));
+                }
+                Some(r) => bail!("GCS resumable PUT returned {}", r.status),
+                None => {
+                    ambiguous = true;
+                    step = Step::Status;
+                }
+            }
+            let retry = &self.uploader.config().retry;
+            if failures >= retry.max_retries {
+                if let Some(crc) = final_crc {
+                    return self.settle(end, crc).await.map(Some);
+                }
+                bail!("GCS resumable retry limit reached")
+            }
+            failures += 1;
+            self.retries += 1;
+            tokio::time::sleep(retry.delay(failures, None)).await;
+        }
+    }
+}
+
+/// An incremental object hash and optional file-relative subtree hashes
+struct Hashes {
+    crc: Crc32c,
+    len: u64,
+    digest: Option<Box<blake3::Hasher>>,
+    whole: Option<Whole>,
+}
+struct Whole {
+    tree: PartTree,
+    offset: u64,
+    current: blake3::Hasher,
+    hashes: Vec<(u64, PartHash)>,
+}
+impl Whole {
+    fn new(tree: PartTree, offset: u64) -> Self {
+        Self {
+            current: tree.part_hasher(offset / tree.part_size()),
+            tree,
+            offset,
+            hashes: Vec::new(),
+        }
+    }
+    fn append(&mut self, mut data: &[u8], last: bool) {
+        let size = self.tree.part_size();
+        loop {
+            let index = self.offset / size;
+            let len = (size - self.offset % size).min(data.len() as u64);
+            let (head, rest) = data.split_at(len as usize);
+            self.current.update_rayon(head);
+            self.offset += len;
+            if self.offset.is_multiple_of(size) || last && rest.is_empty() {
+                self.hashes.push((index, self.tree.close(&self.current)));
+                self.current = self.tree.part_hasher(index + 1);
+            }
+            if rest.is_empty() {
+                break;
+            }
+            data = rest;
+        }
+    }
+}
+impl Hashes {
+    fn new(report: bool, whole: Option<Whole>) -> Self {
+        Self {
+            crc: Crc32c::of(&[]),
+            len: 0,
+            digest: report.then(|| Box::new(blake3::Hasher::new())),
+            whole,
+        }
+    }
+    fn update(&mut self, bytes: &[u8], last: bool) {
+        self.crc = self.crc.combine(Crc32c::of(bytes), bytes.len() as u64);
+        self.len += bytes.len() as u64;
+        if let Some(h) = &mut self.digest {
+            h.update_rayon(bytes);
+        }
+        if let Some(whole) = &mut self.whole {
+            whole.append(bytes, last);
+        }
+    }
+    fn digest(&self) -> Option<Blake3Hex> {
+        self.digest
+            .as_ref()
+            .map(|h| Blake3Hex::from_bytes(*h.finalize().as_bytes()))
+    }
+}
+
+enum Route {
+    Lookahead,
+    Single,
+    Resumable(SessionUrl),
+    Rejected,
+}
+
+struct Stream {
+    publish: Publication,
+    route: Route,
+    hashes: Hashes,
+}
+impl Stream {
+    fn new(publish: Publication, report: bool, whole: Option<Whole>) -> Self {
+        let digest = report || publish.uploader.config().gcs_sidecars.is_some();
+        Self {
+            publish,
+            route: Route::Lookahead,
+            hashes: Hashes::new(digest, whole),
+        }
+    }
+    async fn abort(&mut self, error: eyre::Report) -> eyre::Report {
+        if let Route::Resumable(url) = &self.route
+            && self.publish.cancel(url).await.is_err()
+        {
+            return eyre!("{error:#}, GCS session cancellation failed");
+        }
+        error
+    }
+    async fn interrupt(&self) -> SessionRun {
+        // the job that stopped the plan still owns its first error
+        if let Route::Resumable(url) = &self.route {
+            let _ = self.publish.cancel(url).await;
+        }
+        SessionRun::Interrupted
+    }
+    async fn hash(&mut self, bytes: Bytes, last: bool) -> Result<Bytes> {
+        let mut hashes = std::mem::replace(&mut self.hashes, Hashes::new(false, None));
+        let (hashes, bytes) = tokio::task::spawn_blocking(move || {
+            hashes.update(&bytes, last);
+            (hashes, bytes)
+        })
+        .await?;
+        self.hashes = hashes;
+        Ok(bytes)
+    }
+    fn method(&self) -> UploadMethod {
+        match self.route {
+            Route::Resumable(_) | Route::Rejected => UploadMethod::Resumable { chunk_size: CHUNK },
+            Route::Single => UploadMethod::Single,
+            Route::Lookahead => unreachable!("no request yet"),
+        }
+    }
+    async fn push(
+        &mut self,
+        mut bytes: Bytes,
+        last: bool,
+        origin: Origin<'_>,
+    ) -> Result<Option<UploadOutcome>> {
+        if matches!(self.route, Route::Lookahead) {
+            if last && bytes.len() as u64 <= self.publish.plan.single {
+                self.route = Route::Single;
+                let bytes = self.hash(bytes, true).await?;
+                origin.before_publish()?;
+                return self.publish.put(bytes, self.hashes.crc).await.map(Some);
+            }
+            self.route = match self.publish.start().await? {
+                Initiation::Open(url) => Route::Resumable(url),
+                Initiation::Conflict => {
+                    self.route = Route::Rejected;
+                    return Ok(Some(UploadOutcome::Conflict));
+                }
+            };
+        }
+        while !bytes.is_empty() {
+            let chunk = bytes.split_to(bytes.len().min(CHUNK as usize));
+            let final_chunk = last && bytes.is_empty();
+            let first = self.hashes.len;
+            let body = self.hash(chunk, final_chunk).await?;
+            if final_chunk {
+                origin.before_publish()?;
+            }
+            let Route::Resumable(url) = &self.route else {
+                unreachable!("single and rejected writes are terminal")
+            };
+            if let Some(outcome) = self
+                .publish
+                .chunk(url, body, first, final_chunk.then_some(self.hashes.crc))
+                .await?
+            {
+                return Ok(Some(outcome));
+            }
+        }
+        ensure!(!last, "GCS omitted the final receipt");
+        Ok(None)
+    }
+}
+
+pub(in crate::upload) fn writer(uploader: &Uploader, job: WriterJob) -> Result<UploadWriter> {
+    let plan = Plan::new(uploader, &job.target)?;
+    let layout = plan.stream(uploader, job.part_size)?;
+    let link = Arc::new(WriterLink::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (done_tx, done) = oneshot::channel();
+    let writer = UploadWriter::new(
+        layout,
+        uploader.inner.pool.clone(),
+        1,
+        link.clone(),
+        tx,
+        done,
+    );
+    let uploader = uploader.clone();
+    tokio::runtime::Handle::try_current()?.spawn(async move {
+        let run = async {
+            let publish = Publication::new(uploader, plan, job.metadata, None, None).await?;
+            let mut stream = Stream::new(publish, job.digest == StreamDigest::Report, None);
+            let result = async {
+                loop {
+                    let (bytes, _slot, last) = match rx.recv().await {
+                        Some(WriterMsg::Part { buffer, slot }) => {
+                            (buffer.freeze(), Some(slot), false)
+                        }
+                        Some(WriterMsg::Finish { tail, len }) => {
+                            let (bytes, slot) = tail.map_or((Bytes::new(), None), |(buf, slot)| {
+                                (buf.freeze(), Some(slot))
+                            });
+                            ensure!(
+                                len == stream.hashes.len + bytes.len() as u64,
+                                "stream length changed"
+                            );
+                            (bytes, slot, true)
+                        }
+                        Some(WriterMsg::Fail(error)) => return Err(error),
+                        None => bail!("writer dropped before finish"),
+                    };
+                    let total = if last {
+                        stream.hashes.len + bytes.len() as u64
+                    } else {
+                        0
+                    };
+                    if let Some(outcome) = stream.push(bytes, last, Origin::Writer).await? {
+                        if !last {
+                            link.fail(&eyre!("GCS write condition failed"));
+                        }
+                        return stream.publish.report(
+                            outcome,
+                            stream.method(),
+                            total,
+                            stream.hashes.digest(),
+                            Origin::Writer,
+                        );
+                    }
+                }
+            }
+            .await;
+            match result {
+                Err(e) => Err(stream.abort(e).await),
+                ok => ok,
+            }
+        }
+        .await;
+        if let Err(e) = &run {
+            link.fail(e);
+        }
+        let _ = done_tx.send(run);
+    });
+    Ok(writer)
+}
+
+pub(in crate::upload) async fn growing(
+    init: GrowingInit,
+    lane: Option<Arc<LargeLane>>,
+    signal: Arc<FailureSignal>,
+) -> Result<SessionRun> {
+    let PreparedKind::Gcs(plan) = init.prepared.kind else {
+        unreachable!()
+    };
+    let job = init.prepared.job;
+    let layout = init.prepared.layout;
+    let publish = Publication::new(init.uploader, plan, job.metadata, lane, init.activity).await?;
+    let mut stream = Stream::new(publish, job.digest == StreamDigest::Report, None);
+    let (mut growth, origin) = Growth::new(&job.source, layout.max_len());
+    let result = async {
+        growth.observe()?;
+        loop {
+            let first = stream.hashes.len;
+            while growth.final_len().is_none() && growth.committed() - first <= layout.part_size() {
+                tokio::select! {
+                    () = signal.wait_stopped() => return Ok(stream.interrupt().await),
+                    result = growth.changed() => result?,
+                }
+            }
+            let len = (growth.committed() - first).min(layout.part_size());
+            let last = growth.final_len() == Some(first + len);
+            let cap = stream
+                .publish
+                .lane
+                .as_ref()
+                .and_then(|l| l.buffers.as_ref());
+            let mut buffer = stream
+                .publish
+                .uploader
+                .inner
+                .pool
+                .acquire_capped(len, cap)
+                .await?;
+            let reader = origin.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                reader.read_into(&mut buffer, first, len)?;
+                Ok::<_, eyre::Report>(buffer.freeze())
+            })
+            .await??;
+            growth.observe()?;
+
+            if signal.is_stopped() {
+                return Ok(stream.interrupt().await);
+            }
+            if let Some(outcome) = stream.push(bytes, last, Origin::Growing(&origin)).await? {
+                let report = stream.publish.report(
+                    outcome,
+                    stream.method(),
+                    first + len,
+                    stream.hashes.digest(),
+                    Origin::Growing(&origin),
+                )?;
+                return Ok(SessionRun::Finished(Box::new(SessionOutput {
+                    report,
+                    file_hashes: None,
+                })));
+            }
+        }
+    }
+    .await;
+    if stream.publish.uploader.config().drop_page_cache {
+        origin.drop_cache();
+    }
+    match result {
+        Err(error) => Err(stream.abort(error).await),
+        ok => ok,
+    }
+}
+
+async fn read(publish: &Publication, file: &ActiveFile, offset: u64, len: u64) -> Result<Bytes> {
+    let cap = publish.lane.as_ref().and_then(|l| l.buffers.as_ref());
+    let mut buffer = publish
+        .uploader
+        .inner
+        .pool
+        .acquire_capped(file.buffer_len(len), cap)
+        .await?;
+    let reader = file.clone();
+    tokio::task::spawn_blocking(move || {
+        reader.read_into(&mut buffer, offset, len)?;
+        Ok(buffer.freeze())
+    })
+    .await?
+}
+
+pub(in crate::upload) async fn file(
+    init: SessionInit,
+    lane: Option<Arc<LargeLane>>,
+    signal: Arc<FailureSignal>,
+) -> Result<SessionRun> {
+    let PreparedKind::Gcs(plan) = init.prepared.kind else {
+        unreachable!()
+    };
+    let source = init.prepared.job.source;
+    let active = source.activate_reads(init.prepared.reads)?;
+    let len = source.len();
+    let single = init.prepared.method == UploadMethod::Single;
+    let whole = || {
+        init.whole_tree
+            .map(|tree| Whole::new(tree, source.offset()))
+    };
+    let publish = Publication::new(init.uploader, plan, init.metadata, lane, init.activity).await?;
+    let report_digest = init.prepared.job.digest.is_report();
+    let mut stream = Stream::new(publish, report_digest, whole());
+    let result = async {
+        let mut buffered = None;
+        if stream.publish.plan.policy == GcsWritePolicy::SkipIfChecksumMatches
+            && let ObjectReply::Found(info) =
+                super::head(&stream.publish.uploader, &stream.publish.plan.target, None).await?
+            && let Some(receipt) = info.candidate(len, &stream.publish.metadata)
+        {
+            let prior = init.hashed_ahead.filter(|_| init.whole_tree.is_none());
+            let crc = if let Some(digest) = prior {
+                let RangeChecksum::Castagnoli(crc) = digest.crc else {
+                    bail!("missing precomputed GCS CRC32C")
+                };
+                crc
+            } else {
+                loop {
+                    if signal.is_stopped() {
+                        return Ok(None);
+                    }
+                    let first = stream.hashes.len;
+                    let length = if single {
+                        len
+                    } else {
+                        (len - first).min(CHUNK)
+                    };
+                    let bytes = read(&stream.publish, &active, first, length).await?;
+                    let bytes = stream.hash(bytes, first + length == len).await?;
+                    if single {
+                        buffered = Some(bytes);
+                    }
+                    if stream.hashes.len == len {
+                        break;
+                    }
+                }
+                stream.hashes.crc
+            };
+            source.check_unchanged()?;
+            if receipt.crc32c() == crc {
+                return Ok(Some(UploadOutcome::GcsSkipped { receipt }));
+            }
+            stream.hashes = Hashes::new(
+                report_digest || stream.publish.uploader.config().gcs_sidecars.is_some(),
+                whole(),
+            );
+        }
+        loop {
+            if signal.is_stopped() {
+                return Ok(None);
+            }
+            let first = stream.hashes.len;
+            let length = if single {
+                len
+            } else {
+                (len - first).min(CHUNK)
+            };
+            let bytes = match buffered.take() {
+                Some(bytes) => bytes,
+                None => read(&stream.publish, &active, first, length).await?,
+            };
+            if let Some(alloc) = &init.hash_alloc {
+                alloc.release_part(length);
+            }
+            let last = first + length == len;
+            if last {
+                source.check_unchanged()?;
+            }
+            if signal.is_stopped() {
+                return Ok(None);
+            }
+            if let Some(outcome) = stream.push(bytes, last, Origin::File(&active)).await? {
+                return Ok(Some(outcome));
+            }
+        }
+    }
+    .await;
+    if stream.publish.uploader.config().drop_page_cache {
+        active.drop_cache();
+    }
+    let outcome = match result {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(stream.interrupt().await),
+        Err(e) => return Err(stream.abort(e).await),
+    };
+    let digest = init
+        .hashed_ahead
+        .map(|d| d.blake3)
+        .or_else(|| stream.hashes.digest());
+    let report = stream.publish.report(
+        outcome,
+        init.prepared.method,
+        len,
+        digest,
+        Origin::File(&active),
+    )?;
+    Ok(SessionRun::Finished(Box::new(SessionOutput {
+        report,
+        file_hashes: stream.hashes.whole.map(|w| w.hashes),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gcs::GcsBucketTarget;
+    use crate::gcs_auth::GcsAuth;
+    use crate::source::BearerToken;
+    use crate::upload::{
+        self, ContentDigest, GrowingFile, GrowingJob, GrowingLen, ObjectMetadata, StateDir,
+        UploadConfig, UploadJob, UploadSource, UploadTarget, WritePrecondition,
+    };
+
+    #[tokio::test]
+    async fn stopped_sessions_leave_the_first_error_to_the_failing_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        std::fs::write(&path, b"abc")?;
+        let uploader = Uploader::new(
+            UploadConfig::new(StateDir::new(dir.path())?),
+            upload::silent(),
+        )?;
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::static_token(BearerToken::parse("test")?),
+        );
+        let target = UploadTarget::gcs(
+            bucket.object("key".parse()?),
+            GcsWritePolicy::Write(WritePrecondition::Unconditional),
+        );
+        let signal = Arc::new(FailureSignal::new());
+        signal.stop_only();
+        let init = SessionInit {
+            uploader: uploader.clone(),
+            prepared: uploader.prepare(UploadJob {
+                source: UploadSource::open(&path)?,
+                target: target.clone(),
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            })?,
+            metadata: ObjectMetadata::new(),
+            hashed_ahead: None,
+            whole_tree: None,
+            activity: None,
+            hash_alloc: None,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(GrowingLen::Committed(0));
+        let growing_init = GrowingInit {
+            prepared: uploader.prepare_growing(GrowingJob {
+                source: GrowingFile::open(&path, rx)?,
+                target,
+                expected_len: 3,
+                metadata: ObjectMetadata::new(),
+                digest: StreamDigest::None,
+            })?,
+            uploader,
+            activity: None,
+        };
+        let closed = file(init, None, signal.clone()).await;
+        let open = growing(growing_init, None, signal).await;
+        assert!(matches!(closed?, SessionRun::Interrupted));
+        assert!(matches!(open?, SessionRun::Interrupted));
+        Ok(())
+    }
+
+    #[test]
+    fn session_capabilities_are_bound_to_the_storage_origin() {
+        let origin = "https://storage.googleapis.com";
+        let ok = SessionUrl::parse(
+            origin,
+            "https://storage.googleapis.com/private?upload_id=secret",
+        )
+        .unwrap();
+        assert_eq!(format!("{ok:?}"), "SessionUrl(<redacted>)");
+        for raw in [
+            "http://storage.googleapis.com/secret",
+            "https://user@storage.googleapis.com/secret",
+            "https://storage.googleapis.com:4433/secret",
+            "https://storage.googleapis.com.example/secret",
+            "https://storage.googleapis.com/secret#fragment",
+            "secret",
+        ] {
+            let err = SessionUrl::parse(origin, raw).unwrap_err();
+            assert_eq!(err.to_string(), "invalid GCS resumable session location");
+            assert!(!format!("{err:?}").contains("secret"));
+        }
+    }
+    #[test]
+    fn acknowledged_offsets_are_inclusive_and_checked() {
+        assert_eq!(CHUNK % (256 << 10), 0);
+        assert_eq!(acknowledged(None).unwrap(), 0);
+        assert_eq!(acknowledged(Some("bytes=0-8388607")).unwrap(), CHUNK);
+        for bad in [
+            "bytes=1-2",
+            "bytes=0-18446744073709551615",
+            "bytes=0--1",
+            "bytes=0-2,4-6",
+        ] {
+            assert!(acknowledged(Some(bad)).is_err());
+        }
+    }
+}
