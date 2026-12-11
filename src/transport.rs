@@ -26,7 +26,7 @@ use crate::client::{HttpClient, Response, failure, read_status_error, status_err
 use crate::dns::{DnsMode, HostLookup};
 use crate::gcs::{
     GcsSnapshot, GcsTransportMode,
-    http::{GcsClient, GcsRead},
+    http::{GcsClient, GcsRead, GcsRequestTarget},
 };
 use crate::gcs_auth::{GcsCredentialKey, TokenError};
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
@@ -335,7 +335,12 @@ impl Transport {
         };
         let client = self.gcs(object.auth()).await?;
         let response = client
-            .send(Method::GET, object, headers.clone(), selection.generation())
+            .send(
+                Method::GET,
+                object,
+                headers.clone(),
+                GcsRequestTarget::from_selection(selection),
+            )
             .await?;
         let snapshot = if response.status() == StatusCode::OK {
             Some(client.snapshot(identity, selection, &response).await?)

@@ -46,6 +46,24 @@ impl GcsClient {
     }
 }
 
+// XML preconditions always evaluate against the live object, so an explicitly pinned
+// generation must be addressed via the URL query parameter to read retained older versions
+pub(crate) enum GcsRequestTarget {
+    Current,
+    LiveGeneration(Generation),
+    PinnedGeneration(Generation),
+}
+
+impl GcsRequestTarget {
+    pub(crate) fn from_selection(selection: &GcsSelection) -> Self {
+        match selection {
+            GcsSelection::Current => Self::Current,
+            GcsSelection::Listed(snapshot) => Self::LiveGeneration(snapshot.generation()),
+            GcsSelection::Pinned(generation) => Self::PinnedGeneration(*generation),
+        }
+    }
+}
+
 // one provider can be used directly or through a probe with an unsigned fallback
 pub(crate) struct GcsRead {
     pub(crate) client: Arc<GcsClient>,
@@ -65,17 +83,23 @@ impl GcsRead {
         method: Method,
         object: &RemoteObject,
         mut headers: HeaderMap,
-        generation: Option<Generation>,
+        target: GcsRequestTarget,
     ) -> Result<Response, AttemptError> {
-        if let Some(generation) = generation {
-            headers.insert("x-goog-if-generation-match", generation.get().into());
-        }
-        let url = RedactedUrl::parse(&format!(
-            "{}{}",
-            self.client.origin,
-            object.url().expose().path()
-        ))
-        .map_err(AttemptError::Fatal)?;
+        let url = match target {
+            GcsRequestTarget::Current => {
+                format!("{}{}", self.client.origin, object.url().expose().path())
+            }
+            GcsRequestTarget::LiveGeneration(generation) => {
+                headers.insert("x-goog-if-generation-match", generation.get().into());
+                format!("{}{}", self.client.origin, object.url().expose().path())
+            }
+            GcsRequestTarget::PinnedGeneration(generation) => format!(
+                "{}{}?generation={generation}",
+                self.client.origin,
+                object.url().expose().path()
+            ),
+        };
+        let url = RedactedUrl::parse(&url).map_err(AttemptError::Fatal)?;
         let target = RemoteObject::http(url, self.auth.clone(), StoredCoding::AcceptGzip);
         self.client.http.send(method, &target, &headers).await
     }

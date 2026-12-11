@@ -496,3 +496,79 @@ async fn unknown_size_keys_keep_the_probed_generation() {
     );
     assert!(!dir.path().join("key").exists());
 }
+
+#[tokio::test]
+async fn pinned_generation_downloads_retained_older_version() {
+    let old_small = b"older-version".to_vec();
+    let live_small = b"newer-live-version".to_vec();
+    let old_large = data(2 * CHUNK as usize + 17, 71);
+    let live_large = data(2 * CHUNK as usize + 17, 72);
+
+    let os = old_small.clone();
+    let ls = live_small.clone();
+    let ol = old_large.clone();
+    let ll = live_large.clone();
+    let server = server(move |req| {
+        // GCS evaluates x-goog-if-generation-match against the live version (18)
+        if req
+            .headers
+            .get("x-goog-if-generation-match")
+            .is_some_and(|v| v != "18")
+        {
+            return Some(Reply::new(412, ""));
+        }
+        let is_large = req.path() == "/bucket/large";
+        let (old, live) = if is_large { (&ol, &ll) } else { (&os, &ls) };
+        match req.target.split_once('?').map(|(_, q)| q) {
+            Some("generation=17") => Some(object(req, old, 17, Crc32c::of(old))),
+            None => Some(object(req, live, 18, Crc32c::of(live))),
+            _ => Some(Reply::new(404, "")),
+        }
+    })
+    .await;
+
+    let fetcher = reader(&server);
+    let resolver = SourceResolver::default();
+    let dir = tempfile::tempdir().unwrap();
+
+    // small whole-object pinned read of retained generation 17
+    let mut small_job = job(
+        "small",
+        &dir.path().join("small-17"),
+        Some(old_small.len() as u64),
+    );
+    let identity = small_job.object.gcs().unwrap().0.clone();
+    small_job.object = resolver
+        .resolve_gcs(&identity, GcsSelection::Pinned("17".parse().unwrap()))
+        .unwrap();
+    fetcher.download(&small_job).await.unwrap();
+    assert_eq!(fs::read(&small_job.dest).unwrap(), old_small);
+
+    // large ranged pinned read of retained generation 17 (HEAD + 206 ranges)
+    let mut large_job = job("large", &dir.path().join("large-17"), None);
+    let large_id = large_job.object.gcs().unwrap().0.clone();
+    large_job.object = resolver
+        .resolve_gcs(&large_id, GcsSelection::Pinned("17".parse().unwrap()))
+        .unwrap();
+    fetcher.download(&large_job).await.unwrap();
+    assert_eq!(fs::read(&large_job.dest).unwrap(), old_large);
+
+    let pinned_requests = server.requests();
+    assert!(pinned_requests.len() >= 4);
+    assert!(pinned_requests.iter().all(|req| {
+        req.target.ends_with("?generation=17")
+            && !req.headers.contains_key("x-goog-if-generation-match")
+    }));
+
+    // current read still gets the live generation 18 without a generation query parameter
+    let live_job = job(
+        "small",
+        &dir.path().join("small-live"),
+        Some(live_small.len() as u64),
+    );
+    fetcher.download(&live_job).await.unwrap();
+    assert_eq!(fs::read(&live_job.dest).unwrap(), live_small);
+    let last = server.requests().pop().unwrap();
+    assert_eq!(last.target, "/bucket/small");
+    assert!(!last.headers.contains_key("x-goog-if-generation-match"));
+}

@@ -41,7 +41,10 @@ use crate::cache::drop_page_cache;
 use crate::checksum::Crc32c;
 use crate::client::{Response, status_error};
 use crate::digest::{HASH_BUFFER, PartHash, PartTree, digest_file_like};
-use crate::gcs::{GcsSnapshot, http::check_range};
+use crate::gcs::{
+    GcsSelection, GcsSnapshot,
+    http::{GcsRequestTarget, check_range},
+};
 use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
@@ -687,7 +690,7 @@ impl Fetcher {
                     Method::HEAD,
                     object,
                     HeaderMap::new(),
-                    selection.generation(),
+                    GcsRequestTarget::from_selection(selection),
                 )
                 .await?;
             if head.status() != StatusCode::OK {
@@ -1752,13 +1755,14 @@ impl RangeTask {
             }
             SourceVersion::Gcs(snapshot) => {
                 let gcs = self.fetcher.transport().gcs(segment.object.auth()).await?;
+                let target = match segment.object.gcs() {
+                    Some((_, GcsSelection::Pinned(_))) => {
+                        GcsRequestTarget::PinnedGeneration(snapshot.generation())
+                    }
+                    _ => GcsRequestTarget::LiveGeneration(snapshot.generation()),
+                };
                 let response = gcs
-                    .send(
-                        Method::GET,
-                        &segment.object,
-                        headers,
-                        Some(snapshot.generation()),
-                    )
+                    .send(Method::GET, &segment.object, headers, target)
                     .await?;
                 if matches!(
                     response.status(),
