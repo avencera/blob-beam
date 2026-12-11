@@ -71,10 +71,11 @@ let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(),
 
 `GcsAuth::discover` finds credentials in Google's application default credentials order and
 reads only files. The first request that needs a token checks the metadata server. If the
-server is unreachable or has no service account, `MetadataProbe` returns `None` and checks
+server is initially unreachable or has no service account, `MetadataProbe` returns `None` and checks
 again on the first request after 10 seconds. The delay doubles after each miss, up to 5 minutes.
 If the service account disappears, the probe uses any valid cached token, then returns to
-unsigned requests and the same retry schedule. `GcsTokenProvider::metadata` requires a token.
+unsigned requests and the same retry schedule. After discovery, a connection failure remains
+retryable. `GcsTokenProvider::metadata` requires a token.
 
 ```rust
 use blob_beam::gcs_auth::GcsAuth;

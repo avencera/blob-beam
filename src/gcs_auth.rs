@@ -1016,7 +1016,8 @@ impl MetadataProbe {
 
     /// The metadata server's token provider, `None` when no metadata server answered within
     /// two seconds or it has no service account. If the account disappears, unsigned requests
-    /// resume once no usable token remains. Concurrent callers share one probe. After
+    /// resume once no usable token remains. After discovery, connection failures remain
+    /// retryable errors. Concurrent callers share one probe. After
     /// an unsigned result the next check waits ten seconds. The delay doubles with each
     /// miss up to five minutes. A server error is returned to the callers and the next
     /// call probes again immediately
@@ -1058,18 +1059,21 @@ impl MetadataProbe {
         };
         flight
             .get_or_init(|| async {
-                let (timeout, delay) = match mode {
-                    ProbeMode::Discover { delay } => (METADATA_PROBE_TIMEOUT, delay),
-                    ProbeMode::Refresh => (TOKEN_REQUEST_TIMEOUT, METADATA_PROBE_RETRY),
+                let delay = match mode {
+                    ProbeMode::Discover { delay } => delay,
+                    ProbeMode::Refresh => METADATA_PROBE_RETRY,
                 };
-                let result = self.probe(timeout).await;
+                let result = self.probe(mode).await;
                 *outcome() = match &result {
                     Ok(Some(_)) => ProbeOutcome::Found,
                     Ok(None) => ProbeOutcome::Unsigned {
                         retry_at: Instant::now() + delay,
                         next_delay: (delay * 2).min(MAX_METADATA_PROBE_RETRY),
                     },
-                    Err(_) => ProbeOutcome::Unchecked,
+                    Err(_) => match mode {
+                        ProbeMode::Discover { .. } => ProbeOutcome::Unchecked,
+                        ProbeMode::Refresh => ProbeOutcome::Found,
+                    },
                 };
                 result
             })
@@ -1079,9 +1083,13 @@ impl MetadataProbe {
 
     async fn probe(
         &self,
-        timeout: Duration,
+        mode: ProbeMode,
     ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
         let server = &self.inner.server;
+        let timeout = match mode {
+            ProbeMode::Discover { .. } => METADATA_PROBE_TIMEOUT,
+            ProbeMode::Refresh => TOKEN_REQUEST_TIMEOUT,
+        };
         let refreshing = self
             .inner
             .refreshing
@@ -1103,9 +1111,13 @@ impl MetadataProbe {
                 token,
             ))),
             Err(TokenError {
-                kind: TokenErrorKind::MetadataUnavailable | TokenErrorKind::NoServiceAccount,
+                kind: TokenErrorKind::NoServiceAccount,
                 ..
             }) => Ok(None),
+            Err(TokenError {
+                kind: TokenErrorKind::MetadataUnavailable,
+                ..
+            }) if matches!(mode, ProbeMode::Discover { .. }) => Ok(None),
             Err(err) => Err(err),
         }
     }

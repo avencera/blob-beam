@@ -593,6 +593,28 @@ async fn a_missing_metadata_account_after_expiry_restores_unsigned_downloads() {
 }
 
 #[tokio::test]
+async fn metadata_outages_after_discovery_remain_retryable() {
+    let gcp = gcp().await;
+    gcp.set(|state| state.expires_in = 60);
+    let probe = MetadataProbe::new(MetadataServer::new(&gcp.base()).unwrap());
+    assert!(probe.provider().await.unwrap().is_some());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    gcp.set(|state| state.metadata_status = 503);
+    assert!(probe.provider().await.unwrap_err().is_transient());
+    gcp.set(|state| state.disconnect_metadata = true);
+    assert!(probe.provider().await.unwrap_err().is_transient());
+    gcp.set(|state| {
+        state.disconnect_metadata = false;
+        state.metadata_status = 200;
+    });
+    let provider = probe.provider().await.unwrap().unwrap();
+    assert_eq!(provider.token().await.unwrap().expose(), "ya29.meta-2");
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 4);
+}
+
+#[tokio::test]
 async fn repeated_metadata_failures_space_out_probes_for_public_downloads() {
     let gcp = gcp().await;
     gcp.set(|state| state.disconnect_metadata = true);

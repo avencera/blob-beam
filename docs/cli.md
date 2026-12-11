@@ -48,8 +48,9 @@ or parsed. Neither falls back to unsigned requests.
 
 Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
 Google files. The first `gs://` request that needs a token checks the metadata server.
-If nothing answers within 2 s, or the VM has no service account, requests go unsigned.
+If nothing answers the first check within 2 s, or the VM has no service account, requests go unsigned.
 This also applies if the service account disappears and the cached token expires.
+After discovery, a connection failure triggers a retry, not an unsigned request.
 The next request after 10 s checks again. The delay doubles after each miss, up to 5 minutes.
 Set `NO_GCE_CHECK=true` to skip these checks. For `GCE_METADATA_HOST`, use a host and optional
 port without credentials, a query or a fragment.
