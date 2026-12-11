@@ -150,15 +150,20 @@ async fn gcs_equivalent_content_codings_match_across_apis() {
         if req.path() == "/storage/v1/b/bucket/o" {
             let mut plain = item("plain", b"raw");
             plain["contentEncoding"] = json!("identity");
+            let mut cleared = item("cleared", b"raw");
+            cleared["contentEncoding"] = json!("  ");
             let mut encoded = item("encoded", b"zip");
             encoded["contentEncoding"] = json!("GZIP");
             return Some(Reply::new(
                 200,
-                json!({"kind":"storage#objects","items":[plain,encoded]}).to_string(),
+                json!({"kind":"storage#objects","items":[plain,cleared,encoded]}).to_string(),
             ));
         }
         Some(match req.path() {
-            "/bucket/plain" => object(req, b"raw", 17, Crc32c::of(b"raw")),
+            "/bucket/plain" => {
+                object(req, b"raw", 17, Crc32c::of(b"raw")).header("Content-Encoding", "")
+            }
+            "/bucket/cleared" => object(req, b"raw", 17, Crc32c::of(b"raw")),
             _ => object(req, b"zip", 17, Crc32c::of(b"zip")).header(
                 "Content-Encoding",
                 if req.method == "HEAD" { "GZip" } else { "gzip" },
@@ -179,6 +184,7 @@ async fn gcs_equivalent_content_codings_match_across_apis() {
         .await
         .unwrap();
     assert_eq!(fs::read(dir.path().join("plain")).unwrap(), b"raw");
+    assert_eq!(fs::read(dir.path().join("cleared")).unwrap(), b"raw");
     assert_eq!(fs::read(dir.path().join("encoded")).unwrap(), b"zip");
     let ranged = job("encoded", &dir.path().join("ranged"), None);
     fetcher.download(&ranged).await.unwrap();

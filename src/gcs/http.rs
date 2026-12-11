@@ -205,7 +205,8 @@ impl WireObject {
 // coding tokens are case insensitive and identity means no transformation
 fn normalize_encoding(value: &str) -> Option<String> {
     let value = value.trim();
-    (!value.eq_ignore_ascii_case("identity")).then(|| value.to_ascii_lowercase())
+    (!value.is_empty() && !value.eq_ignore_ascii_case("identity"))
+        .then(|| value.to_ascii_lowercase())
 }
 
 struct Evidence {
