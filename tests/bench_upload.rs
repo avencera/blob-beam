@@ -23,8 +23,8 @@ use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::types::Blake3Hex;
 use blob_beam::upload::{
-    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, Provider,
-    ReadMode, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent,
+    BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize, ReadMode,
+    S3ObjectTarget, S3Provider, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent,
     UploadJob, UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest,
     WholeFileDigestMode,
 };
@@ -904,7 +904,7 @@ fn target(server: &SinkServer, key: &str) -> S3ObjectTarget {
         bucket: "bench".parse().unwrap(),
         key: key.parse().unwrap(),
         auth: S3Auth::Unsigned,
-        provider: Provider::Aws,
+        provider: S3Provider::Aws,
     }
 }
 

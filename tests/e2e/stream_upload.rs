@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 use blob_beam::transport::TransportConfig;
 use blob_beam::upload::{
-    ChecksumMode, Confirmation, ObjectMetadata, Overwrite, PartSize, Provider, StreamDigest,
+    ChecksumMode, Confirmation, ObjectMetadata, Overwrite, PartSize, S3Provider, StreamDigest,
     StreamPartSize, UploadMethod, UploadOutcome, UploadWriter, Uploader, WriterJob,
 };
 
@@ -480,7 +480,7 @@ async fn infeasible_writers_are_refused_before_anything_is_sent() {
     assert!(error.contains("memory budget"), "{error}");
     // a stream larger than R2 stores
     let mut r2 = writer_job(&mock, "k", Overwrite::Always);
-    r2.target.provider = Provider::R2;
+    r2.target.provider = S3Provider::R2;
     let error = refused(WriterJob {
         part_size: StreamPartSize::SizeHint(6 << 40),
         ..r2
@@ -488,7 +488,7 @@ async fn infeasible_writers_are_refused_before_anything_is_sent() {
     assert!(error.contains("larger than"), "{error}");
     // a condition the provider may not honor
     let mut other = writer_job(&mock, "k", Overwrite::IfAbsent);
-    other.target.provider = Provider::Other;
+    other.target.provider = S3Provider::Other;
     let error = refused(other);
     assert!(error.contains("conditional writes"), "{error}");
     // a size hint grows the part size until 10,000 parts cover it

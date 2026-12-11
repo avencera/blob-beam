@@ -15,7 +15,7 @@ use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::upload::{
     ChecksumMode, Confirmation, ContentDigest, LocalRange, ObjectMetadata, Overwrite, PartSize,
-    PayloadSigning, PreparedUpload, Provider, ReadMode, S3ObjectTarget, SinglePutMax, StateDir,
+    PayloadSigning, PreparedUpload, ReadMode, S3ObjectTarget, S3Provider, SinglePutMax, StateDir,
     UploadBudget, UploadConfig, UploadJob, UploadLeftOpen, UploadMethod, UploadOutcome,
     UploadReport, UploadSource, Uploader,
 };
@@ -43,7 +43,7 @@ pub fn target(mock: &MockS3, key: &str) -> S3ObjectTarget {
         bucket: "bucket".parse().unwrap(),
         key: key.parse().unwrap(),
         auth: S3Auth::SigV4(signer()),
-        provider: Provider::Aws,
+        provider: S3Provider::Aws,
     }
 }
 
@@ -752,7 +752,7 @@ async fn conditions_on_an_existing_key() {
 
     // a provider without known conditional writes is refused before anything is sent
     let mut other = target(&mock, "other");
-    other.provider = Provider::Other;
+    other.provider = S3Provider::Other;
     let err = uploader
         .prepare(job(&small, other, Overwrite::IfAbsent))
         .unwrap_err();

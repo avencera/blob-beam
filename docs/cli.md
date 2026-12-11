@@ -29,6 +29,15 @@ an object stored with `Content-Encoding: gzip` exactly as stored. Without that h
 decompresses it on the fly, which ignores `Range` and yields bytes that no longer match the
 stored hash.
 
+Use literal object names after the bucket slash. For example, quote
+`'gs://my-bucket/data/a%2Fb?#'` to fetch the name `data/a%2Fb?#`. A percent sign is
+part of the name. Slashes, including repeated slashes, are significant. The output
+directory rules for `sync` still apply. A signed HTTPS URL uses ordinary HTTP rules.
+
+`--gcs-transport auto` and `--gcs-transport http` use HTTP. This build rejects
+`--gcs-transport grpc` before it opens a connection. GCS supports downloads only.
+Every GCS download checks CRC32C, including composite objects without an MD5 hash.
+
 ### GCS credentials
 
 A `gs://` download looks for credentials in this order, the way Google's client libraries do:
@@ -309,27 +318,31 @@ Unknown fields are rejected. Each entry takes at most one of `sha256` and `blake
 for `rel_path`, collisions and symlinks are the same as for `pull-stage`, and so are the join
 rules: a part shared by several joins is fetched while any of them still needs building, and
 removed only once all of them have succeeded. A joined file's directory is created if needed.
-A given `size` must match the remote size.
+A given `size` must match the remote size. A manifest can mix `gs://`, `s3://`, and HTTPS
+sources in one join. `--no-verify` skips manifest digests and keeps GCS CRC32C checks.
 
-## S3 prefixes: `sync`
+## S3 and GCS prefixes with `sync`
 
 ```sh
+blob-beam sync gs://my-bucket/run7/ /data/run7 --suffix .bin --max-files 100
 blob-beam sync s3://pmc-oa-opendata/ /data/pmc --no-sign-request --suffix .xml --max-files 1000 --file-concurrency 16
 blob-beam sync s3://bucket/run7/ /data/run7 --endpoint-url https://<acct>.r2.cloudflarestorage.com --region auto
 blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one per line, '#' comments
 ```
 
-- **Listing.** It lists with `ListObjectsV2`, following continuation tokens, or reads
-  `--keys-file` instead. A prefix is treated as a directory (`run7` means `run7/`).
-  - Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, and
+- A prefix names a directory (`run7` means `run7/`). Use `--keys-file` to supply full keys
+  without listing the bucket.
+  - GCS JSON listings supply size, generation and CRC32C. The download fails if the
+    listed generation changes. An empty page with a next token continues the listing.
+  - S3 uses `ListObjectsV2`. Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, and
     every object must have a `Key` and a `Size`, so a cut-off body never passes for the last
     page.
   - A continuation token seen before, or a key outside the prefix, fails the listing instead
     of looping or reading another listing.
   - With `--max-files`, listing stops once that many keys passing `--suffix` are in. Listings
     come in key order, the same order `--max-files` picks from.
-- **What is skipped.** Directory markers (keys ending in `/`) are never fetched. An existing
-  file is skipped by size ([details](downloads.md#skipping-existing-files)) unless `--force`.
+- The command skips directory markers (keys ending in `/`). S3 can skip a file of the
+  same size unless you use `--force`. GCS downloads the file again.
 - **Unsafe keys.** A key that is not a safe relative path below the prefix fails the run.
 - **Concurrency.** Large files download `--file-concurrency` (4) at a time and small ones
   `--small-streams` (64) at a time over one shared connection pool (see

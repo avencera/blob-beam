@@ -32,6 +32,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::checksum::Crc32c;
 use blake3::Hasher;
 use bytes::Bytes;
 use eyre::Result;
@@ -166,7 +167,7 @@ impl PartFile {
         offset: u64,
         coalesce: usize,
         sink: Sink,
-        hasher: Option<Hasher>,
+        hasher: ChunkHasher,
     ) -> ChunkWriter<'_> {
         let block = match sink {
             Sink::Direct(align) => {
@@ -188,7 +189,7 @@ impl PartFile {
             carry: Vec::new(),
             next_offset: offset,
             pending: Vec::new(),
-            hasher: hasher.map(|hasher| HasherSlot::Idle(Box::new(hasher))),
+            hasher: hasher.slot(),
         }
     }
 }
@@ -203,10 +204,38 @@ fn open_direct_writer(file: &File, path: &Path) -> Option<DirectFile> {
     })
 }
 
+/// Hash state handed from one write to the next in file order
+pub(crate) struct ChunkHasher {
+    pub(crate) blake3: Option<Hasher>,
+    pub(crate) crc: Option<Crc32c>,
+}
+
+impl ChunkHasher {
+    pub(crate) fn new(blake3: Option<Hasher>, gcs: bool) -> Self {
+        Self {
+            blake3,
+            crc: gcs.then(Crc32c::default),
+        }
+    }
+
+    fn slot(self) -> Option<HasherSlot> {
+        (self.blake3.is_some() || self.crc.is_some()).then(|| HasherSlot::Idle(Box::new(self)))
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        if let Some(hasher) = &mut self.blake3 {
+            hasher.update(data);
+        }
+        if let Some(crc) = &mut self.crc {
+            *crc = crc.combine(Crc32c::of(data), data.len() as u64);
+        }
+    }
+}
+
 /// A writer's hasher: in hand, or out with a write that is hashing its buffer
 enum HasherSlot {
-    Idle(Box<Hasher>),
-    Busy(oneshot::Receiver<Box<Hasher>>),
+    Idle(Box<ChunkHasher>),
+    Busy(oneshot::Receiver<Box<ChunkHasher>>),
 }
 
 /// Copies one range's bytes into pool buffers and submits them as positional writes
@@ -374,13 +403,13 @@ impl ChunkWriter<'_> {
 
     /// Drops held bytes, waits for submitted writes, and continues at `offset` with a fresh
     /// `hasher`
-    pub(crate) async fn rewind(&mut self, offset: u64, hasher: Option<Hasher>) -> io::Result<()> {
+    pub(crate) async fn rewind(&mut self, offset: u64, hasher: ChunkHasher) -> io::Result<()> {
         self.buffer = None;
         self.filled = 0;
         self.carry.clear();
         let settled = self.settle().await;
         // a hash still running belongs to the bytes thrown away
-        self.hasher = hasher.map(|hasher| HasherSlot::Idle(Box::new(hasher)));
+        self.hasher = hasher.slot();
         settled?;
         self.next_offset = offset;
         Ok(())
@@ -388,7 +417,7 @@ impl ChunkWriter<'_> {
 
     /// Submits the rest (a direct writer's unaligned remainder through the cache), waits for
     /// every write of this range to land, and returns the hasher once it has hashed every byte
-    pub(crate) async fn finish(mut self) -> io::Result<Option<Hasher>> {
+    pub(crate) async fn finish(mut self) -> io::Result<ChunkHasher> {
         let mut result = self.park().await;
         if result.is_ok() && !self.carry.is_empty() {
             let carry = Bytes::from(std::mem::take(&mut self.carry));
@@ -398,14 +427,14 @@ impl ChunkWriter<'_> {
         let settled = self.settle().await;
         result.and(settled)?;
         match self.hasher.take() {
-            None => Ok(None),
-            Some(slot) => Ok(Some(*take_hasher(slot).await?)),
+            None => Ok(ChunkHasher::new(None, false)),
+            Some(slot) => Ok(*take_hasher(slot).await?),
         }
     }
 }
 
 /// The hasher, once the write that took it has hashed its buffer
-async fn take_hasher(slot: HasherSlot) -> io::Result<Box<Hasher>> {
+async fn take_hasher(slot: HasherSlot) -> io::Result<Box<ChunkHasher>> {
     match slot {
         HasherSlot::Idle(hasher) => Ok(hasher),
         HasherSlot::Busy(back) => back

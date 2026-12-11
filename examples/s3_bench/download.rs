@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
 use blob_beam::engine::{DownloadOutcome, FetchEvent, Verification, WriteMode};
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
-use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects, plan_sync};
+use blob_beam::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects, plan_sync};
 use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
 use blob_beam::upload::walk_tree;
 use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
@@ -278,7 +278,7 @@ async fn plan(
             Ok(plan)
         }
         Shape::Sync => {
-            let target = S3PrefixUrl { bucket, prefix };
+            let target = PrefixUrl::S3(S3PrefixUrl { bucket, prefix });
             let filter = SyncFilter::default();
             let listed = list_objects(fetcher, &resolver, &target, &filter).await?;
             plan_sync(&resolver, &target, listed, &filter)

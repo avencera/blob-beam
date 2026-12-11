@@ -7,7 +7,9 @@
 //! redirect (a replayed write body could land on another host), it always sends an exact
 //! `Content-Length`, and it times out on body progress rather than on reads
 
+use std::collections::HashMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,9 +21,14 @@ use http::header::RETRY_AFTER;
 use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::client::{HttpClient, failure, read_status_error, status_error};
+use crate::checksum::Crc32c;
+use crate::client::{HttpClient, Response, failure, read_status_error, status_error};
 use crate::dns::{DnsMode, HostLookup};
-use crate::gcs_auth::TokenError;
+use crate::gcs::{
+    GcsSnapshot, GcsTransportMode,
+    http::{GcsClient, GcsRead, GcsRequestTarget},
+};
+use crate::gcs_auth::{GcsCredentialKey, TokenError};
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::s3proto::{S3Error, S3Reply};
 use crate::sigv4::PayloadHash;
@@ -171,6 +178,8 @@ impl<T> ObjectReply<T> {
 /// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportConfig {
+    /// Route selection for native Cloud Storage reads
+    pub gcs_transport: GcsTransportMode,
     /// Requests in flight across everything sharing the transport (the global connection budget)
     pub connections: NonZeroUsize,
     /// The longest wait for response headers, any single body read, or upload body progress
@@ -190,6 +199,7 @@ pub struct TransportConfig {
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
+            gcs_transport: GcsTransportMode::Auto,
             connections: NonZeroUsize::new(16).expect("non-zero"),
             stall_timeout: Duration::from_secs(45),
             http2: false,
@@ -200,6 +210,8 @@ impl Default for TransportConfig {
 }
 
 struct Inner {
+    gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
+    emulator: Option<SocketAddr>,
     client: HttpClient,
     budget: Arc<Semaphore>,
     config: TransportConfig,
@@ -223,23 +235,71 @@ impl Transport {
     /// Builds the client; fails if `http2` is asked for without the `http2` feature, or the
     /// max connection age is zero
     pub fn new(config: TransportConfig) -> Result<Self> {
-        Self::build(config, None)
+        Self::build(config, None, None)
     }
 
     /// Builds the client looking hosts up with `lookup` instead of the system resolver, for
     /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike
     pub fn with_lookup(config: TransportConfig, lookup: Arc<dyn HostLookup>) -> Result<Self> {
-        Self::build(config, Some(lookup))
+        Self::build(config, Some(lookup), None)
     }
 
-    fn build(config: TransportConfig, lookup: Option<Arc<dyn HostLookup>>) -> Result<Self> {
+    /// Sends unsigned GCS requests to a local HTTP emulator
+    pub fn with_gcs_emulator(config: TransportConfig, address: SocketAddr) -> Result<Self> {
+        if !address.ip().is_loopback() {
+            return Err(eyre!("GCS emulator must use loopback"));
+        }
+        Self::build(config, None, Some(address))
+    }
+
+    fn build(
+        config: TransportConfig,
+        lookup: Option<Arc<dyn HostLookup>>,
+        emulator: Option<SocketAddr>,
+    ) -> Result<Self> {
+        config.gcs_transport.supported()?;
         Ok(Self {
             inner: Arc::new(Inner {
+                gcs: Mutex::default(),
+                emulator,
                 client: HttpClient::new(&config, lookup)?,
                 budget: Arc::new(Semaphore::new(config.connections.get())),
                 config,
             }),
         })
+    }
+
+    pub(crate) async fn gcs(&self, auth: &Auth) -> Result<GcsRead, AttemptError> {
+        let provider = match auth {
+            Auth::None => None,
+            Auth::Bearer(source) if self.inner.emulator.is_none() => source.provider().await?,
+            _ => {
+                return Err(AttemptError::fatal(eyre!(
+                    "invalid credentials for Cloud Storage endpoint"
+                )));
+            }
+        };
+        let key = GcsCredentialKey::of(provider.as_ref());
+        let mut clients = self.inner.gcs.lock().expect("GCS client cache");
+        let client = if let Some(client) = clients.get(&key) {
+            client.clone()
+        } else {
+            // only a new credential can grow the cache
+            clients.retain(|_, client| client.in_use());
+            let client = Arc::new(GcsClient::new(
+                provider.as_ref(),
+                self.inner.emulator,
+                self.client().clone(),
+            ));
+            clients.insert(key, client.clone());
+            client
+        };
+        let auth = if provider.is_some() {
+            auth.clone()
+        } else {
+            Auth::None
+        };
+        Ok(GcsRead { client, auth })
     }
 
     /// The settings
@@ -261,6 +321,35 @@ impl Transport {
             .map_err(|_| eyre!("request budget closed"))
     }
 
+    /// Gets the stored representation and any required evidence under the caller's request slot
+    pub(crate) async fn whole(
+        &self,
+        object: &RemoteObject,
+        headers: &HeaderMap,
+    ) -> Result<(Response, Option<GcsSnapshot>), AttemptError> {
+        let Some((identity, selection)) = object.gcs() else {
+            return Ok((
+                self.client().send(Method::GET, object, headers).await?,
+                None,
+            ));
+        };
+        let client = self.gcs(object.auth()).await?;
+        let response = client
+            .send(
+                Method::GET,
+                object,
+                headers.clone(),
+                GcsRequestTarget::from_selection(selection),
+            )
+            .await?;
+        let snapshot = if response.status() == StatusCode::OK {
+            Some(client.snapshot(identity, selection, &response).await?)
+        } else {
+            None
+        };
+        Ok((response, snapshot))
+    }
+
     /// One `GET` of a small whole body (a listing, a manifest) under a budget permit: the body
     /// on `200`, [`ObjectReply::Missing`] for `404`, [`ObjectReply::Forbidden`] for `403`, and
     /// any other status classified as the read path does
@@ -272,12 +361,20 @@ impl Transport {
     ) -> Result<ObjectReply<Bytes>, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         let client = self.client();
-        let response = client.send(Method::GET, object, headers).await?;
+        let (response, snapshot) = self.whole(object, headers).await?;
         match response.status() {
-            StatusCode::OK => client
-                .read_body(response, limit)
-                .await
-                .map(ObjectReply::Found),
+            StatusCode::OK => {
+                let data = client.read_body(response, limit).await?;
+                if let Some(snapshot) = snapshot
+                    && (data.len() as u64 != snapshot.stored_size()
+                        || Crc32c::of(&data) != snapshot.crc32c())
+                {
+                    return Err(AttemptError::fatal(eyre!(
+                        "GCS stored length or CRC32C mismatch"
+                    )));
+                }
+                Ok(ObjectReply::Found(data))
+            }
             StatusCode::NOT_FOUND => Ok(ObjectReply::Missing(
                 read_status_error(client, response, "GET").await,
             )),
@@ -740,6 +837,93 @@ impl WriteResponse {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn gcs_metadata_can_retry_unsigned_after_account_removal() {
+        use crate::client::AttemptAuth;
+        use crate::gcs_auth::{BearerAuth, MetadataProbe, MetadataServer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server =
+            MetadataServer::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let serve = tokio::spawn(async move {
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"access_token":"first","expires_in":3600,"token_type":"Bearer"}"#,
+                ),
+                ("404 Not Found", ""),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let probe = MetadataProbe::new(server);
+        let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe.clone()));
+        let transport = Transport::new(TransportConfig::default()).unwrap();
+        let client = transport.gcs(&auth).await.unwrap();
+        let object = client.json("bucket/o").unwrap();
+        let attempt = AttemptAuth::for_request(object.auth()).await.unwrap();
+        assert!(matches!(
+            attempt.after_unauthorized().await.unwrap(),
+            Some(AttemptAuth::None)
+        ));
+        assert!(probe.provider().await.unwrap().is_none());
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gcs_discards_clients_after_their_providers_are_dropped() {
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+        use crate::source::BearerToken;
+
+        let transport = Transport::new(TransportConfig::default()).unwrap();
+        for _ in 0..10 {
+            let auth = Auth::Bearer(BearerAuth::Provider(GcsTokenProvider::static_token(
+                BearerToken::parse("temporary").unwrap(),
+            )));
+            transport.gcs(&auth).await.unwrap();
+        }
+        assert_eq!(transport.inner.gcs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clients_follow_provider_identity() {
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+        use crate::source::BearerToken;
+        let transport = Transport::new(TransportConfig::default()).unwrap();
+        let auth = || {
+            Auth::Bearer(BearerAuth::Provider(GcsTokenProvider::static_token(
+                BearerToken::parse("same").unwrap(),
+            )))
+        };
+        let first = auth();
+        let second = auth();
+        let client = transport.gcs(&first).await.unwrap().client;
+        assert!(Arc::ptr_eq(
+            &client,
+            &transport.clone().gcs(&first.clone()).await.unwrap().client
+        ));
+        assert!(!Arc::ptr_eq(
+            &client,
+            &transport.gcs(&second).await.unwrap().client
+        ));
+        assert!(!Arc::ptr_eq(
+            &client,
+            &transport.gcs(&Auth::None).await.unwrap().client
+        ));
+        assert_eq!(transport.inner.gcs.lock().unwrap().len(), 3);
+    }
+
     use std::time::Duration;
 
     use super::*;

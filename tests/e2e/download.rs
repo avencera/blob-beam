@@ -152,7 +152,10 @@ async fn interrupted_download_resumes_only_unfinished_chunks() {
     let state = ResumeState::load(&state_path).unwrap();
     assert_eq!(state.completed, vec![[0, 4]]);
     assert_eq!(state.total_size, body.len() as u64);
-    assert_eq!(state.sources[0].validator.etag.as_deref(), Some(ETAG));
+    let blob_beam::state::SourceVersion::Http(validator) = &state.sources[0].version else {
+        panic!("expected HTTP")
+    };
+    assert_eq!(validator.etag.as_deref(), Some(ETAG));
 
     server.clear_log();
     let report = fetcher
@@ -755,10 +758,11 @@ async fn stored_gzip_coding_is_requested_only_when_asked() {
     let (fetcher, _) = fetcher(config());
 
     let mut gzip = job(&server.url(OBJ), &dir.path().join("g.bin"), sha(&body));
-    gzip.object = RemoteObject {
-        coding: StoredCoding::AcceptGzip,
-        ..RemoteObject::plain(RedactedUrl::parse(&server.url(OBJ)).unwrap())
-    };
+    gzip.object = RemoteObject::http(
+        RedactedUrl::parse(&server.url(OBJ)).unwrap(),
+        blob_beam::source::Auth::None,
+        StoredCoding::AcceptGzip,
+    );
     fetcher.download(&gzip).await.unwrap();
     let requests = server.requests();
     assert!(requests.len() > 2);

@@ -10,7 +10,7 @@ use blob_beam::engine::silent;
 use blob_beam::s3proto::ChecksumType;
 use blob_beam::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use blob_beam::source::{Addressing, BucketName, S3Auth, S3Endpoint, S3Key, S3Prefix};
-use blob_beam::sync::{S3PrefixUrl, SyncFilter, list_objects};
+use blob_beam::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects};
 use blob_beam::upload::{RemoteObjectInfo, S3ObjectTarget, StateDir, UploadConfig, Uploader};
 use blob_beam::{FetchConfig, Fetcher, SourceResolver, Transport, TransportConfig};
 use clap::{Args, ValueEnum};
@@ -113,10 +113,10 @@ impl S3Context {
         let listed = list_objects(
             &self.fetcher,
             &self.resolver,
-            &S3PrefixUrl {
+            &PrefixUrl::S3(S3PrefixUrl {
                 bucket: self.bucket.clone(),
                 prefix: self.prefix.clone(),
-            },
+            }),
             &SyncFilter::default(),
         )
         .await?;
@@ -124,9 +124,9 @@ impl S3Context {
             .into_iter()
             .map(|object| {
                 let size = object
-                    .size
-                    .ok_or_else(|| eyre!("listing gave no size for {}", object.key))?;
-                Ok((object.key, size))
+                    .size()
+                    .ok_or_else(|| eyre!("listing gave no size for {}", object.key()))?;
+                Ok((object.key().to_owned(), size))
             })
             .collect()
     }

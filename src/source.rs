@@ -10,6 +10,7 @@ use eyre::{Result, bail, eyre};
 use http::HeaderValue;
 use url::Url;
 
+use crate::gcs::{GcsBucketName, GcsKey, GcsSelection};
 use crate::gcs_auth::{BearerAuth, GcsAuth};
 use crate::sigv4::{S3Signer, Secret, encode_path, encode_query_component};
 use crate::types::RedactedUrl;
@@ -131,9 +132,9 @@ impl S3Prefix {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GcsObject {
     /// The bucket
-    pub bucket: BucketName,
+    pub bucket: GcsBucketName,
     /// The object name
-    pub object: S3Key,
+    pub object: GcsKey,
 }
 
 /// An `s3://bucket/key` location
@@ -170,13 +171,16 @@ impl ObjectSource {
     pub fn file_name(&self) -> Option<String> {
         match self {
             Self::Http(url) => url.file_name(),
-            Self::S3(S3Object { key, .. }) | Self::Gcs(GcsObject { object: key, .. }) => key
-                .as_str()
-                .rsplit('/')
-                .find(|segment| !segment.is_empty())
-                .map(str::to_string),
+            Self::S3(object) => last_name(object.key.as_str()),
+            Self::Gcs(object) => last_name(object.object.as_str()),
         }
     }
+}
+
+fn last_name(key: &str) -> Option<String> {
+    key.rsplit('/')
+        .find(|part| !part.is_empty())
+        .map(str::to_string)
 }
 
 impl fmt::Display for ObjectSource {
@@ -205,9 +209,11 @@ impl FromStr for ObjectSource {
             }));
         }
         if let Some(rest) = text.strip_prefix("gs://") {
-            let (bucket, object) = split_bucket(rest, "gs")?;
+            let (bucket, object) = rest
+                .split_once('/')
+                .ok_or_else(|| eyre!("expected gs://bucket/object"))?;
             return Ok(Self::Gcs(GcsObject {
-                bucket,
+                bucket: bucket.parse()?,
                 object: object.parse()?,
             }));
         }
@@ -475,15 +481,32 @@ pub enum Auth {
     Bearer(BearerAuth),
 }
 
+impl From<&GcsAuth> for Auth {
+    fn from(auth: &GcsAuth) -> Self {
+        match auth {
+            GcsAuth::Unsigned => Self::None,
+            GcsAuth::Bearer(source) => Self::Bearer(source.clone()),
+        }
+    }
+}
+
 /// A resolved request target: the URL plus how to authenticate to it
 #[derive(Clone, Debug)]
-pub struct RemoteObject {
-    /// The URL; only its redacted form is ever displayed
-    pub url: RedactedUrl,
-    /// Auth for requests to the URL's own origin; dropped on cross-origin redirects
-    pub auth: Auth,
-    /// What the requests accept as a content coding
-    pub coding: StoredCoding,
+pub struct RemoteObject(Arc<RemoteKind>);
+
+#[derive(Clone, Debug)]
+enum RemoteKind {
+    Http {
+        url: RedactedUrl,
+        auth: Auth,
+        coding: StoredCoding,
+    },
+    Gcs {
+        url: RedactedUrl,
+        object: GcsObject,
+        auth: Auth,
+        selection: GcsSelection,
+    },
 }
 
 /// Which content coding requests accept; the client never decodes, so the bytes on disk are
@@ -502,11 +525,56 @@ pub enum StoredCoding {
 impl RemoteObject {
     /// A target with `auth` and no content coding
     pub fn new(url: RedactedUrl, auth: Auth) -> Self {
-        Self {
-            url,
-            auth,
-            coding: StoredCoding::Identity,
+        Self::http(url, auth, StoredCoding::Identity)
+    }
+
+    /// An HTTP target with explicit content negotiation
+    pub fn http(url: RedactedUrl, auth: Auth, coding: StoredCoding) -> Self {
+        Self(Arc::new(RemoteKind::Http { url, auth, coding }))
+    }
+
+    /// The request URL with redacted display
+    pub fn url(&self) -> &RedactedUrl {
+        match self.0.as_ref() {
+            RemoteKind::Http { url, .. } | RemoteKind::Gcs { url, .. } => url,
         }
+    }
+
+    /// Authentication for the original origin
+    pub fn auth(&self) -> &Auth {
+        match self.0.as_ref() {
+            RemoteKind::Http { auth, .. } | RemoteKind::Gcs { auth, .. } => auth,
+        }
+    }
+
+    /// The requested content coding
+    pub fn coding(&self) -> StoredCoding {
+        match self.0.as_ref() {
+            RemoteKind::Http { coding, .. } => *coding,
+            RemoteKind::Gcs { .. } => StoredCoding::AcceptGzip,
+        }
+    }
+
+    /// The literal object name and generation selection for a native Cloud Storage read
+    pub fn gcs(&self) -> Option<(&GcsObject, &GcsSelection)> {
+        match self.0.as_ref() {
+            RemoteKind::Http { .. } => None,
+            RemoteKind::Gcs {
+                object, selection, ..
+            } => Some((object, selection)),
+        }
+    }
+
+    /// Keeps a bulk size probe's generation on the subsequent data request
+    pub(crate) fn bind_snapshot(&mut self, snapshot: crate::gcs::GcsSnapshot) {
+        let RemoteKind::Gcs {
+            object, selection, ..
+        } = Arc::make_mut(&mut self.0)
+        else {
+            unreachable!("only native GCS probes return snapshots")
+        };
+        debug_assert_eq!(object, snapshot.identity());
+        *selection = GcsSelection::Listed(Arc::new(snapshot));
     }
 
     /// An unauthenticated target
@@ -545,24 +613,33 @@ impl SourceResolver {
                 self.s3_endpoint.object_url(bucket, key)?,
                 self.s3_request_auth(),
             )),
-            ObjectSource::Gcs(GcsObject { bucket, object }) => Ok(RemoteObject {
-                url: exact_url(&format!(
-                    "https://storage.googleapis.com/{}/{}",
-                    encode_path(bucket.as_str()),
-                    encode_path(object.as_str())
-                ))?,
-                auth: self.gcs_request_auth(),
-                coding: StoredCoding::AcceptGzip,
-            }),
+            ObjectSource::Gcs(object) => self.resolve_gcs(object, GcsSelection::Current),
         }
+    }
+
+    /// Resolves a GCS read with a generation or listing constraint
+    pub fn resolve_gcs(&self, object: &GcsObject, selection: GcsSelection) -> Result<RemoteObject> {
+        if let GcsSelection::Listed(snapshot) = &selection
+            && snapshot.identity() != object
+        {
+            bail!("GCS listing belongs to another object");
+        }
+        let url = exact_url(&format!(
+            "https://storage.googleapis.com/{}/{}",
+            object.bucket,
+            encode_path(object.object.as_str())
+        ))?;
+        Ok(RemoteObject(Arc::new(RemoteKind::Gcs {
+            url,
+            object: object.clone(),
+            auth: self.gcs_request_auth(),
+            selection,
+        })))
     }
 
     /// The auth GCS requests carry
     pub fn gcs_request_auth(&self) -> Auth {
-        match &self.gcs_auth {
-            GcsAuth::Unsigned => Auth::None,
-            GcsAuth::Bearer(bearer) => Auth::Bearer(bearer.clone()),
-        }
+        Auth::from(&self.gcs_auth)
     }
 
     /// The auth S3 requests (objects and listings) carry
@@ -710,21 +787,21 @@ mod tests {
         let gcs: ObjectSource = "gs://gcp-public-data/a b".parse().unwrap();
         let resolved = SourceResolver::default().resolve(&gcs).unwrap();
         assert_eq!(
-            resolved.url.expose().as_str(),
+            resolved.url().expose().as_str(),
             "https://storage.googleapis.com/gcp-public-data/a%20b"
         );
         assert_eq!(gcs.file_name().as_deref(), Some("a b"));
         // GCS objects are fetched as stored, S3 and plain URLs ask for no coding
-        assert_eq!(resolved.coding, StoredCoding::AcceptGzip);
+        assert_eq!(resolved.coding(), StoredCoding::AcceptGzip);
         let s3: ObjectSource = "s3://bucket/k".parse().unwrap();
         let resolver = SourceResolver::default();
         assert_eq!(
-            resolver.resolve(&s3).unwrap().coding,
+            resolver.resolve(&s3).unwrap().coding(),
             StoredCoding::Identity
         );
         let http: ObjectSource = "https://h/k".parse().unwrap();
         assert_eq!(
-            resolver.resolve(&http).unwrap().coding,
+            resolver.resolve(&http).unwrap().coding(),
             StoredCoding::Identity
         );
     }

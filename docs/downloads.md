@@ -2,9 +2,28 @@
 
 What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
+## Cloud Storage
+
+A `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
+CRC32C. If the size or checksum is missing, the reader asks the JSON API for that exact
+generation. Each range request sends `x-goog-if-generation-match`. A response must
+identify the selected generation and the exact byte range. The reader counts the bytes
+even if a chunked gzip response omits `Content-Length`. It rejects transcoded data.
+
+A small file of known size uses one whole `GET`. A listing pins the generation and gives
+the expected size and checksum. An empty object needs the CRC32C of empty data and no
+range request. A retry of a whole file starts with a new checksum.
+
+The writer computes CRC32C while it writes each chunk. The engine combines these values
+in byte order for each object, including each source of a joined file. A checksum in a
+range response applies to the whole object. A generation change or CRC failure invalidates
+the affected object's saved chunks and prevents the rename. An authentication failure or
+a disk write error leaves completed chunks available for a retry. A user digest also checks
+the finished file.
+
 ## Steps
 
-1. **Probe.** `HEAD` first. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject`
+1. **Probe.** For other HTTP sources, `HEAD` comes first. If `HEAD` answers `403`, `405` or `501` (a presigned `GetObject`
    URL does not cover `HEAD`), it sends `GET Range: bytes=0-0` instead:
    - `206` gives the size.
    - `416 bytes */0` is an empty file.
@@ -16,7 +35,7 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
    The lock lasts until the file is renamed into place or the download gives up, and any write
    still in flight lands first. It is then released explicitly, so a child process the program
    started meanwhile never keeps it.
-3. **Plan.** Ranges are used only when bytes from separate requests can be checked against each
+3. **Plan.** For sources without GCS generation checks, ranges are used only when bytes from separate requests can be checked against each
    other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
    digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
    on any failure, and is never resumed across runs. Otherwise, files at or below
@@ -66,14 +85,15 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
      `Hash-Algorithm`, `Expires`, `AWSAccessKeyId`, `GoogleAccessId`, `sig`, `token`,
      `X-Amz-*`, `X-Goog-*`, in any case)
    - size and chunk size
-   - `ETag` and `Last-Modified`
+   - HTTP `ETag` and `Last-Modified`, or GCS generation, object CRC32C and completed span checksums
    - completed chunks, as runs of indices
    - with `--blake3`, each completed chunk's subtree hash
 
    A joined file (see [Many files](#many-files)) records each of its sources this way. State
-   files from blob-beam 0.2 (version 2) still resume; they hold no chunk hashes.
+   versions 2 and 3 still resume HTTP downloads. A native GCS resume requires version 4
+   with generation evidence. The reader checks saved spans against the bytes on disk.
 
-   A later run resumes only unfinished chunks when the fingerprint, size and
+   A later HTTP run resumes only unfinished chunks when the fingerprint, size and
    `ETag`/`Last-Modified` all still match, so a re-signed URL resumes but `?id=2` never
    continues a download of `?id=1`. Otherwise it starts over and says why.
 7. **Finish.** If a digest was given, the file is checked:
@@ -102,11 +122,9 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
 ## Skipping existing files
 
-An existing destination is skipped when it matches its digest. Without a digest (`get` without
-`--sha256`/`--blake3`, `manifest` entries without one, every `sync` file, and `--no-verify`),
-it is skipped when it exists with the expected or remote size, since there is no per-file
-completion record beside it that would keep the output directory from being clean. `--force`
-downloads it again.
+A matching user digest permits a skip. Without a digest, HTTP and S3 downloads can
+skip a file of the same size. GCS downloads the object again, including when a join
+contains a GCS part. Use `--force` to download regardless of the local file.
 
 ## Many files
 

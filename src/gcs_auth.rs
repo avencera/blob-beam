@@ -32,6 +32,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -716,7 +717,42 @@ enum ProviderKind {
 /// on demand; cloning is cheap and clones share one cache
 #[derive(Clone)]
 pub struct GcsTokenProvider {
+    id: Arc<ProviderId>,
     inner: ProviderKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Provenance {
+    DefaultGce,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProviderId {
+    serial: u64,
+    provenance: Provenance,
+}
+
+impl ProviderId {
+    fn new(provenance: Provenance) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("provider IDs exhausted");
+        Self { serial, provenance }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GcsCredentialKey {
+    Unsigned,
+    Provider(ProviderId),
+}
+
+impl GcsCredentialKey {
+    pub(crate) fn of(provider: Option<&GcsTokenProvider>) -> Self {
+        provider.map_or(Self::Unsigned, |p| Self::Provider(*p.id))
+    }
 }
 
 impl fmt::Debug for GcsTokenProvider {
@@ -736,9 +772,14 @@ impl fmt::Debug for GcsTokenProvider {
 }
 
 impl GcsTokenProvider {
+    pub(crate) fn lifetime(&self) -> Weak<ProviderId> {
+        Arc::downgrade(&self.id)
+    }
+
     /// A provider of one token that never refreshes; a server refusing it fails the request
     pub fn static_token(token: BearerToken) -> Self {
         Self {
+            id: Arc::new(ProviderId::new(Provenance::Other)),
             inner: ProviderKind::Static(token),
         }
     }
@@ -758,6 +799,7 @@ impl GcsTokenProvider {
 
     fn refreshing(source: TokenSource) -> Result<Self> {
         Ok(Self {
+            id: Arc::new(ProviderId::new(Provenance::Other)),
             inner: ProviderKind::Refreshing(Arc::new(Refreshing::new(source)?)),
         })
     }
@@ -976,6 +1018,7 @@ impl fmt::Debug for MetadataProbe {
 }
 
 struct ProbeState {
+    id: Arc<ProviderId>,
     server: MetadataServer,
     refreshing: OnceCell<Arc<Refreshing>>,
     outcome: Mutex<ProbeOutcome>,
@@ -1009,8 +1052,13 @@ enum ProbeMode {
 impl MetadataProbe {
     /// A probe of `server`, sent on the first [`MetadataProbe::provider`] call
     pub fn new(server: MetadataServer) -> Self {
+        Self::with_provenance(server, Provenance::Other)
+    }
+
+    fn with_provenance(server: MetadataServer, provenance: Provenance) -> Self {
         Self {
             inner: Arc::new(ProbeState {
+                id: Arc::new(ProviderId::new(provenance)),
                 server,
                 refreshing: OnceCell::new(),
                 outcome: Mutex::new(ProbeOutcome::Unchecked),
@@ -1107,6 +1155,7 @@ impl MetadataProbe {
         match result {
             Ok(token) => Ok(Some((
                 GcsTokenProvider {
+                    id: self.inner.id.clone(),
                     inner: ProviderKind::Refreshing(refreshing.clone()),
                 },
                 token,
@@ -1219,11 +1268,17 @@ impl GcsAuth {
                 origin: GcsCredentialOrigin::Unsigned,
             });
         }
-        let server = MetadataServer::from_env(env)?;
+        let host = env("GCE_METADATA_HOST");
+        let provenance = if host.is_none() {
+            Provenance::DefaultGce
+        } else {
+            Provenance::Other
+        };
+        let server = MetadataServer::from_env(&|_| host.clone())?;
         Ok(DiscoveredGcsAuth {
-            auth: Self::Bearer(BearerAuth::MetadataOrUnsigned(MetadataProbe::new(
-                server.clone(),
-            ))),
+            auth: Self::Bearer(BearerAuth::MetadataOrUnsigned(
+                MetadataProbe::with_provenance(server.clone(), provenance),
+            )),
             origin: GcsCredentialOrigin::MetadataServerOrUnsigned(server),
         })
     }
@@ -1317,6 +1372,34 @@ impl fmt::Display for GcsCredentialOrigin {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_default_discovery_is_trusted() {
+        let discover = |host: Option<&str>| {
+            let auth = GcsAuth::discover(&|key| {
+                if key == "GCE_METADATA_HOST" {
+                    host.map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+            .auth;
+            let GcsAuth::Bearer(BearerAuth::MetadataOrUnsigned(probe)) = auth else {
+                panic!("expected metadata")
+            };
+            probe.inner.id.provenance
+        };
+        assert_eq!(discover(None), Provenance::DefaultGce);
+        assert_eq!(discover(Some(DEFAULT_METADATA_HOST)), Provenance::Other);
+        assert_eq!(
+            MetadataProbe::new(MetadataServer::default())
+                .inner
+                .id
+                .provenance,
+            Provenance::Other
+        );
+    }
+
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

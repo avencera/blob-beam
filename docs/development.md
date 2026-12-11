@@ -74,6 +74,10 @@ CRC-64/NVME checked from the wire), and a mock Google token endpoint and metadat
 - SigV4 recomputed from the wire, and AWS's official test vectors in `src/sigv4.rs`
 - auth stripped on cross-origin redirects, and signatures never redirected to another origin
 - `Accept-Encoding: gzip` for stored-coding (`gs://`) objects only
+- GCS XML and JSON reads through an unsigned loopback emulator, including empty listing
+  pages, repeated tokens, exact-generation metadata, mixed joins, stored gzip with chunked
+  responses, interrupted transfers, changed generations and CRC32C failures on both
+  whole and ranged downloads. Run these tests with `cargo test --test e2e gcs_read`.
 - GCS auth: application default credentials order, service account JWTs and refresh-token
   grants, unsigned requests, backoff and recovery after a metadata server disconnect,
   successful and failed refreshes shared by 100 callers, delayed and concurrent `401`

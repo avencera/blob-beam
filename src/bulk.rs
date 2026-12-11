@@ -244,6 +244,11 @@ pub async fn run_bulk(
         let dest = join.rel_path.join_under(out_dir);
         if !options.force
             && dest.is_file()
+            && (join.verification.digest().is_some()
+                || join
+                    .parts
+                    .iter()
+                    .all(|part| listed[part].object.gcs().is_none()))
             && joined_file_ok(&dest, &join.verification, drop_cache).await?
         {
             joined_ready.insert(&join.rel_path);
@@ -508,9 +513,9 @@ async fn run_lanes(fetcher: &Fetcher, work: Vec<Work<'_>>, options: BulkOptions)
         let (queue, small_tx) = (&queue, small_tx);
         async move {
             futures::stream::iter(unknown)
-                .map(|unit| async move {
-                    let size = match &unit {
-                        Work::File { job, .. } => fetcher.probe_size(&job.object).await,
+                .map(|mut unit| async move {
+                    let size = match &mut unit {
+                        Work::File { job, .. } => fetcher.probe_size(&mut job.object).await,
                         Work::Joined { .. } => None,
                     };
                     (unit, size)
@@ -655,7 +660,7 @@ async fn join_in_place(
             {
                 bail!(
                     "{} is {} bytes but {expected} were expected",
-                    part.object.url,
+                    part.object.url(),
                     probed.meta.total()
                 );
             }

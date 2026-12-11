@@ -444,7 +444,7 @@ async fn a_version_2_resume_state_rehashes_finished_chunks_and_catches_a_changed
             "source_fingerprint": source.source_fingerprint,
             "total_size": state.total_size,
             "chunk_size": state.chunk_size,
-            "validator": source.validator,
+            "validator": source.version,
             "completed": state.completed,
         });
         std::fs::write(&state_path, v2.to_string()).unwrap();
