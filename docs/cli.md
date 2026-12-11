@@ -19,14 +19,50 @@ blob-beam get s3://bucket/key out --endpoint-url http://127.0.0.1:9000
 # presigned or CloudFront signed URL, BLAKE3-checked on every core
 blob-beam get 'https://d111.cloudfront.net/a.bin?Policy=...&Signature=...&Key-Pair-Id=...' a.bin --blake3 <hex>
 
-# GCS over HTTPS, optionally with an OAuth token (GOOGLE_OAUTH_ACCESS_TOKEN)
-blob-beam get gs://gcp-public-data-landsat/index.csv.gz ./
+# GCS over HTTPS with Google application default credentials (see below), or unsigned
+blob-beam get gs://my-bucket/data/x.bin /data/ --blake3 <hex>
+blob-beam get gs://gcp-public-data-landsat/index.csv.gz ./ --no-sign-request
 ```
 
 `gs://` requests send `Accept-Encoding: gzip`, and nothing is ever decompressed. GCS then sends
 an object stored with `Content-Encoding: gzip` exactly as stored. Without that header, GCS
 decompresses it on the fly, which ignores `Range` and yields bytes that no longer match the
 stored hash.
+
+### GCS credentials
+
+A `gs://` download looks for credentials in this order, the way Google's client libraries do:
+
+| Source | Tokens |
+|---|---|
+| `--no-sign-request` | none: unsigned requests (public buckets) |
+| `--bearer-token`, or `GOOGLE_OAUTH_ACCESS_TOKEN` | that token as is, never refreshed |
+| `GOOGLE_APPLICATION_CREDENTIALS`: a service account key or `authorized_user` JSON file | refreshed |
+| `$CLOUDSDK_CONFIG/application_default_credentials.json`, else `~/.config/gcloud/application_default_credentials.json` (`gcloud auth application-default login`) | refreshed |
+| The GCE/GKE metadata server's default service account (`GCE_METADATA_HOST` moves it) | refreshed |
+| None of these | none: unsigned requests |
+
+A file that `GOOGLE_APPLICATION_CREDENTIALS` names but that is missing, unreadable or not one of
+the two supported types is an error, and so is a gcloud file that exists but cannot be read
+or parsed. Neither falls back to unsigned requests.
+
+Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
+Google files. The first `gs://` request that needs a token checks the metadata server.
+If nothing answers the first check within 2 s, or the VM has no service account, requests go unsigned.
+This also applies if the service account disappears and the cached token expires.
+After discovery, a connection failure triggers a retry, not an unsigned request.
+The next request after 10 s checks again. The delay doubles after each miss, up to 5 minutes.
+Set `NO_GCE_CHECK=true` to skip these checks. For `GCE_METADATA_HOST`, use a host and optional
+port without credentials, a query or a fragment.
+
+Service accounts ask for the `devstorage.read_write` scope. Requests share a cached token.
+For refreshable tokens, the next request triggers refresh within 5 minutes of expiry, or
+halfway through the token's lifetime if it lasts less than 10 minutes. If GCS answers `401`
+and a different token is available, the request is sent once more. If the metadata server
+confirms the service account is gone, a download retries unsigned. A second `401` fails it.
+Unless `-q` is given, `get` and `manifest` print where the credentials
+came from (`blob-beam: gs:// credentials: service account sa@p.iam.gserviceaccount.com from
+/keys/sa.json (GOOGLE_APPLICATION_CREDENTIALS)`). Keys, tokens and secrets are never printed.
 
 S3 settings come from flags first, then the environment:
 

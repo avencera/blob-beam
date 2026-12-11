@@ -63,7 +63,7 @@ impl S3Args {
         Ok(SourceResolver {
             s3_endpoint: endpoint,
             s3_auth: S3Auth::SigV4(Arc::new(S3Signer::new(credentials, self.region.clone()))),
-            gcs_token: None,
+            gcs_auth: blob_beam::gcs_auth::GcsAuth::Unsigned,
         })
     }
 

@@ -23,10 +23,13 @@ use http_body::{Frame, SizeHint};
 use tokio::time::Instant;
 
 use crate::dns::{AddrPool, DnsMode, HostLookup, LookupResolver, SystemLookup};
+use crate::gcs_auth::{BearerAuth, TokenError};
 use crate::retry::AttemptError;
-use crate::sigv4::{AmzDate, PayloadHash};
-use crate::source::{Auth, RemoteObject, StoredCoding};
-use crate::transport::{SendProgress, StatusError, TransportConfig, WriteRequest, WriteResponse};
+use crate::sigv4::{AmzDate, PayloadHash, S3Signer};
+use crate::source::{Auth, BearerToken, RemoteObject, StoredCoding};
+use crate::transport::{
+    SendProgress, StatusError, TransportConfig, WriteBody, WriteRequest, WriteResponse,
+};
 use crate::types::RedactedUrl;
 
 /// Redirect hops followed before giving up
@@ -185,11 +188,41 @@ impl HttpClient {
     /// Auth is applied on every hop to the original origin and never on another one, and
     /// `Authorization`/`x-amz-*` signing headers never leave the origin; see [`check_redirect`]
     /// for the hops refused outright
+    ///
+    /// A bearer token is fetched once per call; when the original origin answers `401` to a
+    /// token that can be refreshed, the request retries once with its replacement, or unsigned
+    /// if optional metadata confirms the account no longer exists
     pub(crate) async fn send(
         &self,
         method: Method,
         target: &RemoteObject,
         headers: &HeaderMap,
+    ) -> Result<Response, AttemptError> {
+        let auth = AttemptAuth::for_request(&target.auth).await?;
+        let response = self
+            .send_hops(method.clone(), target, headers, &auth)
+            .await?;
+        if response.status() != StatusCode::UNAUTHORIZED
+            || response.url.origin_key() != target.url.origin_key()
+        {
+            return Ok(response);
+        }
+        match auth.after_unauthorized().await? {
+            Some(refreshed) => {
+                drop(response);
+                self.send_hops(method, target, headers, &refreshed).await
+            }
+            None => Ok(response),
+        }
+    }
+
+    /// One pass through the redirect chain with `auth` on every hop to the original origin
+    async fn send_hops(
+        &self,
+        method: Method,
+        target: &RemoteObject,
+        headers: &HeaderMap,
+        auth: &AttemptAuth<'_>,
     ) -> Result<Response, AttemptError> {
         let origin = target.url.origin_key();
         let mut url = target.url.clone();
@@ -209,14 +242,8 @@ impl HttpClient {
                     .filter(|(name, _)| name.as_str().starts_with("x-amz-"))
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
-                apply_auth(
-                    &target.auth,
-                    &method,
-                    &url,
-                    &mut signed,
-                    PayloadHash::Unsigned,
-                )
-                .map_err(AttemptError::Fatal)?;
+                apply_auth(auth, &method, &url, &mut signed, PayloadHash::Unsigned)
+                    .map_err(AttemptError::Fatal)?;
                 hop_headers.extend(signed);
             } else {
                 for name in CROSS_ORIGIN_STRIP {
@@ -264,7 +291,7 @@ impl HttpClient {
                     AttemptError::fatal(eyre!("bad redirect Location from {url}: {err}"))
                 })?;
                 let next = RedactedUrl::from_url(next).map_err(AttemptError::Fatal)?;
-                check_redirect(target, &url, &next).map_err(AttemptError::Fatal)?;
+                check_redirect(&target.url, auth, &url, &next).map_err(AttemptError::Fatal)?;
                 url = next;
                 if status == StatusCode::SEE_OTHER && method != Method::HEAD {
                     method = Method::GET;
@@ -284,6 +311,9 @@ impl HttpClient {
 
     /// Sends one write without following redirects; see
     /// [`crate::transport::Transport::send_write`] for the contract
+    ///
+    /// A `401` permits one replay with a different token. If replacement fails, the caller
+    /// still receives the original write response
     pub(crate) async fn send_write(
         &self,
         request: WriteRequest<'_>,
@@ -292,23 +322,64 @@ impl HttpClient {
             method,
             url,
             auth,
-            mut headers,
+            headers,
             body,
             progress,
             response_limit,
         } = request;
         let method = method.as_method();
-        let len = body.len();
         if headers.contains_key(HOST) {
             // SigV4 signs the URL's authority, so a different Host would be refused
             return Err(AttemptError::fatal(eyre!(
                 "{method} {url}: a write takes its Host from the URL, not from a header"
             )));
         }
+        let attempt_auth = AttemptAuth::for_request(auth).await?;
+        let parts = WriteParts {
+            method: &method,
+            url,
+            headers: &headers,
+            body: &body,
+            progress: progress.as_ref(),
+            response_limit,
+        };
+        let mut response = self.send_write_once(&parts, &attempt_auth).await?;
+        if response.status != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        match attempt_auth.after_unauthorized().await {
+            Ok(Some(refreshed @ AttemptAuth::Bearer { .. })) => {
+                self.send_write_once(&parts, &refreshed).await
+            }
+            Ok(_) => Ok(response),
+            Err(error) => {
+                response.token_error = Some(error);
+                Ok(response)
+            }
+        }
+    }
+
+    /// Sends one write with `auth` and reads its response
+    async fn send_write_once(
+        &self,
+        parts: &WriteParts<'_>,
+        auth: &AttemptAuth<'_>,
+    ) -> Result<WriteResponse, AttemptError> {
+        let WriteParts {
+            method,
+            url,
+            headers,
+            body,
+            progress,
+            response_limit,
+        } = *parts;
+        let mut headers = headers.clone();
+        let body = body.clone();
+        let progress = progress.cloned();
+        let len = body.len();
         headers.remove(TRANSFER_ENCODING);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
-        apply_auth(auth, &method, url, &mut headers, body.payload())
-            .map_err(AttemptError::Fatal)?;
+        apply_auth(auth, method, url, &mut headers, body.payload()).map_err(AttemptError::Fatal)?;
         let watch = Arc::new(BodyWatch::new(len));
         let counting = CountingBody {
             bytes: body.into_bytes(),
@@ -395,6 +466,7 @@ impl HttpClient {
             headers,
             body,
             url: url.clone(),
+            token_error: None,
         })
     }
 
@@ -563,16 +635,17 @@ impl http_body::Body for CountingBody {
 /// Refuses a redirect from `from` to `to` that would downgrade `https` to `http`, or that would
 /// take signature parameters to another origin when the original request carried credentials
 /// (a signed query or auth headers), since that hands a still-valid signature to a third party
-pub(crate) fn check_redirect(
-    original: &RemoteObject,
+fn check_redirect(
+    original: &RedactedUrl,
+    auth: &AttemptAuth<'_>,
     from: &RedactedUrl,
     to: &RedactedUrl,
 ) -> Result<()> {
     if from.expose().scheme() == "https" && to.expose().scheme() != "https" {
         bail!("{from} redirected to {to}, which would downgrade https to http");
     }
-    let credentialed = original.url.carries_signature() || !matches!(original.auth, Auth::None);
-    if credentialed && to.origin_key() != original.url.origin_key() && to.carries_signature() {
+    let credentialed = original.carries_signature() || !matches!(auth, AttemptAuth::None);
+    if credentialed && to.origin_key() != original.origin_key() && to.carries_signature() {
         bail!(
             "{from} redirected to another origin, {to}, with signature parameters in the URL; refusing to pass a signature on"
         );
@@ -580,27 +653,84 @@ pub(crate) fn check_redirect(
     Ok(())
 }
 
+/// A write request's parts, borrowed so a `401` retry can send them again
+#[derive(Clone, Copy)]
+struct WriteParts<'a> {
+    method: &'a Method,
+    url: &'a RedactedUrl,
+    headers: &'a HeaderMap,
+    body: &'a WriteBody,
+    progress: Option<&'a SendProgress>,
+    response_limit: usize,
+}
+
+/// A request's auth for one attempt: SigV4 signs each hop, and a bearer token is fetched once
+/// so every hop and a `401` retry agree on which token was sent
+pub(crate) enum AttemptAuth<'a> {
+    /// No auth headers
+    None,
+    /// SigV4 headers
+    SigV4(&'a S3Signer),
+    /// `Authorization: Bearer <token>`, from `source`
+    Bearer {
+        source: &'a BearerAuth,
+        token: BearerToken,
+    },
+}
+
+impl<'a> AttemptAuth<'a> {
+    /// Fetches this attempt's token, if `auth` takes one
+    pub(crate) async fn for_request(auth: &'a Auth) -> Result<Self, AttemptError> {
+        Ok(match auth {
+            Auth::None => Self::None,
+            Auth::SigV4(signer) => Self::SigV4(signer),
+            Auth::Bearer(source) => match source.token().await? {
+                Some(token) => Self::Bearer { source, token },
+                None => Self::None,
+            },
+        })
+    }
+
+    /// A replacement token after a `401`, or unsigned read access if metadata lost its account
+    pub(crate) async fn after_unauthorized(&self) -> Result<Option<Self>, TokenError> {
+        let Self::Bearer { source, token } = self else {
+            return Ok(None);
+        };
+        let fresh = match source {
+            BearerAuth::Provider(provider) => provider.force_refresh(token).await?,
+            BearerAuth::MetadataOrUnsigned(probe) => match probe.replace(token).await? {
+                Some(token) => Some(token),
+                None => return Ok(Some(Self::None)),
+            },
+        };
+        Ok(match fresh {
+            Some(fresh) if fresh != *token => Some(Self::Bearer {
+                source,
+                token: fresh,
+            }),
+            Some(_) | None => None,
+        })
+    }
+}
+
 fn apply_auth(
-    auth: &Auth,
+    auth: &AttemptAuth<'_>,
     method: &Method,
     url: &RedactedUrl,
     headers: &mut HeaderMap,
     payload: PayloadHash,
 ) -> Result<()> {
     match auth {
-        Auth::None => Ok(()),
-        Auth::SigV4(signer) => signer.sign_request(
+        AttemptAuth::None => Ok(()),
+        AttemptAuth::SigV4(signer) => signer.sign_request(
             method.as_str(),
             url.expose(),
             headers,
             payload,
             &AmzDate::now(),
         ),
-        Auth::Bearer(token) => {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                .map_err(|_| eyre!("bearer token has characters not allowed in a header"))?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
+        AttemptAuth::Bearer { token, .. } => {
+            headers.insert(AUTHORIZATION, token.header_value());
             Ok(())
         }
     }
@@ -728,42 +858,20 @@ mod tests {
     #[test]
     fn redirects_never_downgrade_or_pass_signatures_on() {
         let url = |raw: &str| RedactedUrl::parse(raw).unwrap();
-        let plain = RemoteObject::plain(url("https://a.example/x"));
-        assert!(check_redirect(&plain, &plain.url, &url("http://a.example/x")).is_err());
-        assert!(
-            check_redirect(&plain, &plain.url, &url("https://b.example/x?Signature=s")).is_ok()
-        );
+        let redirect = |original: &RedactedUrl, to: &str| {
+            check_redirect(original, &AttemptAuth::None, original, &url(to))
+        };
+        let plain = url("https://a.example/x");
+        assert!(redirect(&plain, "http://a.example/x").is_err());
+        assert!(redirect(&plain, "https://b.example/x?Signature=s").is_ok());
 
-        let signed = RemoteObject::plain(url(
-            "https://a.example/x?Policy=p&Signature=s&Key-Pair-Id=k",
-        ));
-        assert!(
-            check_redirect(
-                &signed,
-                &signed.url,
-                &url("https://b.example/x?Policy=p&Signature=s")
-            )
-            .is_err()
-        );
+        let signed = url("https://a.example/x?Policy=p&Signature=s&Key-Pair-Id=k");
+        assert!(redirect(&signed, "https://b.example/x?Policy=p&Signature=s").is_err());
         // the same origin, or another one without the signature, is fine
-        assert!(
-            check_redirect(
-                &signed,
-                &signed.url,
-                &url("https://a.example/y?Signature=s")
-            )
-            .is_ok()
-        );
-        assert!(check_redirect(&signed, &signed.url, &url("https://b.example/x")).is_ok());
-        let http_signed = RemoteObject::plain(url("http://a.example/x?X-Amz-Signature=s"));
-        assert!(
-            check_redirect(
-                &http_signed,
-                &http_signed.url,
-                &url("http://b.example/x?x-amz-signature=s")
-            )
-            .is_err()
-        );
-        assert!(check_redirect(&http_signed, &http_signed.url, &url("http://a.example/z")).is_ok());
+        assert!(redirect(&signed, "https://a.example/y?Signature=s").is_ok());
+        assert!(redirect(&signed, "https://b.example/x").is_ok());
+        let http_signed = url("http://a.example/x?X-Amz-Signature=s");
+        assert!(redirect(&http_signed, "http://b.example/x?x-amz-signature=s").is_err());
+        assert!(redirect(&http_signed, "http://a.example/z").is_ok());
     }
 }

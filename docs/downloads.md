@@ -167,7 +167,18 @@ Redirects are followed by hand, up to 10:
 - When the original request carried credentials (a signed query or auth headers), a redirect
   to another origin whose URL carries signature parameters (`Signature`, `X-Amz-Signature`,
   `Policy`, `X-Goog-Signature`, `AWSAccessKeyId`) is refused, so a still-valid signature is
-  never handed to a third party.
+  never handed to a third party. A request sent without credentials because the metadata
+  server was unavailable follows the same redirect rules as any other unsigned request.
+  This includes a public download after the cached token expires if the metadata server
+  reports that the VM no longer has a default service account.
+
+A bearer token is fetched once per request attempt and sent only to the original origin. When
+that origin answers `401` to a token that refreshes, the request gets a new token and is sent
+once more. If automatic discovery used metadata and the server now reports no service account,
+the read retries once without a token. A static token's `401` fails at once. Token endpoint errors show only
+the HTTP status and a recognized OAuth error code. They omit descriptions and unknown codes
+because the server can repeat credentials in either field. The HTTP status determines whether
+to retry even if the error body is too large or incomplete.
 
 S3 and GCS error bodies contribute only their `<Code>`, and only when it is
 `[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature

@@ -67,6 +67,45 @@ let transport = Transport::new(TransportConfig {
 let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
 ```
 
+### GCS credentials
+
+`GcsAuth::discover` finds credentials in Google's application default credentials order and
+reads only files. The first request that needs a token checks the metadata server. If the
+server is initially unreachable or has no service account, `MetadataProbe` returns `None` and checks
+again on the first request after 10 seconds. The delay doubles after each miss, up to 5 minutes.
+If the service account disappears, the probe uses any valid cached token, then returns to
+unsigned requests and the same retry schedule. A late `401` from an earlier request follows
+that schedule too. While the account is known, connection failures remain retryable.
+`GcsTokenProvider::metadata` requires a token.
+
+```rust
+use blob_beam::gcs_auth::GcsAuth;
+use blob_beam::{ObjectSource, SourceResolver};
+
+let discovered = GcsAuth::discover(&|name: &str| std::env::var(name).ok())?;
+eprintln!("gs:// credentials: {}", discovered.origin);
+let resolver = SourceResolver {
+    gcs_auth: discovered.auth,
+    ..SourceResolver::default()
+};
+let object = resolver.resolve(&"gs://my-bucket/data/x.bin".parse::<ObjectSource>()?)?;
+```
+
+`GcsTokenProvider` is the token source on its own: `token()` returns the cached token or one
+refresh shared by concurrent callers. The first request within 5 minutes of expiry triggers
+refresh. For tokens that last less than 10 minutes, the threshold is half their lifetime.
+If refresh fails, callers can still use an unexpired token that GCS has not refused.
+`force_refresh(&refused)` returns a valid replacement from the cache or requests one after
+a `401`. If a refresh already in progress returns any token refused by its callers, they share
+one replacement attempt. If it fails or all callers cancel, the next `token()` can fetch again,
+even if the metadata server still issues the same value. `is_refreshable()` tells a fixed
+token from one that refreshes.
+Build one from a key file with
+`GcsTokenProvider::from_credentials(CredentialsFile::from_path(path)?)?`, or wrap a token with
+`GcsTokenProvider::static_token(BearerToken::parse(token)?)`. Pass
+`.with_token_endpoint(TokenEndpoint::insecure_http(url)?)` on the credentials to point them at
+a local mock token server.
+
 ## Uploads
 
 Uploads go through an `Uploader`, which checks a job before anything is sent:
@@ -170,6 +209,8 @@ match uploader.head(&target).await {
 `blob_beam::retry::retry` runs any request built on `Transport::send_write` with the same
 backoff as the built-in calls: each attempt returns an `AttemptError` (from
 `WriteResponse::into_error`, say), and `408`, `429`, `5xx` and transport failures are retried.
+A failed token replacement leaves the original `401` response intact. `token_error` gives
+the cause, and `into_error()` allows a retry if that error is transient.
 
 ## Upload plans
 
@@ -263,7 +304,8 @@ plan.growing.push(GrowingJob {
 | `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
 | `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
-| `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver` |
+| `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver`, `Auth`, `BearerToken` |
+| `gcs_auth` | `GcsAuth::discover` (Google application default credentials), `GcsTokenProvider` (cached, single-flight, refreshed tokens), `CredentialsFile`, `MetadataProbe`/`MetadataServer`, `TokenEndpoint`, `TokenError` |
 | `sigv4` | `S3Signer::sign_request` and `load_credentials` (environment, then `~/.aws/credentials`) |
 | `s3proto` | S3 multipart types (`UploadId`, `PartNumber`, `ETag`, `VersionId`, `S3Error`) and the `InitiateMultipartUpload`, `CompleteMultipartUpload`, `ListParts`, `ListMultipartUploads` and `ListObjectsV2` (`BucketObject`, `ListObjectsPage`) reply parsers, `S3Timestamp` |
 | `checksum` | `Crc64Nvme`: SIMD CRC-64/NVME, `combine` for whole-object checksums from parts, and the `x-amz-checksum-crc64nvme` header form |

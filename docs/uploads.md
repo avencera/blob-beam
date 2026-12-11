@@ -325,6 +325,10 @@ future aborts it.
 request budget. It is the building block for S3 uploads, and it differs from the download path:
 
 - It never follows a redirect. Any `3xx` is a fatal error naming the redacted URL.
+- For bearer authentication, a `401` triggers one retry of the whole body if the provider
+  supplies a different token. Otherwise the caller receives the original `401` response.
+  If token replacement failed, `token_error` gives the cause. A transient replacement error
+  makes `into_error()` return a retryable error.
 - The body is one `Bytes` buffer, sent with its exact `Content-Length` in 64 KiB slices of that
   buffer (no copies). `WriteBody::unsigned` sends it as `UNSIGNED-PAYLOAD`; `WriteBody::sha256`
   puts its SHA-256 in the signature, for buckets that require signed payloads.

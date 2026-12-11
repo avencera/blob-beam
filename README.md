@@ -7,7 +7,7 @@ It downloads from AWS S3, S3-compatible stores (Cloudflare R2, Backblaze B2, Min
 Tigris, GCS S3 interop), GCS, CloudFront signed URLs, and plain or presigned HTTPS. It uploads
 files, byte ranges, stdin streams and whole directory trees to S3 and S3-compatible stores.
 
-There is no AWS SDK: SigV4 and CloudFront signing are pure Rust. It runs on Linux and macOS.
+There is no AWS or Google Cloud SDK: SigV4, CloudFront signing and Google OAuth are pure Rust. It runs on Linux and macOS.
 
 On a 100 Gbps AWS machine it downloaded 154 GiB of large files from S3 at 7.52 GiB/s (2.2×
 s5cmd, 3.8× the AWS CLI) and uploaded the same files at 8.84 GiB/s
@@ -53,7 +53,10 @@ blob-beam uploads abort s3://my-bucket/data/ --older-than 24h
 ```
 
 Credentials come from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `~/.aws/credentials`
-(`--profile`). Without any, S3 requests go unsigned. `--json` prints a machine-readable
+(`--profile`). Without any, S3 requests go unsigned. `gs://` downloads use Google application
+default credentials: `GOOGLE_APPLICATION_CREDENTIALS`, `gcloud auth application-default login`,
+or the GCE/GKE metadata server, with tokens refreshed on demand
+([details](docs/cli.md#gcs-credentials)). `--json` prints a machine-readable
 report. The [CLI reference](docs/cli.md) has every command and flag.
 
 ## What it handles

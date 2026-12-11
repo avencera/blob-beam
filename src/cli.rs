@@ -25,6 +25,7 @@ use crate::engine::{
     DownloadJob, DownloadOutcome, DownloadReport, EventSink, FetchConfig, Fetcher, Verification,
     WriteMode,
 };
+use crate::gcs_auth::GcsAuth;
 use crate::manifest::Manifest;
 use crate::retry::RetryPolicy;
 use crate::s3proto::{ETag, S3Timestamp};
@@ -130,13 +131,14 @@ struct S3Args {
     /// Always address buckets path-style (automatic for IP/localhost endpoints and dotted buckets)
     #[arg(long, env = "AWS_S3_FORCE_PATH_STYLE")]
     path_style: bool,
-    /// Send unsigned requests even when AWS credentials exist
+    /// Send unsigned requests even when AWS or Google credentials exist
     #[arg(long)]
     no_sign_request: bool,
     /// Shared-credentials profile [env: AWS_PROFILE]
     #[arg(long)]
     profile: Option<String>,
-    /// OAuth bearer token for gs:// sources
+    /// OAuth access token for gs:// sources, sent as is and never refreshed [default: Google
+    /// application default credentials, then the GCE metadata server, then unsigned]
     #[arg(long, env = "GOOGLE_OAUTH_ACCESS_TOKEN", hide_env_values = true)]
     bearer_token: Option<String>,
 }
@@ -578,8 +580,67 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// Which remote schemes a command reads or writes, so only their credentials are looked for
+/// (and reported)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Schemes {
+    s3: bool,
+    gcs: bool,
+}
+
+impl Schemes {
+    /// Uploads, listings and `sync`
+    const S3: Self = Self {
+        s3: true,
+        gcs: false,
+    };
+
+    fn of<'a>(sources: impl IntoIterator<Item = &'a ObjectSource>) -> Self {
+        sources.into_iter().fold(
+            Self {
+                s3: false,
+                gcs: false,
+            },
+            |schemes, source| Self {
+                s3: schemes.s3 || matches!(source, ObjectSource::S3(_)),
+                gcs: schemes.gcs || matches!(source, ObjectSource::Gcs(_)),
+            },
+        )
+    }
+}
+
 impl S3Args {
-    fn resolver(&self, program: &str, quiet: bool) -> Result<SourceResolver> {
+    /// GCS auth: `--no-sign-request`, then `--bearer-token` (or `GOOGLE_OAUTH_ACCESS_TOKEN`),
+    /// then [`GcsAuth::discover`]; nothing here goes over the network
+    fn gcs_auth(&self, program: &str, quiet: bool) -> Result<GcsAuth> {
+        if self.no_sign_request {
+            return Ok(GcsAuth::Unsigned);
+        }
+        let (auth, origin) = match self
+            .bearer_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+        {
+            Some(token) => (
+                GcsAuth::static_token(
+                    BearerToken::parse(token)
+                        .wrap_err("--bearer-token (or GOOGLE_OAUTH_ACCESS_TOKEN)")?,
+                ),
+                "the token from --bearer-token or GOOGLE_OAUTH_ACCESS_TOKEN (not refreshed)"
+                    .to_string(),
+            ),
+            None => {
+                let discovered = GcsAuth::discover(&|name: &str| std::env::var(name).ok())?;
+                (discovered.auth, discovered.origin.to_string())
+            }
+        };
+        if !quiet {
+            eprintln!("{program}: gs:// credentials: {origin}");
+        }
+        Ok(auth)
+    }
+
+    fn resolver(&self, program: &str, quiet: bool, schemes: Schemes) -> Result<SourceResolver> {
         let endpoint = self
             .endpoint_url
             .clone()
@@ -605,7 +666,7 @@ impl S3Args {
                 self.profile.as_deref(),
             )? {
                 Some((credentials, origin)) => {
-                    if !quiet {
+                    if !quiet && schemes.s3 {
                         let from = match origin {
                             CredentialOrigin::Environment => "the environment".to_string(),
                             CredentialOrigin::SharedFile { path, profile } => {
@@ -619,13 +680,15 @@ impl S3Args {
                 None => S3Auth::Unsigned,
             }
         };
+        let gcs_auth = if schemes.gcs {
+            self.gcs_auth(program, quiet)?
+        } else {
+            GcsAuth::Unsigned
+        };
         Ok(SourceResolver {
             s3_endpoint,
             s3_auth,
-            gcs_token: self
-                .bearer_token
-                .as_ref()
-                .map(|token| Arc::new(BearerToken::new(token.clone()))),
+            gcs_auth,
         })
     }
 }
@@ -951,7 +1014,7 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
     let scope = match action {
         UploadsAction::List { scope, .. } | UploadsAction::Abort { scope, .. } => scope,
     };
-    let resolver = scope.s3.resolver(program, engine.quiet)?;
+    let resolver = scope.s3.resolver(program, engine.quiet, Schemes::S3)?;
     let bucket = S3BucketTarget {
         endpoint: resolver.s3_endpoint,
         bucket: scope.prefix.bucket.clone(),
@@ -1200,10 +1263,7 @@ impl Cli {
                 // parsed here, not by clap, whose errors print the raw argument
                 let source: ObjectSource = source.parse()?;
                 let source = &source;
-                let resolver = s3.resolver(
-                    program,
-                    engine.quiet || !matches!(source, ObjectSource::S3(_)),
-                )?;
+                let resolver = s3.resolver(program, engine.quiet, Schemes::of([source]))?;
                 let expected = ExpectedDigest::from_options(digest.sha256, digest.blake3)?;
                 let fetcher = engine.fetcher(program)?;
                 let _ticker = Ticker::start(&fetcher, program, engine.quiet);
@@ -1230,7 +1290,7 @@ impl Cli {
                 let ObjectSource::S3(object) = target.parse::<ObjectSource>()? else {
                     bail!("put needs an s3://bucket/key target");
                 };
-                let resolver = s3.resolver(program, engine.quiet)?;
+                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
                 let mut target = S3ObjectTarget::new(
                     resolver.s3_endpoint,
                     object.bucket,
@@ -1301,7 +1361,7 @@ impl Cli {
                 s3,
             } => {
                 let files = walk_tree(dir)?;
-                let resolver = s3.resolver(program, engine.quiet)?;
+                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
                 let uploader = engine.uploader(
                     program,
                     tree.shared
@@ -1453,12 +1513,9 @@ impl Cli {
                 s3,
             } => {
                 let parsed = Manifest::load(manifest)?;
-                let uses_s3 = parsed
-                    .files
-                    .iter()
-                    .any(|file| matches!(file.source, ObjectSource::S3(_)));
+                let schemes = Schemes::of(parsed.files.iter().map(|file| &file.source));
                 let plan =
-                    parsed.plan(&s3.resolver(program, engine.quiet || !uses_s3)?, !no_verify)?;
+                    parsed.plan(&s3.resolver(program, engine.quiet, schemes)?, !no_verify)?;
                 let fetcher = engine.fetcher(program)?;
                 let _ticker = Ticker::start(&fetcher, program, engine.quiet);
                 let options = BulkOptions {
@@ -1484,7 +1541,7 @@ impl Cli {
                 bulk,
                 s3,
             } => {
-                let resolver = s3.resolver(program, engine.quiet)?;
+                let resolver = s3.resolver(program, engine.quiet, Schemes::S3)?;
                 let fetcher = engine.fetcher(program)?;
                 let filter = SyncFilter {
                     suffix: suffix.clone(),
