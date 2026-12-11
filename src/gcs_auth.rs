@@ -506,8 +506,6 @@ impl CachedToken {
 }
 
 /// Each attempt owns its result, even when a later attempt starts before all waiters wake
-type Flight<Output> = Arc<OnceCell<Result<Output, TokenError>>>;
-
 #[derive(Default)]
 struct RefreshFlight {
     result: OnceCell<Result<BearerToken, TokenError>>,
@@ -985,10 +983,7 @@ struct ProbeState {
 
 enum ProbeOutcome {
     Unchecked,
-    Checking {
-        flight: Flight<Option<(GcsTokenProvider, BearerToken)>>,
-        mode: ProbeMode,
-    },
+    Checking(Arc<ProbeMode>),
     Unsigned {
         retry_at: Instant,
         next_delay: Duration,
@@ -1031,7 +1026,7 @@ impl MetadataProbe {
     /// miss up to five minutes. A server error is returned to the callers and the next
     /// call probes again immediately
     pub async fn provider(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
-        Ok(self.resolve().await?.map(|(provider, _)| provider))
+        Ok(self.resolve(None).await?.map(|(provider, _)| provider))
     }
 
     fn outcome(&self) -> MutexGuard<'_, ProbeOutcome> {
@@ -1041,51 +1036,39 @@ impl MetadataProbe {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn resolve(&self) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
-        let (flight, mode) = {
+    async fn resolve(
+        &self,
+        refused: Option<&BearerToken>,
+    ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
+        let attempt = {
             let mut state = self.outcome();
-            let (flight, mode) = match &*state {
-                ProbeOutcome::Found => (Flight::default(), ProbeMode::Refresh),
+            let attempt = match &*state {
+                ProbeOutcome::Found => Arc::new(ProbeMode::Refresh),
                 ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < *retry_at => {
                     return Ok(None);
                 }
-                ProbeOutcome::Checking { flight, mode } => (flight.clone(), *mode),
-                ProbeOutcome::Unchecked => (
-                    Flight::default(),
-                    ProbeMode::Discover {
-                        delay: METADATA_PROBE_RETRY,
-                    },
-                ),
-                ProbeOutcome::Unsigned { next_delay, .. } => (
-                    Flight::default(),
-                    ProbeMode::Discover { delay: *next_delay },
-                ),
+                ProbeOutcome::Checking(attempt) => attempt.clone(),
+                ProbeOutcome::Unchecked => Arc::new(ProbeMode::Discover {
+                    delay: METADATA_PROBE_RETRY,
+                }),
+                ProbeOutcome::Unsigned { next_delay, .. } => {
+                    Arc::new(ProbeMode::Discover { delay: *next_delay })
+                }
             };
-            *state = ProbeOutcome::Checking {
-                flight: flight.clone(),
-                mode,
-            };
-            (flight, mode)
+            *state = ProbeOutcome::Checking(attempt.clone());
+            attempt
         };
-        flight
-            .get_or_init(|| async {
-                let delay = match mode {
-                    ProbeMode::Discover { delay } => delay,
-                    ProbeMode::Refresh => METADATA_PROBE_RETRY,
-                };
-                let result = self.probe(mode, None).await;
-                *self.outcome() = match &result {
-                    Ok(Some(_)) => ProbeOutcome::Found,
-                    Ok(None) => ProbeOutcome::unsigned(delay),
-                    Err(_) => match mode {
-                        ProbeMode::Discover { .. } => ProbeOutcome::Unchecked,
-                        ProbeMode::Refresh => ProbeOutcome::Found,
-                    },
-                };
-                result
-            })
-            .await
-            .clone()
+        let result = self.probe(*attempt, refused).await;
+        let mut state = self.outcome();
+        if matches!(&*state, ProbeOutcome::Checking(active) if Arc::ptr_eq(active, &attempt)) {
+            *state = match (&result, *attempt) {
+                (Ok(Some(_)), _) | (Err(_), ProbeMode::Refresh) => ProbeOutcome::Found,
+                (Ok(None), ProbeMode::Refresh) => ProbeOutcome::unsigned(METADATA_PROBE_RETRY),
+                (Ok(None), ProbeMode::Discover { delay }) => ProbeOutcome::unsigned(delay),
+                (Err(_), ProbeMode::Discover { .. }) => ProbeOutcome::Unchecked,
+            };
+        }
+        result
     }
 
     /// Registers a refusal directly with the token cache even during a shared probe
@@ -1093,20 +1076,7 @@ impl MetadataProbe {
         &self,
         refused: &BearerToken,
     ) -> Result<Option<BearerToken>, TokenError> {
-        if matches!(*self.outcome(), ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < retry_at)
-        {
-            return Ok(None);
-        }
-        match self.probe(ProbeMode::Refresh, Some(refused)).await? {
-            Some((_, token)) => Ok(Some(token)),
-            None => {
-                let mut outcome = self.outcome();
-                if matches!(*outcome, ProbeOutcome::Found) {
-                    *outcome = ProbeOutcome::unsigned(METADATA_PROBE_RETRY);
-                }
-                Ok(None)
-            }
-        }
+        Ok(self.resolve(Some(refused)).await?.map(|(_, token)| token))
     }
 
     async fn probe(
@@ -1168,7 +1138,9 @@ impl BearerAuth {
     pub(crate) async fn token(&self) -> Result<Option<BearerToken>, TokenError> {
         match self {
             Self::Provider(provider) => provider.token().await.map(Some),
-            Self::MetadataOrUnsigned(probe) => Ok(probe.resolve().await?.map(|(_, token)| token)),
+            Self::MetadataOrUnsigned(probe) => {
+                Ok(probe.resolve(None).await?.map(|(_, token)| token))
+            }
         }
     }
 
@@ -1947,6 +1919,24 @@ mod tests {
         assert!(
             err.contains("application_default_credentials.json"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_refusal_after_unsigned_backoff_uses_discovery() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let probe = MetadataProbe::new(MetadataServer::new(&format!("http://{addr}")).unwrap());
+        *probe.outcome() = ProbeOutcome::Unsigned {
+            retry_at: Instant::now(),
+            next_delay: METADATA_PROBE_RETRY * 2,
+        };
+        let before = Instant::now();
+        assert!(probe.replace(&token("old")).await.unwrap().is_none());
+        assert!(
+            matches!(*probe.outcome(), ProbeOutcome::Unsigned { retry_at, next_delay }
+            if retry_at >= before + METADATA_PROBE_RETRY * 2 && next_delay == METADATA_PROBE_RETRY * 4)
         );
     }
 

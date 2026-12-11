@@ -78,7 +78,8 @@ CRC-64/NVME checked from the wire), and a mock Google token endpoint and metadat
   grants, unsigned requests, backoff and recovery after a metadata server disconnect,
   successful and failed refreshes shared by 100 callers, delayed and concurrent `401`
   responses during refresh, cancellation, expired replies, unsigned recovery after loss of
-  the default service account, one retry after a `401` on reads and writes (including a
+  the default service account, delayed refusals during unsigned access, one retry after a
+  `401` on reads and writes (including a
   rejection before the upload body arrives), and no key, token or secret in any error
   or CLI output
 - the global connection budget
