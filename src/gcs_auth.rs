@@ -509,37 +509,39 @@ impl CachedToken {
 type Flight<Output> = Arc<OnceCell<Result<Output, TokenError>>>;
 
 #[derive(Default)]
-enum PreviousToken {
-    #[default]
-    Missing,
-    Cached(CachedToken),
-    Refused(BearerToken),
+struct RefreshFlight {
+    result: Flight<BearerToken>,
+    refused: Option<BearerToken>,
 }
 
 #[derive(Default)]
 struct RefreshState {
-    previous: PreviousToken,
-    flight: Option<Flight<BearerToken>>,
+    cached: Option<CachedToken>,
+    flight: Option<RefreshFlight>,
 }
 
 impl RefreshState {
-    fn lookup(&mut self, refused: Option<&BearerToken>) -> Option<BearerToken> {
-        if let PreviousToken::Cached(cached) = &self.previous {
-            let freshness = cached.freshness(Instant::now());
-            let usable = match refused {
-                Some(token) => token != &cached.token && freshness != Freshness::Expired,
-                None => freshness == Freshness::Fresh,
-            };
-            if usable {
-                return Some(cached.token.clone());
-            }
+    fn lookup(&self, refused: Option<&BearerToken>) -> Option<BearerToken> {
+        let cached = self.cached.as_ref()?;
+        let freshness = cached.freshness(Instant::now());
+        let usable = match refused {
+            Some(token) => token != &cached.token && freshness != Freshness::Expired,
+            None => freshness == Freshness::Fresh,
+        };
+        usable.then(|| cached.token.clone())
+    }
+
+    fn join(&mut self, refused: Option<&BearerToken>) -> Flight<BearerToken> {
+        let flight = self.flight.get_or_insert_default();
+        if let Some(token) = refused {
+            self.cached = None;
+            flight.refused.get_or_insert_with(|| token.clone());
         }
-        if let Some(token) = refused
-            && !matches!(self.previous, PreviousToken::Refused(_))
-        {
-            self.previous = PreviousToken::Refused(token.clone());
-        }
-        None
+        flight.result.clone()
+    }
+
+    fn refused(&self) -> Option<&BearerToken> {
+        self.flight.as_ref()?.refused.as_ref()
     }
 
     fn complete(
@@ -551,12 +553,12 @@ impl RefreshState {
         match result {
             Ok(issued) => {
                 let token = issued.token.clone();
-                self.previous = PreviousToken::Cached(CachedToken::new(issued, requested));
+                self.cached = Some(CachedToken::new(issued, requested));
                 Ok(token)
             }
             Err(error) => {
                 let now = Instant::now();
-                if let PreviousToken::Cached(cached) = &mut self.previous
+                if let Some(cached) = &mut self.cached
                     && now < cached.expires_at
                 {
                     cached.refresh_at = (now + REFRESH_RETRY).min(cached.expires_at);
@@ -594,17 +596,17 @@ impl TokenCache {
             if let Some(token) = state.lookup(refused) {
                 return Ok(token);
             }
-            state.flight.get_or_insert_default().clone()
+            state.join(refused)
         };
         flight
             .get_or_init(|| async {
-                let mut replacing = matches!(self.state().previous, PreviousToken::Refused(_));
+                let mut replacing = self.state().refused().is_some();
                 loop {
                     let requested = Instant::now();
                     let mut result = fetch().await;
                     let mut state = self.state();
-                    if let (Ok(issued), PreviousToken::Refused(token)) = (&result, &state.previous)
-                        && issued.token == *token
+                    if let Ok(issued) = &result
+                        && state.refused() == Some(&issued.token)
                     {
                         if !replacing {
                             replacing = true;
@@ -623,7 +625,7 @@ impl TokenCache {
 
     /// Caches a token fetched outside [`TokenCache::get`] (the metadata probe's)
     fn seed(&self, issued: IssuedToken, requested: Instant) {
-        self.state().previous = PreviousToken::Cached(CachedToken::new(issued, requested));
+        self.state().cached = Some(CachedToken::new(issued, requested));
     }
 }
 
@@ -1634,11 +1636,18 @@ mod tests {
     async fn a_replacement_that_repeats_the_refused_token_fails_once() {
         let cache = TokenCache::default();
         let calls = AtomicUsize::new(0);
-        let fetch = || counting_fetch(&calls, Duration::from_secs(60), false);
+        let fetch = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(IssuedToken {
+                token: token("t1"),
+                lifetime: Duration::from_secs(60),
+            })
+        };
         let error = cache.get(Some(&token("t1")), fetch).await.unwrap_err();
         assert!(error.to_string().contains("401"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t2");
+        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t1");
+        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t1");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

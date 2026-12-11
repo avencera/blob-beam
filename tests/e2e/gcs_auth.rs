@@ -546,6 +546,39 @@ async fn without_a_metadata_server_requests_go_unsigned() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_redirects_depend_on_the_credentials_sent() {
+    let gcp = gcp().await;
+    let origin = TestServer::start().await;
+    let elsewhere = TestServer::start().await;
+    elsewhere.put("/moved/x", "moved", None);
+    let location = elsewhere.url("/moved/x?X-Goog-Signature=example");
+    origin.state.lock().unwrap().custom = Some(Arc::new(move |_| {
+        Some(Reply::new(307, "").header("Location", &location))
+    }));
+    let (fetcher, _) = fetcher(config());
+    let target = || {
+        let probe = MetadataProbe::new(MetadataServer::new(&gcp.base()).unwrap());
+        object(
+            &origin,
+            "/b/x",
+            Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe)),
+        )
+    };
+    let error = fetcher.fetch_bytes(&target(), 64).await.unwrap_err();
+    assert!(format!("{error:#}").contains("refusing to pass a signature on"));
+    assert!(elsewhere.requests().is_empty());
+
+    gcp.set(|state| state.metadata_status = 404);
+    let reply = fetcher.fetch_bytes(&target(), 64).await.unwrap();
+    assert!(matches!(reply, ObjectReply::Found(ref bytes) if bytes == "moved"));
+    assert_eq!(
+        authorizations(&origin),
+        [Some("Bearer ya29.meta-1".to_string()), None]
+    );
+    assert_eq!(authorizations(&elsewhere), [None]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bearer_token_never_follows_a_redirect_to_another_origin() {
     let gcp = gcp().await;
     let origin = TestServer::start().await;

@@ -290,7 +290,7 @@ impl HttpClient {
                     AttemptError::fatal(eyre!("bad redirect Location from {url}: {err}"))
                 })?;
                 let next = RedactedUrl::from_url(next).map_err(AttemptError::Fatal)?;
-                check_redirect(target, &url, &next).map_err(AttemptError::Fatal)?;
+                check_redirect(&target.url, auth, &url, &next).map_err(AttemptError::Fatal)?;
                 url = next;
                 if status == StatusCode::SEE_OTHER && method != Method::HEAD {
                     method = Method::GET;
@@ -627,16 +627,17 @@ impl http_body::Body for CountingBody {
 /// Refuses a redirect from `from` to `to` that would downgrade `https` to `http`, or that would
 /// take signature parameters to another origin when the original request carried credentials
 /// (a signed query or auth headers), since that hands a still-valid signature to a third party
-pub(crate) fn check_redirect(
-    original: &RemoteObject,
+fn check_redirect(
+    original: &RedactedUrl,
+    auth: &AttemptAuth<'_>,
     from: &RedactedUrl,
     to: &RedactedUrl,
 ) -> Result<()> {
     if from.expose().scheme() == "https" && to.expose().scheme() != "https" {
         bail!("{from} redirected to {to}, which would downgrade https to http");
     }
-    let credentialed = original.url.carries_signature() || !matches!(original.auth, Auth::None);
-    if credentialed && to.origin_key() != original.url.origin_key() && to.carries_signature() {
+    let credentialed = original.carries_signature() || !matches!(auth, AttemptAuth::None);
+    if credentialed && to.origin_key() != original.origin_key() && to.carries_signature() {
         bail!(
             "{from} redirected to another origin, {to}, with signature parameters in the URL; refusing to pass a signature on"
         );
@@ -847,42 +848,20 @@ mod tests {
     #[test]
     fn redirects_never_downgrade_or_pass_signatures_on() {
         let url = |raw: &str| RedactedUrl::parse(raw).unwrap();
-        let plain = RemoteObject::plain(url("https://a.example/x"));
-        assert!(check_redirect(&plain, &plain.url, &url("http://a.example/x")).is_err());
-        assert!(
-            check_redirect(&plain, &plain.url, &url("https://b.example/x?Signature=s")).is_ok()
-        );
+        let redirect = |original: &RedactedUrl, to: &str| {
+            check_redirect(original, &AttemptAuth::None, original, &url(to))
+        };
+        let plain = url("https://a.example/x");
+        assert!(redirect(&plain, "http://a.example/x").is_err());
+        assert!(redirect(&plain, "https://b.example/x?Signature=s").is_ok());
 
-        let signed = RemoteObject::plain(url(
-            "https://a.example/x?Policy=p&Signature=s&Key-Pair-Id=k",
-        ));
-        assert!(
-            check_redirect(
-                &signed,
-                &signed.url,
-                &url("https://b.example/x?Policy=p&Signature=s")
-            )
-            .is_err()
-        );
+        let signed = url("https://a.example/x?Policy=p&Signature=s&Key-Pair-Id=k");
+        assert!(redirect(&signed, "https://b.example/x?Policy=p&Signature=s").is_err());
         // the same origin, or another one without the signature, is fine
-        assert!(
-            check_redirect(
-                &signed,
-                &signed.url,
-                &url("https://a.example/y?Signature=s")
-            )
-            .is_ok()
-        );
-        assert!(check_redirect(&signed, &signed.url, &url("https://b.example/x")).is_ok());
-        let http_signed = RemoteObject::plain(url("http://a.example/x?X-Amz-Signature=s"));
-        assert!(
-            check_redirect(
-                &http_signed,
-                &http_signed.url,
-                &url("http://b.example/x?x-amz-signature=s")
-            )
-            .is_err()
-        );
-        assert!(check_redirect(&http_signed, &http_signed.url, &url("http://a.example/z")).is_ok());
+        assert!(redirect(&signed, "https://a.example/y?Signature=s").is_ok());
+        assert!(redirect(&signed, "https://b.example/x").is_ok());
+        let http_signed = url("http://a.example/x?X-Amz-Signature=s");
+        assert!(redirect(&http_signed, "http://b.example/x?x-amz-signature=s").is_err());
+        assert!(redirect(&http_signed, "http://a.example/z").is_ok());
     }
 }

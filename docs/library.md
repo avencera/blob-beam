@@ -91,7 +91,9 @@ let object = resolver.resolve(&"gs://my-bucket/data/x.bin".parse::<ObjectSource>
 refresh shared by concurrent callers. They receive the same result, including errors.
 `force_refresh(&refused)` returns a valid replacement from the cache or requests one after
 a `401`. If a refresh already in progress returns the refused token, callers share a single
-replacement attempt. `is_refreshable()` tells a fixed token from one that refreshes.
+replacement attempt. If that attempt fails, the next `token()` call can fetch a token again,
+even if the metadata server still issues the same value. `is_refreshable()` tells a fixed
+token from one that refreshes.
 Build one from a key file with
 `GcsTokenProvider::from_credentials(CredentialsFile::from_path(path)?)?`, or wrap a token with
 `GcsTokenProvider::static_token(BearerToken::parse(token)?)`. Pass
