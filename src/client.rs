@@ -311,8 +311,8 @@ impl HttpClient {
     /// Sends one write without following redirects; see
     /// [`crate::transport::Transport::send_write`] for the contract
     ///
-    /// Like [`HttpClient::send`], a `401` to a token that can be refreshed is sent once more
-    /// with a new token; the server refused the request, so the write never happened
+    /// A `401` permits one replay with a different token. If replacement fails, the caller
+    /// still receives the original write response
     pub(crate) async fn send_write(
         &self,
         request: WriteRequest<'_>,
@@ -346,9 +346,9 @@ impl HttpClient {
         if response.status != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        match attempt_auth.after_unauthorized().await? {
-            Some(refreshed) => self.send_write_once(&parts, &refreshed).await,
-            None => Ok(response),
+        match attempt_auth.after_unauthorized().await {
+            Ok(Some(refreshed)) => self.send_write_once(&parts, &refreshed).await,
+            Ok(None) | Err(_) => Ok(response),
         }
     }
 
@@ -676,11 +676,8 @@ impl<'a> AttemptAuth<'a> {
         Ok(match auth {
             Auth::None => Self::None,
             Auth::SigV4(signer) => Self::SigV4(signer),
-            Auth::Bearer(bearer) => match bearer.provider().await? {
-                Some(provider) => {
-                    let token = provider.token().await?;
-                    Self::Bearer { provider, token }
-                }
+            Auth::Bearer(bearer) => match bearer.resolve().await? {
+                Some((provider, token)) => Self::Bearer { provider, token },
                 None => Self::None,
             },
         })

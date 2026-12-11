@@ -169,6 +169,8 @@ Redirects are followed by hand, up to 10:
   `Policy`, `X-Goog-Signature`, `AWSAccessKeyId`) is refused, so a still-valid signature is
   never handed to a third party. A request sent without credentials because the metadata
   server was unavailable follows the same redirect rules as any other unsigned request.
+  This includes a public download after the cached token expires if the metadata server
+  reports that the VM no longer has a default service account.
 
 A bearer token is fetched once per request attempt and sent only to the original origin. When
 that origin answers `401` to a token that refreshes, the request gets a new token and is sent

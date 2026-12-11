@@ -73,6 +73,8 @@ let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(),
 reads only files. The first request that needs a token checks the metadata server. If the
 server is unreachable or has no service account, `MetadataProbe` returns `None` and checks
 again on the first request after 10 seconds. The delay doubles after each miss, up to 5 minutes.
+If the service account disappears, the probe uses any valid cached token, then returns to
+unsigned requests and the same retry schedule. `GcsTokenProvider::metadata` requires a token.
 
 ```rust
 use blob_beam::gcs_auth::GcsAuth;
@@ -88,10 +90,12 @@ let object = resolver.resolve(&"gs://my-bucket/data/x.bin".parse::<ObjectSource>
 ```
 
 `GcsTokenProvider` is the token source on its own: `token()` returns the cached token or one
-refresh shared by concurrent callers. They receive the same result, including errors.
+refresh shared by concurrent callers. The first request within 5 minutes of expiry triggers
+refresh. For tokens that last less than 10 minutes, the threshold is half their lifetime.
+If refresh fails, callers can still use an unexpired token that GCS has not refused.
 `force_refresh(&refused)` returns a valid replacement from the cache or requests one after
-a `401`. If a refresh already in progress returns the refused token, callers share a single
-replacement attempt. If that attempt fails, the next `token()` call can fetch a token again,
+a `401`. If a refresh already in progress returns any token refused by its callers, they share
+one replacement attempt. If it fails or all callers cancel, the next `token()` can fetch again,
 even if the metadata server still issues the same value. `is_refreshable()` tells a fixed
 token from one that refreshes.
 Build one from a key file with

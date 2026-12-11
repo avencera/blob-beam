@@ -55,7 +55,7 @@ blob-beam uploads abort s3://my-bucket/data/ --older-than 24h
 Credentials come from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `~/.aws/credentials`
 (`--profile`). Without any, S3 requests go unsigned. `gs://` downloads use Google application
 default credentials: `GOOGLE_APPLICATION_CREDENTIALS`, `gcloud auth application-default login`,
-or the GCE/GKE metadata server, with tokens refreshed before they expire
+or the GCE/GKE metadata server, with tokens refreshed on demand
 ([details](docs/cli.md#gcs-credentials)). `--json` prints a machine-readable
 report. The [CLI reference](docs/cli.md) has every command and flag.
 

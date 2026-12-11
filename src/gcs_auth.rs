@@ -1,5 +1,5 @@
 //! Google Cloud credentials for `gs://` requests: discovery in Application Default Credentials
-//! order and OAuth 2.0 access tokens that refresh themselves before they expire
+//! order and OAuth 2.0 access tokens that refresh on demand
 //!
 //! [`GcsAuth::discover`] looks, in order, at `GOOGLE_OAUTH_ACCESS_TOKEN`,
 //! `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's application default credentials file, and the
@@ -7,9 +7,9 @@
 //! retries on demand after a short delay if the server is unreachable. Requests without
 //! credentials go unsigned (public buckets)
 //!
-//! A [`GcsTokenProvider`] hands out one cached token to every caller, refreshes it once (however
-//! many callers find it stale at the same moment) five minutes before it expires, and replaces
-//! a token the server refused through [`GcsTokenProvider::force_refresh`]. Private keys, refresh
+//! A [`GcsTokenProvider`] shares a cached token across callers. The next request triggers refresh
+//! within five minutes of expiry, or halfway through a lifetime shorter than ten minutes.
+//! [`GcsTokenProvider::force_refresh`] replaces a token the server refused. Private keys, refresh
 //! tokens, client secrets and access tokens never appear in `Debug`, `Display` or errors, and
 //! token endpoint errors include only the HTTP status and recognized OAuth error codes
 //!
@@ -32,7 +32,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -102,28 +102,39 @@ const TOKEN_RESPONSE_LIMIT: usize = 64 * 1024;
 /// Why a token could not be had; never quotes a secret or a raw response body
 #[derive(Clone, Debug)]
 pub struct TokenError {
-    transient: bool,
+    kind: TokenErrorKind,
     message: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TokenErrorKind {
+    Transient,
+    Fatal,
+    MetadataUnavailable,
+    NoServiceAccount,
 }
 
 impl TokenError {
     fn transient(message: impl Into<String>) -> Self {
         Self {
-            transient: true,
+            kind: TokenErrorKind::Transient,
             message: message.into(),
         }
     }
 
     fn fatal(message: impl Into<String>) -> Self {
         Self {
-            transient: false,
+            kind: TokenErrorKind::Fatal,
             message: message.into(),
         }
     }
 
     /// Whether trying again may help: a connection failure, timeout, `408`, `429` or `5xx`
     pub fn is_transient(&self) -> bool {
-        self.transient
+        matches!(
+            self.kind,
+            TokenErrorKind::Transient | TokenErrorKind::MetadataUnavailable
+        )
     }
 }
 
@@ -137,7 +148,7 @@ impl std::error::Error for TokenError {}
 
 impl From<TokenError> for AttemptError {
     fn from(error: TokenError) -> Self {
-        if error.transient {
+        if error.is_transient() {
             Self::transient(error.message)
         } else {
             Self::fatal(error)
@@ -351,20 +362,9 @@ impl CredentialsFile {
                 refresh_token: Secret::new(required_str(&fields, "refresh_token")?),
                 token_endpoint,
             })),
-            other => {
-                let shown = if other.len() <= 64
-                    && other
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                {
-                    format!("{other:?}")
-                } else {
-                    "this".to_string()
-                };
-                bail!(
-                    "{shown} credential type is not supported; use a service_account key or authorized_user credentials"
-                )
-            }
+            _ => bail!(
+                "unsupported credential type; use a service_account key or authorized_user credentials"
+            ),
         }
     }
 
@@ -510,14 +510,21 @@ type Flight<Output> = Arc<OnceCell<Result<Output, TokenError>>>;
 
 #[derive(Default)]
 struct RefreshFlight {
-    result: Flight<BearerToken>,
-    refused: Option<BearerToken>,
+    result: OnceCell<Result<BearerToken, TokenError>>,
+    refused: Mutex<Vec<BearerToken>>,
+}
+
+impl RefreshFlight {
+    fn refusals(&self) -> MutexGuard<'_, Vec<BearerToken>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
 struct RefreshState {
     cached: Option<CachedToken>,
-    flight: Option<RefreshFlight>,
+    /// Only waiting callers keep the flight and its refusals alive
+    flight: Weak<RefreshFlight>,
 }
 
 impl RefreshState {
@@ -531,17 +538,20 @@ impl RefreshState {
         usable.then(|| cached.token.clone())
     }
 
-    fn join(&mut self, refused: Option<&BearerToken>) -> Flight<BearerToken> {
-        let flight = self.flight.get_or_insert_default();
+    fn join(&mut self, refused: Option<&BearerToken>) -> Arc<RefreshFlight> {
+        let flight = self.flight.upgrade().unwrap_or_else(|| {
+            let flight = Arc::new(RefreshFlight::default());
+            self.flight = Arc::downgrade(&flight);
+            flight
+        });
         if let Some(token) = refused {
             self.cached = None;
-            flight.refused.get_or_insert_with(|| token.clone());
+            let mut refusals = flight.refusals();
+            if !refusals.contains(token) {
+                refusals.push(token.clone());
+            }
         }
-        flight.result.clone()
-    }
-
-    fn refused(&self) -> Option<&BearerToken> {
-        self.flight.as_ref()?.refused.as_ref()
+        flight
     }
 
     fn complete(
@@ -549,15 +559,24 @@ impl RefreshState {
         result: Result<IssuedToken, TokenError>,
         requested: Instant,
     ) -> Result<BearerToken, TokenError> {
-        self.flight = None;
+        self.flight = Weak::new();
+        let now = Instant::now();
+        let result = result.and_then(|issued| {
+            let cached = CachedToken::new(issued, requested);
+            if now >= cached.expires_at {
+                return Err(TokenError::transient(
+                    "the token expired before the endpoint replied",
+                ));
+            }
+            Ok(cached)
+        });
         match result {
-            Ok(issued) => {
-                let token = issued.token.clone();
-                self.cached = Some(CachedToken::new(issued, requested));
+            Ok(cached) => {
+                let token = cached.token.clone();
+                self.cached = Some(cached);
                 Ok(token)
             }
             Err(error) => {
-                let now = Instant::now();
                 if let Some(cached) = &mut self.cached
                     && now < cached.expires_at
                 {
@@ -599,14 +618,15 @@ impl TokenCache {
             state.join(refused)
         };
         flight
+            .result
             .get_or_init(|| async {
-                let mut replacing = self.state().refused().is_some();
+                let mut replacing = !flight.refusals().is_empty();
                 loop {
                     let requested = Instant::now();
                     let mut result = fetch().await;
                     let mut state = self.state();
                     if let Ok(issued) = &result
-                        && state.refused() == Some(&issued.token)
+                        && flight.refusals().contains(&issued.token)
                     {
                         if !replacing {
                             replacing = true;
@@ -621,11 +641,6 @@ impl TokenCache {
             })
             .await
             .clone()
-    }
-
-    /// Caches a token fetched outside [`TokenCache::get`] (the metadata probe's)
-    fn seed(&self, issued: IssuedToken, requested: Instant) {
-        self.state().cached = Some(CachedToken::new(issued, requested));
     }
 }
 
@@ -686,16 +701,7 @@ impl Refreshing {
                 .await
             }
             TokenSource::Metadata(server) => {
-                match metadata_token(&self.http, server, TOKEN_REQUEST_TIMEOUT).await {
-                    MetadataReply::Token(issued) => Ok(issued),
-                    MetadataReply::Absent(reason) => Err(TokenError::transient(format!(
-                        "metadata server token request failed: {reason}"
-                    ))),
-                    MetadataReply::NoServiceAccount => Err(TokenError::fatal(
-                        "the metadata server has no default service account",
-                    )),
-                    MetadataReply::Failed(err) => Err(err),
-                }
+                metadata_token(&self.http, server, TOKEN_REQUEST_TIMEOUT).await
             }
         }
     }
@@ -709,7 +715,7 @@ enum ProviderKind {
 
 /// Hands out OAuth 2.0 access tokens for Google Cloud: one fixed token, or tokens fetched from
 /// a service account key, user credentials or the metadata server, cached and refreshed
-/// before they expire; cloning is cheap and clones share one cache
+/// on demand; cloning is cheap and clones share one cache
 #[derive(Clone)]
 pub struct GcsTokenProvider {
     inner: ProviderKind,
@@ -758,8 +764,8 @@ impl GcsTokenProvider {
         })
     }
 
-    /// A token valid for at least a little while: the cached one, or a new one when it is
-    /// within [`REFRESH_MARGIN`] of expiry; concurrent callers share a single refresh
+    /// The cached token or a shared refresh within [`REFRESH_MARGIN`] of expiry, or halfway
+    /// through a shorter lifetime. A failed refresh can reuse an unexpired, unrefused token
     pub async fn token(&self) -> Result<BearerToken, TokenError> {
         match &self.inner {
             ProviderKind::Static(token) => Ok(token.clone()),
@@ -793,49 +799,39 @@ impl GcsTokenProvider {
     }
 }
 
-/// What one metadata token request found
-enum MetadataReply {
-    /// A token
-    Token(IssuedToken),
-    /// Nothing that is a metadata server answered: no such host, no connection, a timeout,
-    /// or a reply without `Metadata-Flavor: Google`
-    Absent(String),
-    /// The metadata server answered `404`: the VM has no service account
-    NoServiceAccount,
-    /// The metadata server answered with an error or a bad token
-    Failed(TokenError),
-}
-
 async fn metadata_token(
     http: &reqwest::Client,
     server: &MetadataServer,
     timeout: Duration,
-) -> MetadataReply {
-    let response = match http
+) -> Result<IssuedToken, TokenError> {
+    let unavailable = |reason: String| TokenError {
+        kind: TokenErrorKind::MetadataUnavailable,
+        message: format!("metadata server token request failed: {reason}"),
+    };
+    let response = http
         .get(server.token_url.clone())
         .header("Metadata-Flavor", "Google")
         .timeout(timeout)
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(err) => return MetadataReply::Absent(describe_reqwest(err)),
-    };
+        .map_err(|err| unavailable(describe_reqwest(err)))?;
     let flavor = response
         .headers()
         .get("metadata-flavor")
         .and_then(|value| value.to_str().ok());
     if flavor != Some("Google") {
-        return MetadataReply::Absent("the reply did not come from a metadata server".into());
+        return Err(unavailable(
+            "the reply did not come from a metadata server".into(),
+        ));
     }
     let status = response.status();
     if status == StatusCode::NOT_FOUND {
-        return MetadataReply::NoServiceAccount;
+        return Err(TokenError {
+            kind: TokenErrorKind::NoServiceAccount,
+            message: "the metadata server has no default service account".into(),
+        });
     }
-    match read_token_reply(response, "metadata server token request").await {
-        Ok(issued) => MetadataReply::Token(issued),
-        Err(err) => MetadataReply::Failed(err),
-    }
+    read_token_reply(response, "metadata server token request").await
 }
 
 async fn post_form(
@@ -990,14 +986,20 @@ struct ProbeState {
 enum ProbeOutcome {
     Unchecked,
     Checking {
-        flight: Flight<Option<GcsTokenProvider>>,
-        delay: Duration,
+        flight: Flight<Option<(GcsTokenProvider, BearerToken)>>,
+        mode: ProbeMode,
     },
     Unsigned {
         retry_at: Instant,
         next_delay: Duration,
     },
-    Found(GcsTokenProvider),
+    Found,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeMode {
+    Discover { delay: Duration },
+    Refresh,
 }
 
 impl MetadataProbe {
@@ -1013,39 +1015,56 @@ impl MetadataProbe {
     }
 
     /// The metadata server's token provider, `None` when no metadata server answered within
-    /// two seconds or it has no service account. Concurrent callers share one probe. After
+    /// two seconds or it has no service account. If the account disappears, unsigned requests
+    /// resume once no usable token remains. Concurrent callers share one probe. After
     /// an unsigned result the next check waits ten seconds. The delay doubles with each
     /// miss up to five minutes. A server error is returned to the callers and the next
     /// call probes again immediately
     pub async fn provider(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
+        Ok(self.resolve().await?.map(|(provider, _)| provider))
+    }
+
+    async fn resolve(&self) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
         let outcome = || {
             self.inner
                 .outcome
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        let (flight, delay) = {
+        let (flight, mode) = {
             let mut state = outcome();
-            let (flight, delay) = match &*state {
-                ProbeOutcome::Found(provider) => return Ok(Some(provider.clone())),
+            let (flight, mode) = match &*state {
+                ProbeOutcome::Found => (Flight::default(), ProbeMode::Refresh),
                 ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < *retry_at => {
                     return Ok(None);
                 }
-                ProbeOutcome::Checking { flight, delay } => (flight.clone(), *delay),
-                ProbeOutcome::Unchecked => (Flight::default(), METADATA_PROBE_RETRY),
-                ProbeOutcome::Unsigned { next_delay, .. } => (Flight::default(), *next_delay),
+                ProbeOutcome::Checking { flight, mode } => (flight.clone(), *mode),
+                ProbeOutcome::Unchecked => (
+                    Flight::default(),
+                    ProbeMode::Discover {
+                        delay: METADATA_PROBE_RETRY,
+                    },
+                ),
+                ProbeOutcome::Unsigned { next_delay, .. } => (
+                    Flight::default(),
+                    ProbeMode::Discover { delay: *next_delay },
+                ),
             };
             *state = ProbeOutcome::Checking {
                 flight: flight.clone(),
-                delay,
+                mode,
             };
-            (flight, delay)
+            (flight, mode)
         };
         flight
             .get_or_init(|| async {
-                let result = self.probe().await;
+                let (timeout, delay) = match mode {
+                    ProbeMode::Discover { delay } => (METADATA_PROBE_TIMEOUT, delay),
+                    ProbeMode::Refresh => (TOKEN_REQUEST_TIMEOUT, METADATA_PROBE_RETRY),
+                };
+                let result = self.probe(timeout).await;
                 *outcome() = match &result {
-                    Ok(Some(provider)) => ProbeOutcome::Found(provider.clone()),
+                    Ok(Some(_)) => ProbeOutcome::Found,
                     Ok(None) => ProbeOutcome::Unsigned {
                         retry_at: Instant::now() + delay,
                         next_delay: (delay * 2).min(MAX_METADATA_PROBE_RETRY),
@@ -1058,7 +1077,10 @@ impl MetadataProbe {
             .clone()
     }
 
-    async fn probe(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
+    async fn probe(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
         let server = &self.inner.server;
         let refreshing = self
             .inner
@@ -1069,16 +1091,22 @@ impl MetadataProbe {
                     .map_err(|err| TokenError::fatal(err.to_string()))
             })
             .await?;
-        let requested = Instant::now();
-        match metadata_token(&refreshing.http, server, METADATA_PROBE_TIMEOUT).await {
-            MetadataReply::Token(issued) => {
-                refreshing.cache.seed(issued, requested);
-                Ok(Some(GcsTokenProvider {
+        let result = refreshing
+            .cache
+            .get(None, || metadata_token(&refreshing.http, server, timeout))
+            .await;
+        match result {
+            Ok(token) => Ok(Some((
+                GcsTokenProvider {
                     inner: ProviderKind::Refreshing(refreshing.clone()),
-                }))
-            }
-            MetadataReply::Absent(_) | MetadataReply::NoServiceAccount => Ok(None),
-            MetadataReply::Failed(err) => Err(err),
+                },
+                token,
+            ))),
+            Err(TokenError {
+                kind: TokenErrorKind::MetadataUnavailable | TokenErrorKind::NoServiceAccount,
+                ..
+            }) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 }
@@ -1093,6 +1121,16 @@ pub enum BearerAuth {
 }
 
 impl BearerAuth {
+    /// Resolves the provider and token together so a request needs only one cache lookup
+    pub(crate) async fn resolve(
+        &self,
+    ) -> Result<Option<(GcsTokenProvider, BearerToken)>, TokenError> {
+        match self {
+            Self::Provider(provider) => Ok(Some((provider.clone(), provider.token().await?))),
+            Self::MetadataOrUnsigned(probe) => probe.resolve().await,
+        }
+    }
+
     /// The provider to take this request's token from, `None` for an unsigned request
     pub async fn provider(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
         match self {
@@ -1384,10 +1422,8 @@ mod tests {
 
         let refused = |text: &str| CredentialsFile::from_json(text).unwrap_err().to_string();
         let err = refused(r#"{"type":"external_account","audience":"SECRETAUD"}"#);
-        assert!(
-            err.contains("\"external_account\" credential type is not supported"),
-            "{err}"
-        );
+        assert_eq!(err, refused(r#"{"type":"SECRET123"}"#));
+        assert!(err.contains("service_account") && err.contains("authorized_user"));
         assert!(!err.contains("SECRETAUD"));
         // a value of the wrong type is named by field, never quoted
         let err = refused(
@@ -1606,18 +1642,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_refresh_rejects_every_token_refused_by_its_callers() {
+        let cache = TokenCache::default();
+        let calls = AtomicUsize::new(0);
+        let fetch = || counting_fetch(&calls, DEFAULT_LIFETIME, false);
+        let newer = token("t2");
+        let older = token("t1");
+        let (first, delayed, reader) = tokio::join!(biased;
+            cache.get(Some(&newer), fetch),
+            cache.get(Some(&older), fetch),
+            cache.get(None, fetch),
+        );
+        for result in [first, delayed, reader] {
+            assert!(result.unwrap_err().to_string().contains("401"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t2");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_reply_can_only_fall_back_to_a_valid_token() {
+        let cache = TokenCache::default();
+        let calls = AtomicUsize::new(0);
+        let counter = &calls;
+        let get = |lifetime| cache.get(None, move || counting_fetch(counter, lifetime, false));
+        assert!(get(Duration::ZERO).await.is_err());
+        let lifetime = Duration::from_secs(60);
+        assert_eq!(get(lifetime).await.unwrap().expose(), "t2");
+        tokio::time::advance(lifetime / 2).await;
+        assert_eq!(get(Duration::from_millis(25)).await.unwrap().expose(), "t2");
+        tokio::time::advance(lifetime / 2).await;
+        assert!(get(Duration::from_millis(25)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_replacement_keeps_refusals_only_while_waiters_remain() {
+        for has_waiter in [false, true] {
+            let cache = TokenCache::default();
+            let calls = AtomicUsize::new(0);
+            let refused = token("t1");
+            cache.state().cached = Some(CachedToken::new(
+                IssuedToken {
+                    token: refused.clone(),
+                    lifetime: DEFAULT_LIFETIME,
+                },
+                Instant::now(),
+            ));
+            let mut replacing = Box::pin(cache.get(Some(&refused), std::future::pending));
+            assert!(futures::poll!(&mut replacing).is_pending());
+            let fetch = || counting_fetch(&calls, DEFAULT_LIFETIME, false);
+            let mut reader = Box::pin(cache.get(None, fetch));
+            if has_waiter {
+                assert!(futures::poll!(&mut reader).is_pending());
+            }
+            drop(replacing);
+            if has_waiter {
+                assert!(reader.await.unwrap_err().to_string().contains("401"));
+            } else {
+                assert_eq!(reader.await.unwrap(), refused);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_refusal_during_refresh_discards_a_reissued_token() {
         let cache = TokenCache::default();
         let calls = AtomicUsize::new(0);
         let lifetime = Duration::from_secs(60);
         let first = token("t1");
-        cache.seed(
+        cache.state().cached = Some(CachedToken::new(
             IssuedToken {
                 token: first.clone(),
                 lifetime,
             },
             Instant::now(),
-        );
+        ));
         tokio::time::advance(lifetime / 2).await;
         let fetch = || counting_fetch(&calls, lifetime, false);
         let (proactive, forced, other) = tokio::join!(biased;

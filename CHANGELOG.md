@@ -16,9 +16,10 @@ All notable changes to blob-beam are listed here. The format follows
   and get less frequent if the server stays unavailable. A missing or unsupported credentials
   file named by the user is an error.
   `get` and `manifest` print where the credentials came from unless `-q` is given.
-- `gcs_auth::GcsTokenProvider`: tokens cached and shared by every request, refreshed once 5
-  minutes before they expire however many requests are waiting, and replaced once when GCS
-  answers `401`, after which the request (read or write) is sent once more.
+- `gcs_auth::GcsTokenProvider`: concurrent requests share a cached token. The next request
+  triggers refresh within 5 minutes of expiry, or after half the token's lifetime if it lasts
+  less than 10 minutes. After a `401`, a read or write retries once with a different token
+  if one is available.
 
 ### Changed
 

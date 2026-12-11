@@ -357,8 +357,9 @@ impl Transport {
     /// Sends one write request under a budget permit and reads its (small) response body
     ///
     /// Any status other than a redirect comes back as a [`WriteResponse`] for the caller to
-    /// classify. Transport failures, a body that makes no progress for `stall_timeout`, and no
-    /// response headers within `stall_timeout` of the body's last byte are
+    /// classify. A `401` retries once if a different bearer token is available, otherwise the
+    /// original response is returned. Transport failures, a body that makes no progress for
+    /// `stall_timeout`, and no response headers within `stall_timeout` of the body's last byte are
     /// [`AttemptError::Transient`]. A redirect, a success that arrives before the whole body
     /// was sent, and a caller-supplied `Host` header are [`AttemptError::Fatal`]. Once the call
     /// returns, any body bytes not yet sent are cut off and their connection closed, so a write

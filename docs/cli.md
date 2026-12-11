@@ -49,14 +49,16 @@ or parsed. Neither falls back to unsigned requests.
 Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
 Google files. The first `gs://` request that needs a token checks the metadata server.
 If nothing answers within 2 s, or the VM has no service account, requests go unsigned.
+This also applies if the service account disappears and the cached token expires.
 The next request after 10 s checks again. The delay doubles after each miss, up to 5 minutes.
 Set `NO_GCE_CHECK=true` to skip these checks. For `GCE_METADATA_HOST`, use a host and optional
 port without credentials, a query or a fragment.
 
-Service accounts ask for the `devstorage.read_write` scope. A token is shared by every request
-and refreshed once, 5 minutes before it expires, so long transfers never run on an expired
-token. If GCS still answers `401`, the request gets a new token and is sent once more; a
-second `401` fails it. Unless `-q` is given, `get` and `manifest` print where the credentials
+Service accounts ask for the `devstorage.read_write` scope. Requests share a cached token.
+For refreshable tokens, the next request triggers refresh within 5 minutes of expiry, or
+halfway through the token's lifetime if it lasts less than 10 minutes. If GCS answers `401`
+and a different token is available, the request is sent once more. A second `401` fails it.
+Unless `-q` is given, `get` and `manifest` print where the credentials
 came from (`blob-beam: gs:// credentials: service account sa@p.iam.gserviceaccount.com from
 /keys/sa.json (GOOGLE_APPLICATION_CREDENTIALS)`). Keys, tokens and secrets are never printed.
 

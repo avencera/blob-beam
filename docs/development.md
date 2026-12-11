@@ -77,8 +77,9 @@ CRC-64/NVME checked from the wire), and a mock Google token endpoint and metadat
 - GCS auth: application default credentials order, service account JWTs and refresh-token
   grants, unsigned requests, backoff and recovery after a metadata server disconnect,
   successful and failed refreshes shared by 100 callers, delayed and concurrent `401`
-  responses during refresh, refresh before expiry, one new token and one resend
-  after a `401` on reads and writes (never a loop), and no key, token or secret in any error
+  responses during refresh, cancellation, expired replies, unsigned recovery after loss of
+  the default service account, one retry after a `401` on reads and writes (including a
+  rejection before the upload body arrives), and no key, token or secret in any error
   or CLI output
 - the global connection budget
 - `pull-stage` round trips, reruns, and refusals: bad signature, traversal, digest mismatches

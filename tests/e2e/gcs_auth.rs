@@ -4,6 +4,7 @@
 
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blob_beam::cloudfront::CloudFrontSigner;
@@ -18,9 +19,11 @@ use bytes::Bytes;
 use serde_json::json;
 
 use crate::mock_gcp::{CLIENT_ID, CLIENT_SECRET, METADATA_PATH, MockGcp, REFRESH_TOKEN, SA_EMAIL};
+use crate::mock_s3::{Fault, MockS3, Op};
 use crate::server::{Reply, TestServer};
 use crate::stage::{KEY_PAIR, fixture};
 use crate::support::{CHUNK, config, data, fetcher, transport_config};
+use crate::write::REGION;
 
 fn key_pem() -> String {
     std::fs::read_to_string(fixture("cf-test-pkcs8.pem")).unwrap()
@@ -418,6 +421,79 @@ async fn a_write_refused_for_a_stale_token_is_sent_once_more() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_401_after_headers_replays_the_entire_in_flight_body() {
+    let gcp = gcp().await;
+    let server = MockS3::start(None, REGION).await;
+    server.fault(
+        Op::PutObject,
+        None,
+        Fault::EarlyReply {
+            after: 0,
+            status: 401,
+            pause: Duration::from_secs(2),
+        },
+        1,
+    );
+    let transport = Transport::new(transport_config()).unwrap();
+    let url = RedactedUrl::parse(&format!("{}/bucket/obj", server.base())).unwrap();
+    let auth = bearer(service_account(&gcp));
+    let body = Bytes::from(data(16 << 20, 47));
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = sent.clone();
+    let mut request = WriteRequest::new(
+        WriteMethod::Put,
+        &url,
+        &auth,
+        WriteBody::unsigned(body.clone()),
+    );
+    request.progress = Some(Arc::new(move |bytes| {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+    }));
+    assert_eq!(transport.send_write(request).await.unwrap().status, 200);
+    let puts = server.requests();
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[0].headers["authorization"], "Bearer ya29.sa-1");
+    assert_eq!(puts[0].body_len, 0);
+    assert_eq!(puts[1].headers["authorization"], "Bearer ya29.sa-2");
+    assert_eq!(puts[1].body_len, body.len());
+    let len = body.len() as u64;
+    assert!((len + 1..2 * len).contains(&sent.load(Ordering::Relaxed)));
+    assert!(server.object("/bucket/obj").unwrap().data == body);
+}
+
+#[tokio::test]
+async fn a_failed_token_replacement_preserves_the_write_response() {
+    let gcp = gcp().await;
+    let provider = service_account(&gcp);
+    provider.token().await.unwrap();
+    gcp.revoke_all();
+    gcp.set(|state| {
+        state
+            .token_failures
+            .push((400, r#"{"error":"invalid_grant"}"#.into()))
+    });
+    let transport = Transport::new(transport_config()).unwrap();
+    let url = RedactedUrl::parse(&format!("{}/upload/obj", gcp.base())).unwrap();
+    let response = transport
+        .send_write(WriteRequest::new(
+            WriteMethod::Put,
+            &url,
+            &bearer(provider),
+            WriteBody::unsigned(Bytes::from_static(b"hello")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 401);
+    assert_eq!(
+        response.body,
+        "<Error><Code>AuthenticationRequired</Code></Error>"
+    );
+    assert_eq!(response.header("connection"), Some("close"));
+    assert_eq!(gcp.requests_to("/upload/obj").len(), 1);
+    assert_eq!(gcp.requests_to("/token").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_metadata_server_is_asked_once_on_first_use() {
     let gcp = gcp().await;
     let server = TestServer::start().await;
@@ -464,6 +540,56 @@ async fn the_metadata_server_is_asked_once_on_first_use() {
         ObjectReply::Found(_)
     ));
     assert_eq!(gcp.requests_to(METADATA_PATH).len(), 2);
+}
+
+#[tokio::test]
+async fn a_missing_metadata_account_after_expiry_restores_unsigned_downloads() {
+    let gcp = gcp().await;
+    gcp.set(|state| state.expires_in = 60);
+    let metadata = MetadataServer::new(&gcp.base()).unwrap();
+    let probe = MetadataProbe::new(metadata.clone());
+    let server = TestServer::start().await;
+    server.put("/public/x", "open", None);
+    let target = object(
+        &server,
+        "/public/x",
+        Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe.clone())),
+    );
+    let (fetcher, _) = fetcher(config());
+    let download = || fetcher.fetch_bytes(&target, 64);
+    let advance = |seconds| async move {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    assert!(matches!(download().await.unwrap(), ObjectReply::Found(_)));
+    advance(31).await;
+    gcp.set(|state| state.metadata_status = 404);
+    assert!(matches!(download().await.unwrap(), ObjectReply::Found(_)));
+    advance(30).await;
+    assert!(matches!(download().await.unwrap(), ObjectReply::Found(ref bytes) if bytes == "open"));
+    assert!(probe.provider().await.unwrap().is_none());
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 3);
+    let strict = GcsTokenProvider::metadata(metadata).unwrap();
+    assert!(!strict.token().await.unwrap_err().is_transient());
+    gcp.set(|state| state.metadata_status = 200);
+    assert!(matches!(download().await.unwrap(), ObjectReply::Found(_)));
+    advance(10).await;
+    assert!(matches!(download().await.unwrap(), ObjectReply::Found(_)));
+    assert_eq!(
+        authorizations(&server),
+        [
+            Some("Bearer ya29.meta-1".into()),
+            Some("Bearer ya29.meta-1".into()),
+            None,
+            None,
+            Some("Bearer ya29.meta-2".into())
+        ]
+    );
+    advance(61).await;
+    gcp.set(|state| state.metadata_status = 503);
+    assert!(probe.provider().await.unwrap_err().is_transient());
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 6);
 }
 
 #[tokio::test]

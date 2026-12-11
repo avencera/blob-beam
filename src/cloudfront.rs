@@ -177,32 +177,33 @@ impl CloudFrontSigner {
 /// Loads an unencrypted RSA key from PEM: PKCS#8 (`PRIVATE KEY`) or PKCS#1
 /// (`RSA PRIVATE KEY`); errors never quote the key
 pub(crate) fn rsa_key_from_pem(pem: &str) -> Result<RsaKeyPair> {
-    let (label, der) = decode_pem(pem)?;
-    match label.as_str() {
-        "PRIVATE KEY" => {
+    let (format, der) = decode_pem(pem)?;
+    match format {
+        KeyFormat::Pkcs8 => {
             RsaKeyPair::from_pkcs8(&der).map_err(|err| eyre!("bad PKCS#8 RSA key: {err}"))
         }
-        "RSA PRIVATE KEY" => {
+        KeyFormat::Pkcs1 => {
             RsaKeyPair::from_der(&der).map_err(|err| eyre!("bad PKCS#1 RSA key: {err}"))
         }
-        other => bail!(
-            "unsupported PEM block {other:?}; need an unencrypted RSA PRIVATE KEY or PRIVATE KEY"
-        ),
     }
 }
 
-fn decode_pem(pem: &str) -> Result<(String, Vec<u8>)> {
+enum KeyFormat {
+    Pkcs8,
+    Pkcs1,
+}
+
+fn decode_pem(pem: &str) -> Result<(KeyFormat, Vec<u8>)> {
     let mut lines = pem
         .lines()
         .map(str::trim)
         .skip_while(|line| !line.starts_with("-----BEGIN "));
     let begin = lines.next().ok_or_else(|| eyre!("no PEM block found"))?;
-    let label = begin
-        .strip_prefix("-----BEGIN ")
-        .and_then(|rest| rest.strip_suffix("-----"))
-        .ok_or_else(|| eyre!("malformed PEM header"))?
-        .to_string();
-    let end = format!("-----END {label}-----");
+    let (format, end) = match begin {
+        "-----BEGIN PRIVATE KEY-----" => (KeyFormat::Pkcs8, "-----END PRIVATE KEY-----"),
+        "-----BEGIN RSA PRIVATE KEY-----" => (KeyFormat::Pkcs1, "-----END RSA PRIVATE KEY-----"),
+        _ => bail!("unsupported PEM block; need an unencrypted RSA PRIVATE KEY or PRIVATE KEY"),
+    };
     let mut body = String::new();
     for line in lines.by_ref() {
         if line == end {
@@ -210,19 +211,29 @@ fn decode_pem(pem: &str) -> Result<(String, Vec<u8>)> {
             let der = STANDARD
                 .decode(body.as_bytes())
                 .map_err(|_| eyre!("PEM body is not base64"))?;
-            return Ok((label, der));
+            return Ok((format, der));
         }
         if line.contains(':') {
             bail!("encrypted PEM keys are not supported");
         }
         body.push_str(line);
     }
-    bail!("PEM block {label:?} has no end line")
+    bail!("PEM block has no matching end line")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_pem_labels_are_rejected_before_reading_the_body() {
+        for body in ["", "YWJj\n-----END KEYMATERIAL-----", "not: a key"] {
+            let pem = format!("-----BEGIN KEYMATERIAL-----\n{body}");
+            let error = rsa_key_from_pem(&pem).unwrap_err().to_string();
+            assert!(error.contains("unsupported PEM block"));
+            assert!(!error.contains("KEYMATERIAL"));
+        }
+    }
 
     #[test]
     fn base64_matches_tr_mapping() {
