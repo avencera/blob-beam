@@ -47,9 +47,9 @@ the two supported types is an error, and so is a gcloud file that exists but can
 or parsed. Neither falls back to unsigned requests.
 
 Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
-Google files. The metadata server is asked only when the first `gs://` request needs a token.
-If nothing answers within 2 s, or the VM has no service account, requests go unsigned. Set
-`NO_GCE_CHECK=true` to skip the metadata server.
+Google files. The first `gs://` request that needs a token checks the metadata server.
+If nothing answers within 2 s, or the VM has no service account, requests go unsigned.
+The next request after 10 s checks again. Set `NO_GCE_CHECK=true` to skip these checks.
 
 Service accounts ask for the `devstorage.read_write` scope. A token is shared by every request
 and refreshed once, 5 minutes before it expires, so long transfers never run on an expired

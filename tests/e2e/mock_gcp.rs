@@ -40,6 +40,7 @@ pub struct GcpState {
     pub token_failures: Vec<(u16, String)>,
     /// Metadata replies carry `Metadata-Flavor: Google`
     pub metadata_flavor: bool,
+    pub disconnect_metadata: bool,
     /// The metadata token reply's status
     pub metadata_status: u16,
     /// Every token issued, in order
@@ -72,6 +73,7 @@ impl MockGcp {
             delay: Duration::ZERO,
             token_failures: Vec::new(),
             metadata_flavor: true,
+            disconnect_metadata: false,
             metadata_status: 200,
             issued: Vec::new(),
             revoked: HashSet::new(),
@@ -190,6 +192,9 @@ async fn serve(
     let (delay, reply) = {
         let mut state = state.lock().unwrap();
         state.requests.push(request.clone());
+        if request.path == METADATA_PATH && state.disconnect_metadata {
+            return Ok(());
+        }
         (state.delay, respond(&mut state, &request, addr))
     };
     if request.path == "/token" && !delay.is_zero() {

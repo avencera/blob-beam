@@ -192,6 +192,27 @@ async fn a_hundred_callers_wait_on_one_token_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_callers_share_a_failed_token_request_and_can_retry() {
+    let gcp = gcp().await;
+    gcp.set(|state| {
+        state.delay = Duration::from_millis(100);
+        state.token_failures = vec![(503, r#"{"error":"temporarily_unavailable"}"#.into())];
+    });
+    let provider = user(&gcp, REFRESH_TOKEN);
+    let results = futures::future::join_all((0..100).map(|_| provider.token())).await;
+    assert_eq!(gcp.requests_to("/token").len(), 1);
+    let expected = results[0].as_ref().unwrap_err().to_string();
+    assert!(expected.contains("503") && expected.contains("temporarily_unavailable"));
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(error.is_transient());
+        assert_eq!(error.to_string(), expected);
+    }
+    assert_eq!(provider.token().await.unwrap().expose(), "ya29.user-1");
+    assert_eq!(gcp.requests_to("/token").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_is_replaced_before_it_expires() {
     let gcp = gcp().await;
     // a two-second token is due for refresh halfway through
@@ -204,6 +225,23 @@ async fn a_token_is_replaced_before_it_expires() {
     let second = provider.token().await.unwrap();
     assert_eq!(second.expose(), "ya29.user-2");
     assert_eq!(gcp.requests_to("/token").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_errors_never_echo_short_secrets() {
+    let gcp = gcp().await;
+    let short = "short-secret";
+    let provider = user(&gcp, short);
+    let error = provider.token().await.unwrap_err();
+    assert!(error.to_string().contains("invalid_grant"));
+    assert!(!format!("{error} {error:?}").contains(short));
+
+    let body = json!({"error": short, "error_description": CLIENT_SECRET}).to_string();
+    gcp.set(|state| state.token_failures = vec![(400, body)]);
+    let error = provider.token().await.unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("400"));
+    assert!(!shown.contains(short) && !shown.contains(CLIENT_SECRET));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -395,6 +433,27 @@ async fn the_metadata_server_is_asked_once_on_first_use() {
         fetcher.fetch_bytes(&target, 64).await.unwrap(),
         ObjectReply::Found(_)
     ));
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 2);
+}
+
+#[tokio::test]
+async fn a_disconnected_metadata_server_is_probed_again_after_backoff() {
+    let gcp = gcp().await;
+    gcp.set(|state| state.disconnect_metadata = true);
+    let probe = MetadataProbe::new(MetadataServer::new(&gcp.base()).unwrap());
+    assert!(probe.provider().await.unwrap().is_none());
+    gcp.set(|state| state.disconnect_metadata = false);
+    assert!(probe.provider().await.unwrap().is_none());
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 1);
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    let results = futures::future::join_all((0..16).map(|_| probe.provider())).await;
+    for result in results {
+        let provider = result.unwrap().unwrap();
+        assert_eq!(provider.token().await.unwrap().expose(), "ya29.meta-1");
+    }
     assert_eq!(gcp.requests_to(METADATA_PATH).len(), 2);
 }
 

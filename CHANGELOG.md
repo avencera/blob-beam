@@ -11,9 +11,9 @@ All notable changes to blob-beam are listed here. The format follows
 - Google application default credentials for `gs://` downloads, in pure Rust: a static token
   (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
   files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
-  `application_default_credentials.json`), then the GCE/GKE metadata server, asked only on the
-  first `gs://` request and skipped for unsigned requests when nothing answers within 2 s. A
-  named file that is missing or unsupported is an error, never a quiet fall back to unsigned.
+  `application_default_credentials.json`), then the GCE/GKE metadata server on first use.
+  If the server does not answer within 2 s, requests go unsigned for 10 s before the next
+  check. A missing or unsupported credentials file named by the user is an error.
   `get` and `manifest` print where the credentials came from unless `-q` is given.
 - `gcs_auth::GcsTokenProvider`: tokens cached and shared by every request, refreshed once 5
   minutes before they expire however many requests are waiting, and replaced once when GCS

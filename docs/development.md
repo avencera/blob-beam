@@ -75,8 +75,8 @@ CRC-64/NVME checked from the wire), and a mock Google token endpoint and metadat
 - auth stripped on cross-origin redirects, and signatures never redirected to another origin
 - `Accept-Encoding: gzip` for stored-coding (`gs://`) objects only
 - GCS auth: application default credentials order, service account JWTs and refresh-token
-  grants, the metadata server asked once on first use (and unsigned requests without one),
-  one token refresh shared by 100 callers, refresh before expiry, one new token and one resend
+  grants, unsigned requests and recovery after a metadata server disconnect, successful and
+  failed refreshes shared by 100 callers, refresh before expiry, one new token and one resend
   after a `401` on reads and writes (never a loop), and no key, token or secret in any error
   or CLI output
 - the global connection budget

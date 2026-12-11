@@ -172,7 +172,8 @@ Redirects are followed by hand, up to 10:
 A bearer token is fetched once per request attempt and sent only to the original origin. When
 that origin answers `401` to a token that refreshes, the request gets a new token and is sent
 once more; a static token's `401` fails the request at once. Token endpoint errors show only
-the status, OAuth's `error` code and an `error_description` that cannot be quoting a token.
+the HTTP status and a recognized OAuth error code. They omit descriptions and unknown codes
+because the server can repeat credentials in either field.
 
 S3 and GCS error bodies contribute only their `<Code>`, and only when it is
 `[A-Za-z0-9._-]`. `<Message>` is shown only when it cannot be quoting a URL, query or signature

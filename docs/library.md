@@ -70,7 +70,9 @@ let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(),
 ### GCS credentials
 
 `GcsAuth::discover` finds credentials in Google's application default credentials order and
-reads only files. The metadata server is asked on the first request that needs a token.
+reads only files. The first request that needs a token checks the metadata server. If the
+server is unreachable or has no service account, `MetadataProbe` returns `None` for 10 seconds
+and checks again on the next request.
 
 ```rust
 use blob_beam::gcs_auth::GcsAuth;
@@ -86,9 +88,10 @@ let object = resolver.resolve(&"gs://my-bucket/data/x.bin".parse::<ObjectSource>
 ```
 
 `GcsTokenProvider` is the token source on its own: `token()` returns the cached token or one
-refresh shared by every caller, `force_refresh(&refused)` replaces a token a server answered
-`401` to (once, however many callers saw it), and `is_refreshable()` tells a fixed token from
-one that refreshes. Build one from a key file with
+refresh shared by concurrent callers. They receive the same result, including errors.
+`force_refresh(&refused)` replaces a token a server answered `401` to (once, however many
+callers saw it), and `is_refreshable()` tells a fixed token from one that refreshes.
+Build one from a key file with
 `GcsTokenProvider::from_credentials(CredentialsFile::from_path(path)?)?`, or wrap a token with
 `GcsTokenProvider::static_token(BearerToken::parse(token)?)`. Pass
 `.with_token_endpoint(TokenEndpoint::insecure_http(url)?)` on the credentials to point them at
