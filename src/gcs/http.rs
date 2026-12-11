@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Weak};
 
 use eyre::{Result, bail, eyre};
 use http::{HeaderMap, Method, StatusCode};
@@ -10,28 +11,26 @@ use serde::Deserialize;
 use super::{GcsSelection, GcsSnapshot, Generation};
 use crate::checksum::Crc32c;
 use crate::client::{HttpClient, Response, status_error};
-use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+use crate::gcs_auth::{GcsTokenProvider, ProviderId};
 use crate::retry::AttemptError;
 use crate::sigv4::encode_query_component;
 use crate::source::{Auth, GcsObject, RemoteObject, StoredCoding};
 use crate::types::{RedactedUrl, parse_decimal};
 
 pub(crate) struct GcsClient {
-    auth: Auth,
+    provider: Option<Weak<ProviderId>>,
     origin: String,
     http: HttpClient,
 }
 
 impl GcsClient {
     pub(crate) fn new(
-        provider: Option<GcsTokenProvider>,
+        provider: Option<&GcsTokenProvider>,
         emulator: Option<SocketAddr>,
         http: HttpClient,
     ) -> Self {
         Self {
-            auth: provider.map_or(Auth::None, |provider| {
-                Auth::Bearer(BearerAuth::Provider(provider))
-            }),
+            provider: provider.map(GcsTokenProvider::lifetime),
             origin: emulator.map_or_else(
                 || "https://storage.googleapis.com".into(),
                 |addr| format!("http://{addr}"),
@@ -40,9 +39,23 @@ impl GcsClient {
         }
     }
 
+    pub(crate) fn in_use(&self) -> bool {
+        self.provider
+            .as_ref()
+            .is_none_or(|id| id.strong_count() > 0)
+    }
+}
+
+// one provider can be used directly or through a probe with an unsigned fallback
+pub(crate) struct GcsRead {
+    pub(crate) client: Arc<GcsClient>,
+    pub(crate) auth: Auth,
+}
+
+impl GcsRead {
     pub(crate) fn json(&self, path: &str) -> Result<RemoteObject> {
         Ok(RemoteObject::new(
-            RedactedUrl::parse(&format!("{}/storage/v1/b/{path}", self.origin))?,
+            RedactedUrl::parse(&format!("{}/storage/v1/b/{path}", self.client.origin))?,
             self.auth.clone(),
         ))
     }
@@ -57,10 +70,14 @@ impl GcsClient {
         if let Some(generation) = generation {
             headers.insert("x-goog-if-generation-match", generation.get().into());
         }
-        let url = RedactedUrl::parse(&format!("{}{}", self.origin, object.url().expose().path()))
-            .map_err(AttemptError::Fatal)?;
+        let url = RedactedUrl::parse(&format!(
+            "{}{}",
+            self.client.origin,
+            object.url().expose().path()
+        ))
+        .map_err(AttemptError::Fatal)?;
         let target = RemoteObject::http(url, self.auth.clone(), StoredCoding::AcceptGzip);
-        self.http.send(method, &target, &headers).await
+        self.client.http.send(method, &target, &headers).await
     }
 
     async fn metadata(
@@ -76,13 +93,14 @@ impl GcsClient {
             ))
             .map_err(AttemptError::Fatal)?;
         let response = self
+            .client
             .http
             .send(Method::GET, &target, &HeaderMap::new())
             .await?;
         if response.status() != StatusCode::OK {
-            return Err(status_error(&self.http, response, "GCS metadata").await);
+            return Err(status_error(&self.client.http, response, "GCS metadata").await);
         }
-        let body = self.http.read_body(response, 1 << 20).await?;
+        let body = self.client.http.read_body(response, 1 << 20).await?;
         let wire: WireObject = serde_json::from_slice(&body)
             .map_err(|_| AttemptError::fatal(eyre!("invalid GCS metadata")))?;
         let snapshot = wire.snapshot().map_err(AttemptError::Fatal)?;
@@ -175,10 +193,19 @@ impl WireObject {
             generation: self.generation.parse()?,
             stored_size: parse_decimal(&self.size).ok_or_else(|| eyre!("invalid GCS size"))?,
             crc32c: self.crc32c,
-            encoding: self.content_encoding,
+            encoding: self
+                .content_encoding
+                .as_deref()
+                .and_then(normalize_encoding),
             metadata: self.metadata,
         })
     }
+}
+
+// coding tokens are case insensitive and identity means no transformation
+fn normalize_encoding(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.eq_ignore_ascii_case("identity")).then(|| value.to_ascii_lowercase())
 }
 
 struct Evidence {
@@ -205,9 +232,9 @@ impl Evidence {
                 .map(|s| parse_decimal(s).ok_or_else(|| eyre!("invalid GCS {name}")))
                 .transpose()
         };
-        let encoding = field("content-encoding")?;
+        let encoding = field("content-encoding")?.and_then(normalize_encoding);
         if let Some(stored) = field("x-goog-stored-content-encoding")?
-            && !stored.eq_ignore_ascii_case(encoding.unwrap_or("identity"))
+            && normalize_encoding(stored) != encoding
         {
             bail!("GCS transcoded the stored object");
         }
@@ -217,7 +244,7 @@ impl Evidence {
                 .parse()?,
             length: length("content-length")?,
             stored: length("x-goog-stored-content-length")?,
-            encoding: encoding.map(str::to_owned),
+            encoding,
             crc: Crc32c::from_headers(headers)?,
         })
     }

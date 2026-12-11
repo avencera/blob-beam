@@ -24,7 +24,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crate::checksum::Crc32c;
 use crate::client::{HttpClient, Response, failure, read_status_error, status_error};
 use crate::dns::{DnsMode, HostLookup};
-use crate::gcs::{GcsSnapshot, GcsTransportMode, http::GcsClient};
+use crate::gcs::{
+    GcsSnapshot, GcsTransportMode,
+    http::{GcsClient, GcsRead},
+};
 use crate::gcs_auth::{GcsCredentialKey, TokenError};
 use crate::retry::{AttemptError, is_retryable_status, parse_retry_after};
 use crate::s3proto::{S3Error, S3Reply};
@@ -266,7 +269,7 @@ impl Transport {
         })
     }
 
-    pub(crate) async fn gcs(&self, auth: &Auth) -> Result<Arc<GcsClient>, AttemptError> {
+    pub(crate) async fn gcs(&self, auth: &Auth) -> Result<GcsRead, AttemptError> {
         let provider = match auth {
             Auth::None => None,
             Auth::Bearer(source) if self.inner.emulator.is_none() => source.provider().await?,
@@ -278,16 +281,25 @@ impl Transport {
         };
         let key = GcsCredentialKey::of(provider.as_ref());
         let mut clients = self.inner.gcs.lock().expect("GCS client cache");
-        Ok(clients
-            .entry(key)
-            .or_insert_with(|| {
-                Arc::new(GcsClient::new(
-                    provider,
-                    self.inner.emulator,
-                    self.client().clone(),
-                ))
-            })
-            .clone())
+        let client = if let Some(client) = clients.get(&key) {
+            client.clone()
+        } else {
+            // only a new credential can grow the cache
+            clients.retain(|_, client| client.in_use());
+            let client = Arc::new(GcsClient::new(
+                provider.as_ref(),
+                self.inner.emulator,
+                self.client().clone(),
+            ));
+            clients.insert(key, client.clone());
+            client
+        };
+        let auth = if provider.is_some() {
+            auth.clone()
+        } else {
+            Auth::None
+        };
+        Ok(GcsRead { client, auth })
     }
 
     /// The settings
@@ -821,6 +833,65 @@ impl WriteResponse {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn gcs_metadata_can_retry_unsigned_after_account_removal() {
+        use crate::client::AttemptAuth;
+        use crate::gcs_auth::{BearerAuth, MetadataProbe, MetadataServer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server =
+            MetadataServer::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let serve = tokio::spawn(async move {
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"access_token":"first","expires_in":3600,"token_type":"Bearer"}"#,
+                ),
+                ("404 Not Found", ""),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let probe = MetadataProbe::new(server);
+        let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe.clone()));
+        let transport = Transport::new(TransportConfig::default()).unwrap();
+        let client = transport.gcs(&auth).await.unwrap();
+        let object = client.json("bucket/o").unwrap();
+        let attempt = AttemptAuth::for_request(object.auth()).await.unwrap();
+        assert!(matches!(
+            attempt.after_unauthorized().await.unwrap(),
+            Some(AttemptAuth::None)
+        ));
+        assert!(probe.provider().await.unwrap().is_none());
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gcs_discards_clients_after_their_providers_are_dropped() {
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+        use crate::source::BearerToken;
+
+        let transport = Transport::new(TransportConfig::default()).unwrap();
+        for _ in 0..10 {
+            let auth = Auth::Bearer(BearerAuth::Provider(GcsTokenProvider::static_token(
+                BearerToken::parse("temporary").unwrap(),
+            )));
+            transport.gcs(&auth).await.unwrap();
+        }
+        assert_eq!(transport.inner.gcs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn clients_follow_provider_identity() {
         use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
         use crate::source::BearerToken;
@@ -831,18 +902,19 @@ mod tests {
             )))
         };
         let first = auth();
-        let client = transport.gcs(&first).await.unwrap();
+        let second = auth();
+        let client = transport.gcs(&first).await.unwrap().client;
         assert!(Arc::ptr_eq(
             &client,
-            &transport.clone().gcs(&first.clone()).await.unwrap()
+            &transport.clone().gcs(&first.clone()).await.unwrap().client
         ));
         assert!(!Arc::ptr_eq(
             &client,
-            &transport.gcs(&auth()).await.unwrap()
+            &transport.gcs(&second).await.unwrap().client
         ));
         assert!(!Arc::ptr_eq(
             &client,
-            &transport.gcs(&Auth::None).await.unwrap()
+            &transport.gcs(&Auth::None).await.unwrap().client
         ));
         assert_eq!(transport.inner.gcs.lock().unwrap().len(), 3);
     }

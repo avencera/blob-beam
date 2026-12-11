@@ -717,7 +717,7 @@ enum ProviderKind {
 /// on demand; cloning is cheap and clones share one cache
 #[derive(Clone)]
 pub struct GcsTokenProvider {
-    id: ProviderId,
+    id: Arc<ProviderId>,
     inner: ProviderKind,
 }
 
@@ -751,7 +751,7 @@ pub(crate) enum GcsCredentialKey {
 
 impl GcsCredentialKey {
     pub(crate) fn of(provider: Option<&GcsTokenProvider>) -> Self {
-        provider.map_or(Self::Unsigned, |p| Self::Provider(p.id))
+        provider.map_or(Self::Unsigned, |p| Self::Provider(*p.id))
     }
 }
 
@@ -772,10 +772,14 @@ impl fmt::Debug for GcsTokenProvider {
 }
 
 impl GcsTokenProvider {
+    pub(crate) fn lifetime(&self) -> Weak<ProviderId> {
+        Arc::downgrade(&self.id)
+    }
+
     /// A provider of one token that never refreshes; a server refusing it fails the request
     pub fn static_token(token: BearerToken) -> Self {
         Self {
-            id: ProviderId::new(Provenance::Other),
+            id: Arc::new(ProviderId::new(Provenance::Other)),
             inner: ProviderKind::Static(token),
         }
     }
@@ -795,7 +799,7 @@ impl GcsTokenProvider {
 
     fn refreshing(source: TokenSource) -> Result<Self> {
         Ok(Self {
-            id: ProviderId::new(Provenance::Other),
+            id: Arc::new(ProviderId::new(Provenance::Other)),
             inner: ProviderKind::Refreshing(Arc::new(Refreshing::new(source)?)),
         })
     }
@@ -1014,7 +1018,7 @@ impl fmt::Debug for MetadataProbe {
 }
 
 struct ProbeState {
-    id: ProviderId,
+    id: Arc<ProviderId>,
     server: MetadataServer,
     refreshing: OnceCell<Arc<Refreshing>>,
     outcome: Mutex<ProbeOutcome>,
@@ -1054,7 +1058,7 @@ impl MetadataProbe {
     fn with_provenance(server: MetadataServer, provenance: Provenance) -> Self {
         Self {
             inner: Arc::new(ProbeState {
-                id: ProviderId::new(provenance),
+                id: Arc::new(ProviderId::new(provenance)),
                 server,
                 refreshing: OnceCell::new(),
                 outcome: Mutex::new(ProbeOutcome::Unchecked),
@@ -1151,7 +1155,7 @@ impl MetadataProbe {
         match result {
             Ok(token) => Ok(Some((
                 GcsTokenProvider {
-                    id: self.inner.id,
+                    id: self.inner.id.clone(),
                     inner: ProviderKind::Refreshing(refreshing.clone()),
                 },
                 token,

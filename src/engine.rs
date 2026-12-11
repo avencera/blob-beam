@@ -1670,7 +1670,9 @@ impl RangeTask {
                     .transport
                     .request_slot(self.lane.as_ref())
                     .await?;
-                let fetched = self.fetch_range(segment, remaining, &mut writer).await;
+                let fetched = self
+                    .fetch_range(chunk.segment, remaining, &mut writer)
+                    .await;
                 // the buffer goes to a write before the connection goes back
                 let parked = writer.park().await;
                 attempt_outcome(fetched, parked)
@@ -1678,9 +1680,6 @@ impl RangeTask {
             match result {
                 Ok(()) => break,
                 Err(AttemptError::Fatal(err)) => {
-                    if chunk.gcs {
-                        let _ = self.done.send(ChunkEvent::Invalid(chunk.segment));
-                    }
                     return Err(err.wrap_err(format!("chunk {index} ({range:?})")));
                 }
                 Err(AttemptError::Transient {
@@ -1725,10 +1724,14 @@ impl RangeTask {
     /// Fetches the file range `range` of `segment`'s object
     async fn fetch_range(
         &self,
-        segment: &Segment,
+        segment_index: usize,
         range: ByteRange,
         writer: &mut ChunkWriter<'_>,
     ) -> Result<(), AttemptError> {
+        let segment = &self.segments[segment_index];
+        let invalidate = || {
+            let _ = self.done.send(ChunkEvent::Invalid(segment_index));
+        };
         let remote = ByteRange::new(range.start() - segment.offset, range.end() - segment.offset)
             .expect("a chunk lies inside its segment");
         let client = self.fetcher.inner.transport.client();
@@ -1749,13 +1752,21 @@ impl RangeTask {
             }
             SourceVersion::Gcs(snapshot) => {
                 let gcs = self.fetcher.transport().gcs(segment.object.auth()).await?;
-                gcs.send(
-                    Method::GET,
-                    &segment.object,
-                    headers,
-                    Some(snapshot.generation()),
-                )
-                .await?
+                let response = gcs
+                    .send(
+                        Method::GET,
+                        &segment.object,
+                        headers,
+                        Some(snapshot.generation()),
+                    )
+                    .await?;
+                if matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED
+                ) {
+                    invalidate();
+                }
+                response
             }
         };
         match response.status() {
@@ -1788,9 +1799,9 @@ impl RangeTask {
         }
         match &segment.meta.version {
             SourceVersion::Http(validator) => check_validator(validator, &response)?,
-            SourceVersion::Gcs(snapshot) => {
-                check_range(&response, snapshot, remote.len()).map_err(AttemptError::Fatal)?
-            }
+            SourceVersion::Gcs(snapshot) => check_range(&response, snapshot, remote.len())
+                .inspect_err(|_| invalidate())
+                .map_err(AttemptError::Fatal)?,
         }
 
         let mut received = 0u64;

@@ -145,6 +145,47 @@ async fn malformed_or_repeated_pages_and_unsafe_keys_fail() {
 }
 
 #[tokio::test]
+async fn gcs_equivalent_content_codings_match_across_apis() {
+    let server = server(|req| {
+        if req.path() == "/storage/v1/b/bucket/o" {
+            let mut plain = item("plain", b"raw");
+            plain["contentEncoding"] = json!("identity");
+            let mut encoded = item("encoded", b"zip");
+            encoded["contentEncoding"] = json!("GZIP");
+            return Some(Reply::new(
+                200,
+                json!({"kind":"storage#objects","items":[plain,encoded]}).to_string(),
+            ));
+        }
+        Some(match req.path() {
+            "/bucket/plain" => object(req, b"raw", 17, Crc32c::of(b"raw")),
+            _ => object(req, b"zip", 17, Crc32c::of(b"zip")).header(
+                "Content-Encoding",
+                if req.method == "HEAD" { "GZip" } else { "gzip" },
+            ),
+        })
+    })
+    .await;
+    let fetcher = reader(&server);
+    let dir = tempfile::tempdir().unwrap();
+    let resolver = SourceResolver::default();
+    let target = "gs://bucket/".parse().unwrap();
+    let filter = SyncFilter::default();
+    let entries = list_objects(&fetcher, &resolver, &target, &filter)
+        .await
+        .unwrap();
+    let plan = plan_sync(&resolver, &target, entries, &filter).unwrap();
+    run_bulk(&fetcher, plan, dir.path(), BulkOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dir.path().join("plain")).unwrap(), b"raw");
+    assert_eq!(fs::read(dir.path().join("encoded")).unwrap(), b"zip");
+    let ranged = job("encoded", &dir.path().join("ranged"), None);
+    fetcher.download(&ranged).await.unwrap();
+    assert_eq!(fs::read(ranged.dest).unwrap(), b"zip");
+}
+
+#[tokio::test]
 async fn changed_or_bad_versions_never_publish() {
     let body = b"abc";
     for size in [Some(3), None] {
@@ -191,7 +232,15 @@ async fn changed_or_bad_versions_never_publish() {
 
 #[tokio::test]
 async fn resumes_only_matching_generations_and_rechecks_disk() {
-    for mode in ["resume", "modified", "changed", "412", "missing"] {
+    for mode in [
+        "resume",
+        "modified",
+        "changed",
+        "412",
+        "missing",
+        "unauthorized",
+        "forbidden",
+    ] {
         let original = data(3 * CHUNK as usize + 7, 20);
         let replacement = data(original.len(), 21);
         let phase = Arc::new(AtomicU64::new(0));
@@ -205,6 +254,8 @@ async fn resumes_only_matching_generations_and_rechecks_disk() {
                     match mode {
                         "412" => 412,
                         "missing" => 404,
+                        "unauthorized" => 401,
+                        "forbidden" => 403,
                         _ => 503,
                     },
                     "",
@@ -242,7 +293,7 @@ async fn resumes_only_matching_generations_and_rechecks_disk() {
         assert_eq!(
             report.chunks_resumed,
             match mode {
-                "resume" => 2,
+                "resume" | "unauthorized" | "forbidden" => 2,
                 "modified" => 1,
                 _ => 0,
             }

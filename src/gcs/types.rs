@@ -29,8 +29,6 @@ impl FromStr for GcsBucketName {
             || !alnum(raw.as_bytes()[raw.len() - 1])
             || raw.split('.').any(|p| p.is_empty() || p.len() > 63)
             || raw.parse::<Ipv4Addr>().is_ok()
-            || raw.starts_with("goog")
-            || raw.contains("google")
         {
             bail!("invalid Cloud Storage bucket name");
         }
@@ -297,6 +295,22 @@ impl GcsSelection {
 mod tests {
     use super::*;
     use crate::source::{ObjectSource, SourceResolver};
+
+    #[test]
+    fn reads_existing_google_owned_buckets() {
+        for bucket in [
+            "google-research-datasets",
+            "google-code-archive-downloads",
+            "public-google-data",
+        ] {
+            let url = format!("gs://{bucket}/files");
+            assert_eq!(
+                url.parse::<GcsPrefixUrl>().unwrap().bucket().as_str(),
+                bucket
+            );
+            assert_eq!(url.parse::<ObjectSource>().unwrap().display(), url);
+        }
+    }
 
     #[test]
     fn literal_names_and_generations() {

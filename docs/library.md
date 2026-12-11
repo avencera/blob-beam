@@ -89,6 +89,8 @@ run_bulk(&fetcher, plan, std::path::Path::new("out"), BulkOptions::default()).aw
 
 A shared `Transport` reuses the HTTP pool and request budget. Each credential provider
 gets its own GCS client. Clones of that provider share the client across token refreshes.
+The client cache releases unused entries when a new provider connects. The cache does
+not keep credentials alive after you drop the provider and its requests.
 Set `TransportConfig::gcs_transport` to `GcsTransportMode::Http` to require HTTP.
 `Auto` also uses HTTP in this build.
 

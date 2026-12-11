@@ -17,8 +17,9 @@ range request. A retry of a whole file starts with a new checksum.
 The writer computes CRC32C while it writes each chunk. The engine combines these values
 in byte order for each object, including each source of a joined file. A checksum in a
 range response applies to the whole object. A generation change or CRC failure invalidates
-the affected object's saved chunks and prevents the rename. A user digest also checks the
-finished file.
+the affected object's saved chunks and prevents the rename. An authentication failure or
+a disk write error leaves completed chunks available for a retry. A user digest also checks
+the finished file.
 
 ## Steps
 
