@@ -12,8 +12,9 @@ All notable changes to blob-beam are listed here. The format follows
   (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
   files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
   `application_default_credentials.json`), then the GCE/GKE metadata server on first use.
-  If the server does not answer within 2 s, requests go unsigned for 10 s before the next
-  check. A missing or unsupported credentials file named by the user is an error.
+  If the server does not answer within 2 s, requests go unsigned. Checks resume after 10 s
+  and get less frequent if the server stays unavailable. A missing or unsupported credentials
+  file named by the user is an error.
   `get` and `manifest` print where the credentials came from unless `-q` is given.
 - `gcs_auth::GcsTokenProvider`: tokens cached and shared by every request, refreshed once 5
   minutes before they expire however many requests are waiting, and replaced once when GCS

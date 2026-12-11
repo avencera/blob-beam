@@ -90,6 +90,9 @@ const METADATA_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Time to wait before checking again for a metadata server that did not answer
 const METADATA_PROBE_RETRY: Duration = Duration::from_secs(10);
 
+/// Limit repeated waits on hosts without metadata while still recovering after an outage
+const MAX_METADATA_PROBE_RETRY: Duration = Duration::from_secs(300);
+
 /// A token request once an endpoint is known to answer
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -147,6 +150,21 @@ impl From<TokenError> for AttemptError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenEndpoint(Url);
 
+fn endpoint_url(raw: &str, name: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|_| eyre!("{name} is not a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("{name} must be an http(s)://host URL");
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("{name} must not carry credentials, a query or a fragment");
+    }
+    Ok(url)
+}
+
 impl TokenEndpoint {
     /// Google's token endpoint, [`GOOGLE_TOKEN_URI`]
     pub fn google() -> Self {
@@ -165,18 +183,7 @@ impl TokenEndpoint {
     /// An `http://` or `https://` endpoint, for a mock token server in tests; credentials sent
     /// over `http://` can be read on the network
     pub fn insecure_http(raw: &str) -> Result<Self> {
-        let url = Url::parse(raw).map_err(|_| eyre!("token_uri is not a valid URL"))?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            bail!("token_uri must be an http(s)://host URL");
-        }
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            bail!("token_uri must not carry credentials, a query or a fragment");
-        }
-        Ok(Self(url))
+        endpoint_url(raw, "token_uri").map(Self)
     }
 
     /// The URL
@@ -417,13 +424,8 @@ impl Default for MetadataServer {
 impl MetadataServer {
     /// The server at `base`, `http(s)://host[:port]`
     pub fn new(base: &str) -> Result<Self> {
-        let base = Url::parse(base).map_err(|_| eyre!("metadata server URL is not valid"))?;
-        if !matches!(base.scheme(), "http" | "https")
-            || base.host_str().is_none()
-            || base.path() != "/"
-            || base.query().is_some()
-            || !base.username().is_empty()
-        {
+        let base = endpoint_url(base, "metadata server URL")?;
+        if base.path() != "/" {
             bail!("metadata server URL must be http(s)://host[:port]");
         }
         Ok(Self {
@@ -507,9 +509,63 @@ impl CachedToken {
 type Flight<Output> = Arc<OnceCell<Result<Output, TokenError>>>;
 
 #[derive(Default)]
+enum PreviousToken {
+    #[default]
+    Missing,
+    Cached(CachedToken),
+    Refused(BearerToken),
+}
+
+#[derive(Default)]
 struct RefreshState {
-    current: Option<CachedToken>,
+    previous: PreviousToken,
     flight: Option<Flight<BearerToken>>,
+}
+
+impl RefreshState {
+    fn lookup(&mut self, refused: Option<&BearerToken>) -> Option<BearerToken> {
+        if let PreviousToken::Cached(cached) = &self.previous {
+            let freshness = cached.freshness(Instant::now());
+            let usable = match refused {
+                Some(token) => token != &cached.token && freshness != Freshness::Expired,
+                None => freshness == Freshness::Fresh,
+            };
+            if usable {
+                return Some(cached.token.clone());
+            }
+        }
+        if let Some(token) = refused
+            && !matches!(self.previous, PreviousToken::Refused(_))
+        {
+            self.previous = PreviousToken::Refused(token.clone());
+        }
+        None
+    }
+
+    fn complete(
+        &mut self,
+        result: Result<IssuedToken, TokenError>,
+        requested: Instant,
+    ) -> Result<BearerToken, TokenError> {
+        self.flight = None;
+        match result {
+            Ok(issued) => {
+                let token = issued.token.clone();
+                self.previous = PreviousToken::Cached(CachedToken::new(issued, requested));
+                Ok(token)
+            }
+            Err(error) => {
+                let now = Instant::now();
+                if let PreviousToken::Cached(cached) = &mut self.previous
+                    && now < cached.expires_at
+                {
+                    cached.refresh_at = (now + REFRESH_RETRY).min(cached.expires_at);
+                    return Ok(cached.token.clone());
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 /// One cached token shared by every caller, refreshed by one caller at a time
@@ -530,44 +586,35 @@ impl TokenCache {
         fetch: F,
     ) -> Result<BearerToken, TokenError>
     where
-        F: FnOnce() -> Fut,
+        F: Fn() -> Fut,
         Fut: Future<Output = Result<IssuedToken, TokenError>>,
     {
         let flight = {
             let mut state = self.state();
-            if let Some(cached) = &state.current {
-                let freshness = cached.freshness(Instant::now());
-                if refused == Some(&cached.token) || freshness == Freshness::Expired {
-                    state.current = None;
-                } else if freshness == Freshness::Fresh {
-                    return Ok(cached.token.clone());
-                }
+            if let Some(token) = state.lookup(refused) {
+                return Ok(token);
             }
             state.flight.get_or_insert_default().clone()
         };
         flight
             .get_or_init(|| async {
-                let requested = Instant::now();
-                let result = fetch().await;
-                let mut state = self.state();
-                state.flight = None;
-                match result {
-                    Ok(issued) => {
-                        let cached = CachedToken::new(issued, requested);
-                        let token = cached.token.clone();
-                        state.current = Some(cached);
-                        Ok(token)
-                    }
-                    Err(error) => {
-                        let now = Instant::now();
-                        if let Some(cached) = &mut state.current
-                            && now < cached.expires_at
-                        {
-                            cached.refresh_at = (now + REFRESH_RETRY).min(cached.expires_at);
-                            return Ok(cached.token.clone());
+                let mut replacing = matches!(self.state().previous, PreviousToken::Refused(_));
+                loop {
+                    let requested = Instant::now();
+                    let mut result = fetch().await;
+                    let mut state = self.state();
+                    if let (Ok(issued), PreviousToken::Refused(token)) = (&result, &state.previous)
+                        && issued.token == *token
+                    {
+                        if !replacing {
+                            replacing = true;
+                            continue;
                         }
-                        Err(error)
+                        result = Err(TokenError::fatal(
+                            "the token endpoint returned the same token rejected with HTTP 401",
+                        ));
                     }
+                    return state.complete(result, requested);
                 }
             })
             .await
@@ -576,7 +623,7 @@ impl TokenCache {
 
     /// Caches a token fetched outside [`TokenCache::get`] (the metadata probe's)
     fn seed(&self, issued: IssuedToken, requested: Instant) {
-        self.state().current = Some(CachedToken::new(issued, requested));
+        self.state().previous = PreviousToken::Cached(CachedToken::new(issued, requested));
     }
 }
 
@@ -721,8 +768,9 @@ impl GcsTokenProvider {
     }
 
     /// A replacement for `refused`, a token a server just answered `401` to: the token another
-    /// caller already fetched in its place, else a new one. `None` for a static token, which
-    /// cannot be replaced
+    /// caller already fetched in its place, else a new one. If a refresh already in progress
+    /// returns the refused token, callers share one replacement attempt. `None` for a static
+    /// token, which cannot be replaced
     pub async fn force_refresh(
         &self,
         refused: &BearerToken,
@@ -815,10 +863,32 @@ async fn post_form(
 /// Reads a token endpoint's reply: the token on `200`, else an error carrying the status and
 /// a recognized OAuth error code, never text from the response
 async fn read_token_reply(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     context: &str,
 ) -> Result<IssuedToken, TokenError> {
     let status = response.status();
+    let body = read_token_body(response, context).await;
+    if status == StatusCode::OK {
+        return parse_token(&body?)
+            .map_err(|reason| TokenError::fatal(format!("{context}: {reason}")));
+    }
+    let mut message = format!("{context} returned {status}");
+    if let Ok(body) = body
+        && let Some(detail) = oauth_error(&body)
+    {
+        message.push_str(&format!(" ({detail})"));
+    }
+    Err(if is_retryable_status(status) {
+        TokenError::transient(message)
+    } else {
+        TokenError::fatal(message)
+    })
+}
+
+async fn read_token_body(
+    mut response: reqwest::Response,
+    context: &str,
+) -> Result<Vec<u8>, TokenError> {
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
@@ -839,18 +909,7 @@ async fn read_token_reply(
             }
         }
     }
-    if status != StatusCode::OK {
-        let mut message = format!("{context} returned {status}");
-        if let Some(detail) = oauth_error(&body) {
-            message.push_str(&format!(" ({detail})"));
-        }
-        return Err(if is_retryable_status(status) {
-            TokenError::transient(message)
-        } else {
-            TokenError::fatal(message)
-        });
-    }
-    parse_token(&body).map_err(|reason| TokenError::fatal(format!("{context}: {reason}")))
+    Ok(body)
 }
 
 /// Parses a `200` token reply; the reasons never quote the body
@@ -906,22 +965,36 @@ fn oauth_error(body: &[u8]) -> Option<&'static str> {
 
 /// The metadata server's default service account, looked for on first use: its tokens when it
 /// answers, unsigned requests when nothing does. Cloning is cheap and clones share the outcome
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MetadataProbe {
     inner: Arc<ProbeState>,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for MetadataProbe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MetadataProbe")
+            .field("server", &self.inner.server)
+            .finish_non_exhaustive()
+    }
+}
+
 struct ProbeState {
     server: MetadataServer,
+    refreshing: OnceCell<Arc<Refreshing>>,
     outcome: Mutex<ProbeOutcome>,
 }
 
-#[derive(Debug)]
 enum ProbeOutcome {
     Unchecked,
-    Checking(Flight<Option<GcsTokenProvider>>),
-    UnsignedUntil(Instant),
+    Checking {
+        flight: Flight<Option<GcsTokenProvider>>,
+        delay: Duration,
+    },
+    Unsigned {
+        retry_at: Instant,
+        next_delay: Duration,
+    },
     Found(GcsTokenProvider),
 }
 
@@ -931,6 +1004,7 @@ impl MetadataProbe {
         Self {
             inner: Arc::new(ProbeState {
                 server,
+                refreshing: OnceCell::new(),
                 outcome: Mutex::new(ProbeOutcome::Unchecked),
             }),
         }
@@ -938,8 +1012,9 @@ impl MetadataProbe {
 
     /// The metadata server's token provider, `None` when no metadata server answered within
     /// two seconds or it has no service account. Concurrent callers share one probe. After
-    /// an unsigned result the next call at least ten seconds later probes again. A server
-    /// error is returned to the callers and the next call probes again immediately
+    /// an unsigned result the next check waits ten seconds. The delay doubles with each
+    /// miss up to five minutes. A server error is returned to the callers and the next
+    /// call probes again immediately
     pub async fn provider(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
         let outcome = || {
             self.inner
@@ -947,25 +1022,32 @@ impl MetadataProbe {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        let flight = {
+        let (flight, delay) = {
             let mut state = outcome();
-            match &*state {
+            let (flight, delay) = match &*state {
                 ProbeOutcome::Found(provider) => return Ok(Some(provider.clone())),
-                ProbeOutcome::UnsignedUntil(until) if Instant::now() < *until => return Ok(None),
-                ProbeOutcome::Checking(flight) => flight.clone(),
-                ProbeOutcome::Unchecked | ProbeOutcome::UnsignedUntil(_) => {
-                    let flight = Flight::default();
-                    *state = ProbeOutcome::Checking(flight.clone());
-                    flight
+                ProbeOutcome::Unsigned { retry_at, .. } if Instant::now() < *retry_at => {
+                    return Ok(None);
                 }
-            }
+                ProbeOutcome::Checking { flight, delay } => (flight.clone(), *delay),
+                ProbeOutcome::Unchecked => (Flight::default(), METADATA_PROBE_RETRY),
+                ProbeOutcome::Unsigned { next_delay, .. } => (Flight::default(), *next_delay),
+            };
+            *state = ProbeOutcome::Checking {
+                flight: flight.clone(),
+                delay,
+            };
+            (flight, delay)
         };
         flight
             .get_or_init(|| async {
                 let result = self.probe().await;
                 *outcome() = match &result {
                     Ok(Some(provider)) => ProbeOutcome::Found(provider.clone()),
-                    Ok(None) => ProbeOutcome::UnsignedUntil(Instant::now() + METADATA_PROBE_RETRY),
+                    Ok(None) => ProbeOutcome::Unsigned {
+                        retry_at: Instant::now() + delay,
+                        next_delay: (delay * 2).min(MAX_METADATA_PROBE_RETRY),
+                    },
                     Err(_) => ProbeOutcome::Unchecked,
                 };
                 result
@@ -976,14 +1058,21 @@ impl MetadataProbe {
 
     async fn probe(&self) -> Result<Option<GcsTokenProvider>, TokenError> {
         let server = &self.inner.server;
-        let refreshing = Refreshing::new(TokenSource::Metadata(server.clone()))
-            .map_err(|err| TokenError::fatal(err.to_string()))?;
+        let refreshing = self
+            .inner
+            .refreshing
+            .get_or_try_init(|| async {
+                Refreshing::new(TokenSource::Metadata(server.clone()))
+                    .map(Arc::new)
+                    .map_err(|err| TokenError::fatal(err.to_string()))
+            })
+            .await?;
         let requested = Instant::now();
         match metadata_token(&refreshing.http, server, METADATA_PROBE_TIMEOUT).await {
             MetadataReply::Token(issued) => {
                 refreshing.cache.seed(issued, requested);
                 Ok(Some(GcsTokenProvider {
-                    inner: ProviderKind::Refreshing(Arc::new(refreshing)),
+                    inner: ProviderKind::Refreshing(refreshing.clone()),
                 }))
             }
             MetadataReply::Absent(_) | MetadataReply::NoServiceAccount => Ok(None),
@@ -1504,7 +1593,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(cache.state().current.is_none());
         assert_eq!(
             cache
                 .get(None, || counting_fetch(&calls, lifetime, false))
@@ -1513,6 +1601,64 @@ mod tests {
                 .expose(),
             "t4"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_during_refresh_discards_a_reissued_token() {
+        let cache = TokenCache::default();
+        let calls = AtomicUsize::new(0);
+        let lifetime = Duration::from_secs(60);
+        let first = token("t1");
+        cache.seed(
+            IssuedToken {
+                token: first.clone(),
+                lifetime,
+            },
+            Instant::now(),
+        );
+        tokio::time::advance(lifetime / 2).await;
+        let fetch = || counting_fetch(&calls, lifetime, false);
+        let (proactive, forced, other) = tokio::join!(biased;
+            cache.get(None, fetch),
+            cache.get(Some(&first), fetch),
+            cache.get(Some(&first), fetch),
+        );
+        for result in [proactive, forced, other] {
+            assert_eq!(result.unwrap().expose(), "t2");
+        }
+        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_repeats_the_refused_token_fails_once() {
+        let cache = TokenCache::default();
+        let calls = AtomicUsize::new(0);
+        let fetch = || counting_fetch(&calls, Duration::from_secs(60), false);
+        let error = cache.get(Some(&token("t1")), fetch).await.unwrap_err();
+        assert!(error.to_string().contains("401"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get(None, fetch).await.unwrap().expose(), "t2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_refusal_uses_a_still_valid_replacement() {
+        let cache = TokenCache::default();
+        let calls = AtomicUsize::new(0);
+        let lifetime = Duration::from_secs(60);
+        let replacement = cache
+            .get(None, || counting_fetch(&calls, lifetime, false))
+            .await
+            .unwrap();
+        tokio::time::advance(lifetime - Duration::from_millis(75)).await;
+        let result = cache
+            .get(Some(&token("old")), || {
+                counting_fetch(&calls, lifetime, true)
+            })
+            .await;
+        assert_eq!(result.unwrap(), replacement);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1666,5 +1812,9 @@ mod tests {
         assert_eq!(server.token_url().host_str(), Some("10.0.0.1"));
         assert_eq!(server.token_url().port(), Some(8080));
         assert!(MetadataServer::new("http://h/sub").is_err());
+        for invalid in ["http://:short-secret@host", "https://host/#short-secret"] {
+            let error = MetadataServer::new(invalid).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("short-secret"));
+        }
     }
 }

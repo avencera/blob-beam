@@ -276,6 +276,36 @@ async fn a_refused_grant_fails_at_once_without_echoing_secrets() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_error_status_survives_an_oversized_or_truncated_body() {
+    let gcp = gcp().await;
+    gcp.set(|state| state.token_failures = vec![(503, "x".repeat(65537))]);
+    let error = user(&gcp, REFRESH_TOKEN).token().await.unwrap_err();
+    assert!(
+        error.is_transient() && error.to_string().contains("503"),
+        "{error}"
+    );
+
+    let server = TestServer::start().await;
+    server.state.lock().unwrap().custom = Some(Arc::new(|_| {
+        Some(
+            Reply::new(403, "short")
+                .header("Content-Length", "100")
+                .header("Metadata-Flavor", "Google"),
+        )
+    }));
+    let metadata = MetadataServer::new(&server.url("/")).unwrap();
+    let error = GcsTokenProvider::metadata(metadata)
+        .unwrap()
+        .token()
+        .await
+        .unwrap_err();
+    assert!(
+        !error.is_transient() && error.to_string().contains("403"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_endpoint_outage_is_retried() {
     let gcp = gcp().await;
     let server = TestServer::start().await;
@@ -434,6 +464,20 @@ async fn the_metadata_server_is_asked_once_on_first_use() {
         ObjectReply::Found(_)
     ));
     assert_eq!(gcp.requests_to(METADATA_PATH).len(), 2);
+}
+
+#[tokio::test]
+async fn repeated_metadata_failures_space_out_probes_for_public_downloads() {
+    let gcp = gcp().await;
+    gcp.set(|state| state.disconnect_metadata = true);
+    let probe = MetadataProbe::new(MetadataServer::new(&gcp.base()).unwrap());
+    for _ in 0..30 {
+        assert!(probe.provider().await.unwrap().is_none());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+    }
+    assert_eq!(gcp.requests_to(METADATA_PATH).len(), 5);
 }
 
 #[tokio::test]

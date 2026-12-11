@@ -49,7 +49,9 @@ or parsed. Neither falls back to unsigned requests.
 Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
 Google files. The first `gs://` request that needs a token checks the metadata server.
 If nothing answers within 2 s, or the VM has no service account, requests go unsigned.
-The next request after 10 s checks again. Set `NO_GCE_CHECK=true` to skip these checks.
+The next request after 10 s checks again. The delay doubles after each miss, up to 5 minutes.
+Set `NO_GCE_CHECK=true` to skip these checks. For `GCE_METADATA_HOST`, use a host and optional
+port without credentials, a query or a fragment.
 
 Service accounts ask for the `devstorage.read_write` scope. A token is shared by every request
 and refreshed once, 5 minutes before it expires, so long transfers never run on an expired
