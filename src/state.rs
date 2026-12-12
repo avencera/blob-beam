@@ -350,9 +350,11 @@ fn create_unique_tmp(path: &Path, how: AtomicWrite) -> io::Result<(PathBuf, File
 }
 
 fn tmp_path(path: &Path, pid: u32, seq: u64) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".tmp.{pid}.{seq}"));
-    PathBuf::from(name)
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    parent.join(format!(".blob-beam.{pid}.{seq}.tmp"))
 }
 
 #[cfg(test)]
@@ -515,5 +517,12 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("receipt.json")]);
+
+        // temp names stay bounded even for destinations at the 255-byte filename limit
+        let max_name = format!("{}.blob-beam.state.json", "a".repeat(234));
+        assert_eq!(max_name.len(), 255);
+        let long_path = dir.path().join(&max_name);
+        write_atomic(&long_path, payload, AtomicWrite::Replace).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), payload);
     }
 }
