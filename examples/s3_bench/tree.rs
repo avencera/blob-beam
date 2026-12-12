@@ -1,5 +1,5 @@
 //! The input tree: a deterministic, incompressible copy of a measured release's file mix,
-//! written in parallel, with every object's BLAKE3 and CRC-64/NVME computed from the bytes as
+//! written in parallel, with every object's BLAKE3, CRC32C and CRC-64/NVME computed from the bytes as
 //! they are written (no read-back)
 //!
 //! Sizes come from a real release's ~155 GiB tree as staged on 2026-12-01 (9,213 files,
@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use blake3::hazmat::{ChainingValue, HasherExt, Mode, left_subtree_len, merge_subtrees_non_root};
-use blob_beam::checksum::Crc64Nvme;
+use blob_beam::checksum::{Crc32c, Crc64Nvme};
 use blob_beam::types::ByteSize;
+use blob_beam::types::SafeRelPath;
 use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,8 @@ pub enum FileSet {
     /// The release's 16 files over 64 MiB (split, large and medium) and none of its small
     /// files, at any `--scale`
     Large,
+    /// Fixed file for the single-stream and staged-shard comparison
+    Probe,
 }
 
 impl FileSet {
@@ -119,6 +122,7 @@ impl FileSet {
         match self {
             Self::All => true,
             Self::Large => file.large,
+            Self::Probe => file.path == "large/02.bin",
         }
     }
 }
@@ -132,6 +136,9 @@ pub struct ExpectedFile {
     pub size: u64,
     /// The whole file's CRC-64/NVME, base64 as S3 reports it
     pub crc64nvme: String,
+    /// Stored bytes, absent only from older S3 manifests
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32c: Option<Crc32c>,
     /// One of the release's files over 64 MiB, whatever its size at this `--scale`
     pub large: bool,
 }
@@ -149,6 +156,9 @@ pub struct ExpectedObject {
     pub blake3: String,
     /// The object's CRC-64/NVME, base64 as S3 reports it
     pub crc64nvme: String,
+    /// Stored bytes, absent only from older S3 manifests
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32c: Option<Crc32c>,
     /// `x-amz-meta-whole-blake3`, on split parts
     pub whole_blake3: Option<String>,
     /// `x-amz-meta-whole-parts`, on split parts
@@ -174,7 +184,70 @@ impl Manifest {
     /// Reads a manifest
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read(path).wrap_err_with(|| format!("reading {}", path.display()))?;
-        serde_json::from_slice(&text).wrap_err_with(|| format!("parsing {}", path.display()))
+        let manifest: Self = serde_json::from_slice(&text)
+            .wrap_err_with(|| format!("parsing {}", path.display()))?;
+        manifest.check_layout()?;
+        Ok(manifest)
+    }
+
+    fn check_layout(&self) -> Result<()> {
+        ensure!(
+            self.split_bytes > 0 && !self.files.is_empty(),
+            "empty manifest or split size"
+        );
+        let mut objects: BTreeMap<_, _> = self.objects.iter().map(|o| (&o.key, o)).collect();
+        ensure!(
+            objects.len() == self.objects.len(),
+            "duplicate manifest key"
+        );
+        let mut bytes = 0u64;
+        for file in &self.files {
+            file.path.parse::<SafeRelPath>()?;
+            bytes = bytes
+                .checked_add(file.size)
+                .ok_or_else(|| eyre::eyre!("manifest size overflow"))?;
+            ensure!(
+                file.size.div_ceil(self.split_bytes) <= MAX_SPLIT_OBJECTS,
+                "too many parts"
+            );
+            let parts = objects_of(&file.path, file.size, self.split_bytes);
+            let count = (parts.len() > 1).then_some(parts.len() as u64);
+            let mut whole = None;
+            let mut crc = file.crc32c.map(|_| Crc32c::of(&[]));
+            for (key, _, size) in parts {
+                let o = objects
+                    .remove(&key)
+                    .ok_or_else(|| eyre::eyre!("missing or repeated {key}"))?;
+                ensure!(
+                    o.file == file.path
+                        && o.size == size
+                        && o.whole_parts == count
+                        && o.whole_blake3.is_some() == count.is_some()
+                        && o.crc32c.is_some() == file.crc32c.is_some(),
+                    "inconsistent manifest entry for {key}"
+                );
+                if let Some(hash) = &o.whole_blake3 {
+                    ensure!(
+                        whole.get_or_insert(hash) == &hash,
+                        "inconsistent whole BLAKE3"
+                    );
+                }
+                crc = crc.zip(o.crc32c).map(|(a, b)| a.combine(b, size));
+            }
+            ensure!(crc == file.crc32c, "inconsistent file CRC32C");
+        }
+        ensure!(
+            objects.is_empty() && bytes == self.total_bytes,
+            "inconsistent manifest totals"
+        );
+        Ok(())
+    }
+
+    /// Binds independent checks to the same input manifest
+    pub fn fingerprint(&self) -> Result<String> {
+        Ok(blake3::hash(&serde_json::to_vec(self)?)
+            .to_hex()
+            .to_string())
     }
 
     /// The files in `set`, by path
@@ -205,6 +278,42 @@ impl Manifest {
         }
         Ok(objects)
     }
+}
+
+/// Measure both hashes on private, prefilled buffers without storage I/O
+pub fn hash_rate() -> Result<serde_json::Value> {
+    use std::hint::black_box;
+    let threads = std::thread::available_parallelism()?.get();
+    let buffers: Vec<_> = (0..threads)
+        .map(|i| {
+            let mut data = vec![0u8; 16 << 20];
+            fill(&mut data, i as u64);
+            data
+        })
+        .collect();
+    let mut rates = BTreeMap::new();
+    for algorithm in ["crc32c", "blake3", "both"] {
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for data in &buffers {
+                scope.spawn(move || {
+                    for _ in 0..128 {
+                        if algorithm != "blake3" {
+                            black_box(Crc32c::of(black_box(data)));
+                        }
+                        if algorithm != "crc32c" {
+                            black_box(blake3::hash(black_box(data)));
+                        }
+                    }
+                });
+            }
+        });
+        rates.insert(
+            algorithm,
+            threads as f64 * 2.0 / start.elapsed().as_secs_f64(),
+        );
+    }
+    Ok(serde_json::json!({"threads":threads,"gib_per_sec":rates}))
 }
 
 /// One file to write
@@ -292,7 +401,7 @@ fn release_mix(seed: u64, scale: f64, small_files: usize) -> Vec<FileSpec> {
 pub const MAX_SPLIT_OBJECTS: u64 = 9_999;
 
 /// The objects one file stages as in the staged layout: `(key, offset, len)`
-fn objects_of(rel: &str, size: u64, split: u64) -> Vec<(String, u64, u64)> {
+pub(crate) fn objects_of(rel: &str, size: u64, split: u64) -> Vec<(String, u64, u64)> {
     if size <= split {
         return vec![(rel.to_string(), 0, size)];
     }
@@ -315,6 +424,7 @@ struct BlockHash {
     file: [u8; 32],
     object: [u8; 32],
     crc: Crc64Nvme,
+    castagnoli: Crc32c,
 }
 
 /// The hash of one block in a hashed input of `total` bytes: the root hash when the block is
@@ -530,15 +640,18 @@ pub fn generate(args: &GenArgs) -> Result<Manifest> {
                 file: spec.rel.clone(),
                 size: len,
                 blake3: hex(&object),
-                crc64nvme: crc.to_base64(),
+                crc64nvme: crc.0.to_base64(),
+                crc32c: Some(crc.1),
                 whole_blake3: split_part.then(|| hex(&whole)),
                 whole_parts: split_part.then_some(count),
             });
         }
+        let (nvme, castagnoli) = crc_of(&hashes, spec.size, block);
         files.push(ExpectedFile {
             path: spec.rel.clone(),
             size: spec.size,
-            crc64nvme: crc_of(&hashes, spec.size, block).to_base64(),
+            crc64nvme: nvme.to_base64(),
+            crc32c: Some(castagnoli),
             large: spec.large,
         });
     }
@@ -629,13 +742,17 @@ pub fn link(args: &LinkArgs) -> Result<LinkReport> {
 }
 
 /// The CRC of `len` bytes made of `blocks` in order, each `block` bytes but the last
-fn crc_of(blocks: &[BlockHash], len: u64, block: u64) -> Crc64Nvme {
-    blocks
-        .iter()
-        .enumerate()
-        .map(|(index, hash)| (hash.crc, (len - index as u64 * block).min(block)))
-        .reduce(|(acc, _), (crc, len)| (acc.combine(crc, len), len))
-        .map_or_else(|| Crc64Nvme::of(&[]), |(crc, _)| crc)
+fn crc_of(blocks: &[BlockHash], len: u64, block: u64) -> (Crc64Nvme, Crc32c) {
+    blocks.iter().enumerate().fold(
+        (Crc64Nvme::of(&[]), Crc32c::of(&[])),
+        |(nvme, crc), (index, hash)| {
+            let size = (len - index as u64 * block).min(block);
+            (
+                nvme.combine(hash.crc, size),
+                crc.combine(hash.castagnoli, size),
+            )
+        },
+    )
 }
 
 /// Generates, writes and hashes one block of a file
@@ -677,12 +794,28 @@ fn write_block(
         file: file_hash,
         object: object_hash,
         crc: Crc64Nvme::of(bytes),
+        castagnoli: Crc32c::of(bytes),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_release_layout() {
+        let specs = release_mix(1, 1.0, SMALL_FILES);
+        let large: Vec<_> = specs.iter().filter(|f| f.large).collect();
+        assert_eq!((specs.len(), large.len()), (9213, 16));
+        assert_eq!(large.iter().map(|f| f.size).sum::<u64>(), 165_403_177_371);
+        assert_eq!(
+            specs
+                .iter()
+                .map(|f| objects_of(&f.rel, f.size, 24 << 30).len())
+                .sum::<usize>(),
+            9217
+        );
+    }
 
     fn read_range(path: &Path, offset: u64, len: u64) -> Vec<u8> {
         let mut buf = vec![0u8; len as usize];
@@ -749,6 +882,7 @@ mod tests {
             let whole = blake3::hash(&bytes).to_hex().to_string();
             let expected = files[file.as_str()];
             assert_eq!(expected.size, bytes.len() as u64);
+            assert_eq!(expected.crc32c, Some(Crc32c::of(&bytes)));
             assert_eq!(expected.crc64nvme, Crc64Nvme::of(&bytes).to_base64());
             assert!(objects.iter().all(|object| object.file == *file));
             if objects.len() > 1 {
@@ -758,6 +892,7 @@ mod tests {
                     assert_eq!(object.key, format!("{file}.part-{index:04}"));
                     let part = read_range(&path, offset, object.size);
                     assert_eq!(object.blake3, blake3::hash(&part).to_hex().to_string());
+                    assert_eq!(object.crc32c, Some(Crc32c::of(&part)));
                     assert_eq!(object.crc64nvme, Crc64Nvme::of(&part).to_base64());
                     assert_eq!(object.whole_blake3.as_deref(), Some(whole.as_str()));
                     assert_eq!(object.whole_parts, Some(objects.len() as u64));
@@ -777,5 +912,8 @@ mod tests {
         // same seed, same bytes; the tree's bytes depend on nothing but the seed and names
         let again = generate(&gen_args("b")).unwrap();
         assert_eq!(again, manifest);
+        let mut damaged = again;
+        damaged.objects.remove(0);
+        assert!(damaged.check_layout().is_err());
     }
 }

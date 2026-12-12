@@ -830,3 +830,59 @@ fn bench_options(file_concurrency: usize) -> BulkOptions {
         force: false,
     }
 }
+
+#[path = "../examples/s3_bench/evidence.rs"]
+pub mod evidence;
+
+#[test]
+fn gcs_download_excludes_incomplete_or_mixed_payloads() {
+    use blob_beam::gcs::{GcsRoute, GcsRouteCounters, GcsRoutes, GcsTransportMode};
+    use evidence::{Evidence, Flow};
+    let routes = GcsRoutes {
+        last_route: Some(GcsRoute::GrpcTls),
+        grpc_tls: GcsRouteCounters {
+            read_rpcs: 2,
+            read_bytes: 8192,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sample = |r, total| {
+        Evidence::capture(
+            GcsTransportMode::GrpcTls,
+            Flow::Download,
+            r,
+            "f".repeat(64),
+            total,
+            8192,
+        )
+    };
+    let result = sample(routes, 8192).unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap()["route"], "GrpcTls");
+    assert!(!result.has_retransmits());
+    assert!(sample(routes, 8193).is_err());
+    assert!(
+        sample(
+            GcsRoutes {
+                http: GcsRouteCounters {
+                    read_rpcs: 1,
+                    ..Default::default()
+                },
+                ..routes
+            },
+            8192
+        )
+        .is_err()
+    );
+    assert!(
+        sample(
+            GcsRoutes {
+                last_route: Some(GcsRoute::Http),
+                ..routes
+            },
+            8192
+        )
+        .is_err()
+    );
+    assert!(sample(GcsRoutes::default(), 8192).is_err());
+}

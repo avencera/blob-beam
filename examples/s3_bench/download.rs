@@ -24,15 +24,16 @@ use std::time::{Duration, Instant};
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
 use blob_beam::engine::{DownloadOutcome, FetchEvent, Verification, WriteMode};
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
-use blob_beam::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects, plan_sync};
+use blob_beam::sync::{PrefixUrl, SyncFilter, plan_sync};
 use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
 use blob_beam::upload::walk_tree;
-use blob_beam::{FetchConfig, Fetcher, Transport, TransportConfig};
+use blob_beam::{FetchConfig, Fetcher};
 use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::Serialize;
 
-use crate::remote::S3Args;
+use crate::evidence::{Evidence, Flow};
+use crate::remote::{Remote, RemoteArgs, fingerprint, generations};
 use crate::tree::{ExpectedObject, FileSet, Manifest};
 
 /// How a run fetches the prefix
@@ -54,7 +55,7 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub manifest: PathBuf,
     #[command(flatten)]
-    pub s3: S3Args,
+    pub remote: RemoteArgs,
     /// The files to fetch
     #[arg(long, value_enum, default_value_t = FileSet::All)]
     pub files: FileSet,
@@ -158,6 +159,9 @@ type Sample = (u64, u64);
 /// What one run did
 #[derive(Debug, Serialize)]
 pub struct DownloadResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gcs: Option<Evidence>,
+    dest: String,
     label: String,
     tool: &'static str,
     version: &'static str,
@@ -254,36 +258,63 @@ async fn plan(
     shape: Shape,
     manifest: &Manifest,
     fetcher: &Fetcher,
-    args: &S3Args,
-) -> Result<BulkPlan> {
-    let resolver = args.resolver()?;
-    let bucket: BucketName = args.bucket.parse()?;
-    let prefix = args.prefix()?;
+    remote: &Remote,
+) -> Result<(BulkPlan, Option<String>)> {
+    let resolver = &remote.resolver;
+    let target = &remote.prefix;
+    let filter = SyncFilter::default();
+    let PrefixUrl::S3(url) = target else {
+        let PrefixUrl::Gcs(url) = target else {
+            unreachable!()
+        };
+        let (files, digest) = match shape {
+            Shape::Get(files, digest) | Shape::Stage(files, digest) => (files, digest),
+            Shape::Sync => (FileSet::All, Digest::None),
+        };
+        let expected = manifest.objects_in(files)?;
+        let listed = remote.list(fetcher).await?;
+        let versions = generations(&listed, target.prefix(), &expected)?;
+        let mut plan = plan_sync(resolver, target, listed, &filter)?;
+        let hashes: BTreeMap<_, _> = expected.iter().map(|o| (&*o.key, &o.blake3)).collect();
+        for file in &mut plan.files {
+            file.verification = verification(hashes[file.rel_path.as_str()], digest)?;
+        }
+        if matches!(shape, Shape::Stage(..)) {
+            plan.joins = joins_of(&expected, digest)?;
+        }
+        return Ok((
+            plan,
+            Some(fingerprint(
+                url.bucket().as_str(),
+                target.prefix(),
+                &versions,
+            )?),
+        ));
+    };
     let from_manifest = |files: FileSet, digest: Digest| -> Result<(BulkPlan, Vec<_>)> {
         let objects = manifest.objects_in(files)?;
         let plan = BulkPlan {
             files: objects
                 .iter()
-                .map(|object| bulk_file(&resolver, &bucket, prefix.as_str(), object, digest))
+                .map(|object| bulk_file(resolver, &url.bucket, target.prefix(), object, digest))
                 .collect::<Result<_>>()?,
             joins: Vec::new(),
         };
         Ok((plan, objects))
     };
-    match shape {
-        Shape::Get(files, digest) => Ok(from_manifest(files, digest)?.0),
+    let plan = match shape {
+        Shape::Get(files, digest) => from_manifest(files, digest)?.0,
         Shape::Stage(files, digest) => {
             let (mut plan, objects) = from_manifest(files, digest)?;
             plan.joins = joins_of(&objects, digest)?;
-            Ok(plan)
+            plan
         }
         Shape::Sync => {
-            let target = PrefixUrl::S3(S3PrefixUrl { bucket, prefix });
-            let filter = SyncFilter::default();
-            let listed = list_objects(fetcher, &resolver, &target, &filter).await?;
-            plan_sync(&resolver, &target, listed, &filter)
+            let listed = remote.list(fetcher).await?;
+            plan_sync(resolver, target, listed, &filter)?
         }
-    }
+    };
+    Ok((plan, None))
 }
 
 /// Fails unless `dir` is missing or an empty directory, so every run writes every file anew
@@ -347,11 +378,8 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
             eprintln!("download: {event}");
         })
     };
-    let transport = Transport::new(TransportConfig {
-        connections,
-        ..TransportConfig::default()
-    })?;
-    let fetcher = Fetcher::with_transport(transport, config, events);
+    let remote = args.remote.connect(connections.get()).await?;
+    let fetcher = Fetcher::with_transport(remote.transport.clone(), config, events);
 
     let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
@@ -382,11 +410,11 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
             samples
         })
     };
-    let outcome: Result<(BulkPlanSize, BulkReport)> = async {
-        let plan = plan(shape, &manifest, &fetcher, &args.s3).await?;
+    let outcome: Result<(BulkPlanSize, BulkReport, Option<String>)> = async {
+        let (plan, generations) = plan(shape, &manifest, &fetcher, &remote).await?;
         let size = BulkPlanSize::of(&plan)?;
         let report = run_bulk(&fetcher, plan, &args.dest, options).await?;
-        Ok((size, report))
+        Ok((size, report, generations))
     }
     .await;
     let wall_secs = started.elapsed().as_secs_f64();
@@ -398,7 +426,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         .into_iter()
         .filter(|sample| sample.0 <= end_ms)
         .collect();
-    let (size, report) = outcome?;
+    let (size, report, generations) = outcome?;
     // the last bytes land between the last tick and the end
     timeline.push((end_ms, fetcher.bytes_received()));
     // a file joined in place reports once, counting its parts as its sources
@@ -421,7 +449,21 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         Shape::Sync => (Mode::Sync, FileSet::All),
         Shape::Stage(files, _) => (Mode::Stage, files),
     };
+    let gcs = generations
+        .map(|versions| {
+            Evidence::capture(
+                remote.transport.config().gcs_transport,
+                Flow::Download,
+                remote.transport.gcs_routes(),
+                versions,
+                size.bytes,
+                fetcher.bytes_received(),
+            )
+        })
+        .transpose()?;
     let result = DownloadResult {
+        gcs,
+        dest: args.dest.display().to_string(),
         label: args.label.clone(),
         tool: "blob-beam",
         version: env!("CARGO_PKG_VERSION"),
@@ -429,7 +471,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         files,
         blake3: args.blake3,
         settings,
-        prefix: args.s3.prefix.clone(),
+        prefix: args.remote.prefix.clone(),
         objects: size.objects,
         joined: report.joined.iter().filter(|(_, built)| *built).count(),
         total_bytes: size.bytes,
@@ -521,6 +563,8 @@ pub struct CheckArgs {
 /// What `check-download` found
 #[derive(Debug, Default, Serialize)]
 pub struct CheckReport {
+    /// Digest of the input manifest
+    pub manifest_hash: String,
     /// The directory checked
     pub dir: String,
     /// The files checked
@@ -607,6 +651,7 @@ pub fn check(args: &CheckArgs) -> Result<CheckReport> {
         })
         .collect::<Result<_>>()?;
     let mut report = CheckReport {
+        manifest_hash: manifest.fingerprint()?,
         dir: args.dir.display().to_string(),
         files: Some(args.files),
         layout: Some(args.layout),
@@ -662,6 +707,12 @@ pub fn check(args: &CheckArgs) -> Result<CheckReport> {
 /// `keys` arguments
 #[derive(Args, Debug)]
 pub struct KeysArgs {
+    /// Materialize these keys from the original tree for a recursive copy
+    #[arg(long, requires = "out")]
+    pub materialize_from: Option<PathBuf>,
+    /// Fresh directory for the staged files
+    #[arg(long, requires = "materialize_from")]
+    pub out: Option<PathBuf>,
     /// The manifest `gen` wrote
     #[arg(long)]
     pub manifest: PathBuf,
@@ -689,6 +740,35 @@ pub fn keys(args: &KeysArgs) -> Result<String> {
             bail!("{} is not a plain key", object.key);
         }
     }
+    if let (Some(root), Some(out)) = (&args.materialize_from, &args.out) {
+        use std::fs::File;
+        use std::io::{Read, Seek, SeekFrom};
+        fresh_dir(out)?;
+        for (path, file) in manifest.files_in(args.files) {
+            let source = root.join(path);
+            ensure!(
+                source.metadata()?.len() == file.size,
+                "size changed for {path}"
+            );
+            for (key, offset, size) in
+                crate::tree::objects_of(path, file.size, manifest.split_bytes)
+            {
+                let dest = out.join(key);
+                std::fs::create_dir_all(dest.parent().expect("staged directory"))?;
+                if size == file.size {
+                    std::fs::hard_link(&source, dest)?;
+                } else {
+                    let mut input = File::open(&source)?;
+                    input.seek(SeekFrom::Start(offset))?;
+                    let mut output = File::create_new(dest)?;
+                    ensure!(
+                        std::io::copy(&mut input.take(size), &mut output)? == size,
+                        "short stage read"
+                    );
+                }
+            }
+        }
+    }
     Ok(objects
         .iter()
         .map(|object| format!("{}\n", object.key))
@@ -708,6 +788,7 @@ mod tests {
                 size,
                 blake3: blake3.to_string(),
                 crc64nvme: String::new(),
+                crc32c: None,
                 whole_blake3: whole.map(|(hash, _)| hash.to_string()),
                 whole_parts: whole.map(|(_, parts)| parts),
             }
@@ -716,6 +797,7 @@ mod tests {
             path: path.to_string(),
             size,
             crc64nvme: String::new(),
+            crc32c: None,
             large,
         };
         Manifest {
@@ -821,7 +903,8 @@ mod tests {
     fn sync_takes_no_digest_or_subset() {
         let args = |mode, files, blake3| DownloadArgs {
             manifest: PathBuf::new(),
-            s3: S3Args {
+            remote: RemoteArgs {
+                gcs_transport: None,
                 bucket: "b".to_string(),
                 region: "us-east-1".to_string(),
                 endpoint: None,

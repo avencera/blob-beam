@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::evidence::{Evidence, Flow, Rate};
+use crate::netsample::Direction;
 use clap::Args;
 use eyre::{Result, WrapErr, bail, ensure};
 use serde::de::DeserializeOwned;
@@ -141,8 +143,14 @@ pub const STREAMS_SATURATED: f64 = 0.90;
 /// `steady` arguments: `--upload`, `--download` with `--net`, or `--net` alone
 #[derive(Args, Debug)]
 pub struct SteadyArgs {
+    /// Complete GCS listing check for this sample
+    #[arg(long, requires = "net")]
+    pub verify: Option<PathBuf>,
+    /// Full BLAKE3 check for this GCS download
+    #[arg(long, requires = "verify")]
+    pub check_download: Option<PathBuf>,
     /// An `upload` result: its own counters give the bytes and the streams
-    #[arg(long, conflicts_with_all = ["download", "net"])]
+    #[arg(long, conflicts_with = "download")]
     pub upload: Option<PathBuf>,
     /// A `download` result: its fetcher's counter gives the bytes, `--net` the streams
     #[arg(long, requires = "net")]
@@ -171,7 +179,7 @@ impl<'a> Input<'a> {
                 args.download.as_deref(),
                 args.net.as_deref(),
             ) {
-                (Some(upload), None, None) => Self::Upload(upload),
+                (Some(upload), None, _) => Self::Upload(upload),
                 (None, Some(download), Some(net)) => Self::Download { download, net },
                 (None, None, Some(net)) => Self::Net(net),
                 _ => bail!("give --upload, --download with --net, or --net alone"),
@@ -188,6 +196,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 /// The fields of an `upload` result the steady phase needs
 #[derive(Debug, Deserialize)]
 struct UploadTimeline {
+    gcs: Option<Evidence>,
     label: String,
     settings: Connections,
     total_bytes: u64,
@@ -197,6 +206,7 @@ struct UploadTimeline {
 /// The fields of a `download` result the steady phase needs
 #[derive(Debug, Deserialize)]
 struct DownloadTimeline {
+    gcs: Option<Evidence>,
     label: String,
     settings: Connections,
     total_bytes: u64,
@@ -251,6 +261,11 @@ pub enum Counter {
 /// the crossing times are interpolated between samples
 #[derive(Debug, Serialize)]
 pub struct Steady {
+    /// Verified end-to-end rate including process startup and download sync
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub useful: Option<Rate>,
+    /// Active data requests or observed TCP connections
+    pub activity_unit: &'static str,
     /// The run
     pub label: String,
     /// Its connection budget, when it has one
@@ -346,6 +361,11 @@ fn steady(run: &Run<'_>, nic_gbps: f64) -> Result<Steady> {
     let nic_saturated = nic_fraction >= NIC_SATURATED;
     let streams_saturated = streams_fraction_p10.is_some_and(|f| f >= STREAMS_SATURATED);
     Ok(Steady {
+        useful: None,
+        activity_unit: match run.streams_from {
+            Counter::Netsample => "tcp-connections",
+            _ => "data-requests",
+        },
         label: label.to_string(),
         connections: run.connections,
         nic_gbps,
@@ -364,12 +384,201 @@ fn steady(run: &Run<'_>, nic_gbps: f64) -> Result<Steady> {
     })
 }
 
+#[derive(Deserialize)]
+struct Listing {
+    ok: bool,
+    generations: String,
+    manifest_hash: String,
+    bucket: String,
+    prefix: String,
+    files: String,
+    expected: usize,
+    listed: usize,
+    crc_ok: usize,
+    expected_bytes: u64,
+    listed_bytes: u64,
+    missing: usize,
+    extra: usize,
+    size_mismatches: usize,
+    problems: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Disk {
+    ok: bool,
+    manifest_hash: String,
+    files: String,
+    layout: String,
+    dir: PathBuf,
+    blake3: String,
+    expected: usize,
+    found: usize,
+    hashed: usize,
+    blake3_ok: usize,
+    found_bytes: u64,
+    expected_bytes: u64,
+    hashed_bytes: u64,
+    missing: usize,
+    extra: usize,
+    size_mismatches: usize,
+    problems: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Process {
+    label: String,
+    direction: Direction,
+    exit_code: i32,
+    wall_secs: f64,
+    sync_dir: Option<PathBuf>,
+    command: Vec<String>,
+    bytes: u64,
+    timeline: Vec<(u64, usize, usize, u64)>,
+}
+
+#[derive(Deserialize)]
+struct Transfer {
+    label: String,
+    prefix: String,
+    objects: usize,
+    total_bytes: u64,
+    gcs: Evidence,
+    dest: Option<PathBuf>,
+    mode: Option<String>,
+    wall_secs: f64,
+}
+
+fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
+    let listing: Listing = read_json(path)?;
+    let net: Process = read_json(
+        args.net
+            .as_deref()
+            .ok_or_else(|| eyre::eyre!("missing process timer"))?,
+    )?;
+    let count = listing.expected;
+    let bytes = listing.expected_bytes;
+    ensure!(
+        listing.ok
+            && count > 0
+            && count == listing.listed
+            && count == listing.crc_ok
+            && bytes == listing.listed_bytes
+            && listing.missing == 0
+            && listing.extra == 0
+            && listing.size_mismatches == 0
+            && listing.problems.is_empty(),
+        "incomplete GCS verification"
+    );
+    listing.generations.parse::<blake3::Hash>()?;
+    listing.manifest_hash.parse::<blake3::Hash>()?;
+    ensure!(
+        net.exit_code == 0
+            && net.bytes > 0
+            && net
+                .timeline
+                .iter()
+                .try_fold(0u64, |sum, s| sum.checked_add(s.3))
+                == Some(net.bytes)
+            && net
+                .timeline
+                .iter()
+                .all(|s| s.2 <= s.1 && (s.3 == 0) == (s.2 == 0))
+            && net.timeline.windows(2).all(|w| w[0].0 <= w[1].0),
+        "invalid process or TCP counters"
+    );
+    let mut layout = "objects";
+    match Input::of(args)? {
+        Input::Upload(result)
+        | Input::Download {
+            download: result, ..
+        } => {
+            let transfer: Transfer = read_json(result)?;
+            let flow = if args.upload.is_some() {
+                Flow::Upload
+            } else {
+                Flow::Download
+            };
+            transfer.gcs.check(flow, bytes)?;
+            ensure!(
+                transfer.gcs.generations == listing.generations
+                    && transfer.prefix == listing.prefix
+                    && transfer.label == net.label
+                    && transfer.objects == count
+                    && transfer.total_bytes == bytes
+                    && transfer.wall_secs > 0.0
+                    && transfer.wall_secs <= net.wall_secs
+                    && (flow == Flow::Upload) == (net.direction == Direction::Send)
+                    && transfer.dest == net.sync_dir,
+                "transfer and verification disagree"
+            );
+            if transfer.mode.as_deref() == Some("stage") {
+                layout = "files";
+            }
+        }
+        Input::Net(_) => {
+            let uri = format!("gs://{}/{}", listing.bucket, listing.prefix);
+            ensure!(
+                net.command
+                    .iter()
+                    .any(|s| Path::new(s).file_name().is_some_and(|v| v == "gcloud"))
+                    && net.command.windows(2).any(|w| w == ["storage", "cp"])
+                    && net
+                        .command
+                        .iter()
+                        .any(|s| s.trim_end_matches('/') == uri.trim_end_matches('/')),
+                "expected the verified gcloud copy"
+            );
+        }
+    }
+    match (net.direction, &args.check_download, &net.sync_dir) {
+        (Direction::Send, None, None) => {}
+        (Direction::Receive, Some(path), Some(dir)) => {
+            let disk: Disk = read_json(path)?;
+            ensure!(
+                disk.ok
+                    && disk.manifest_hash == listing.manifest_hash
+                    && disk.files == listing.files
+                    && disk.layout == layout
+                    && disk.dir == *dir
+                    && disk.blake3 == "all"
+                    && disk.expected > 0
+                    && disk.found == disk.expected
+                    && disk.hashed == disk.expected
+                    && disk.blake3_ok == disk.expected
+                    && disk.found_bytes == bytes
+                    && disk.expected_bytes == bytes
+                    && disk.hashed_bytes == bytes
+                    && (layout == "files" || count == disk.expected)
+                    && disk.missing == 0
+                    && disk.extra == 0
+                    && disk.size_mismatches == 0
+                    && disk.problems.is_empty(),
+                "incomplete download verification"
+            );
+        }
+        _ => bail!("GCS downloads require a synced directory and full BLAKE3 check"),
+    }
+    Rate::measured(bytes, net.wall_secs, args.nic_gbps)
+}
+
 /// Reads a run's results and returns its steady phase
 pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
-    match Input::of(args)? {
+    let useful = args
+        .verify
+        .as_deref()
+        .map(|p| verified_rate(args, p))
+        .transpose()?;
+    let mut phase = match Input::of(args)? {
         Input::Upload(path) => {
             let run: UploadTimeline = read_json(path)?;
+            ensure!(
+                run.gcs.is_some() == useful.is_some(),
+                "GCS requires --verify and --net"
+            );
             let bytes: Vec<(u64, u64)> = run.timeline.iter().map(|s| (s.0, s.3)).collect();
+            if run.gcs.is_some() {
+                complete(&bytes, run.total_bytes)?;
+            }
             let streams: Vec<(u64, usize)> =
                 run.timeline.iter().map(|s| (s.0, s.1 + s.2)).collect();
             steady(
@@ -387,6 +596,17 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
         }
         Input::Download { download, net } => {
             let run: DownloadTimeline = read_json(download)?;
+            ensure!(
+                run.gcs.is_some() == useful.is_some(),
+                "GCS requires --verify and --net"
+            );
+            if let Some(gcs) = &run.gcs {
+                ensure!(
+                    !gcs.has_retransmits(),
+                    "cannot infer unique progress from repeated range bytes"
+                );
+                complete(&run.timeline, run.total_bytes)?;
+            }
             let net: NetTimeline = read_json(net)?;
             ensure!(
                 net.label == run.label,
@@ -399,7 +619,7 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
             steady(
                 &Run {
                     label: &run.label,
-                    connections: Some(run.settings.connections),
+                    connections: run.gcs.is_none().then_some(run.settings.connections),
                     total_bytes: run.total_bytes,
                     bytes: &run.timeline,
                     streams: &net.streams(),
@@ -428,7 +648,20 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
                 args.nic_gbps,
             )
         }
-    }
+    }?;
+    phase.useful = useful;
+    Ok(phase)
+}
+
+fn complete(bytes: &[(u64, u64)], total: u64) -> Result<()> {
+    ensure!(
+        bytes.last().is_some_and(|s| s.1 == total)
+            && bytes
+                .windows(2)
+                .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1),
+        "partial or decreasing timeline"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -511,6 +744,57 @@ mod tests {
     }
 
     #[test]
+    fn gcs_sample_needs_a_successful_transfer_and_complete_verification() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let net = dir.path().join("net");
+        let listing = dir.path().join("listing");
+        let disk = dir.path().join("disk");
+        let write = |path: &Path, value: &serde_json::Value| {
+            std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap()
+        };
+        let hash = "a".repeat(64);
+        let mut verified = json!({"expected":1,"listed":1,"crc_ok":1,"expected_bytes":1000,"listed_bytes":1000,"ok":true,"generations":hash,"manifest_hash":hash,"files":"large","prefix":"sample/","bucket":"test-data","missing":0,"extra":0,"size_mismatches":0,"problems":[]});
+        let mut check = json!({"expected":1,"found":1,"hashed":1,"blake3_ok":1,"expected_bytes":1000,"found_bytes":1000,"hashed_bytes":1000,"ok":true,"manifest_hash":hash,"files":"large","layout":"objects","dir":"out","blake3":"all","missing":0,"extra":0,"size_mismatches":0,"problems":[]});
+        let mut timer = json!({"label":"copy","direction":"receive","exit_code":0,"sync_dir":"out","command":["gcloud","storage","cp","--recursive","gs://test-data/sample","out"],"bytes":1000,"wall_secs":1.0,"timeline":[[100,1,1,100],[500,1,1,400],[1000,1,1,500]]});
+        write(&net, &timer);
+        write(&listing, &verified);
+        write(&disk, &check);
+        let args = SteadyArgs {
+            upload: None,
+            download: None,
+            net: Some(net.clone()),
+            verify: Some(listing.clone()),
+            check_download: Some(disk.clone()),
+            nic_gbps: 50.0,
+        };
+        let rate = steady_of(&args).unwrap().useful.unwrap();
+        assert_eq!(rate.gib_per_sec, 1000.0 / 1073741824.0);
+        for (key, value) in [
+            ("ok", json!(false)),
+            ("crc_ok", json!(0)),
+            ("listed_bytes", json!(999)),
+        ] {
+            let old = verified[key].take();
+            verified[key] = value;
+            write(&listing, &verified);
+            assert!(steady_of(&args).is_err());
+            verified[key] = old;
+        }
+        write(&listing, &verified);
+        check["blake3_ok"] = json!(0);
+        write(&disk, &check);
+        assert!(steady_of(&args).is_err());
+        check["blake3_ok"] = json!(1);
+        write(&disk, &check);
+        timer["exit_code"] = json!(1);
+        write(&net, &timer);
+        assert!(steady_of(&args).is_err());
+        assert!(complete(&[(1, 10), (2, 9), (3, 100)], 100).is_err());
+        assert!(complete(&[(1, 10), (2, 99)], 100).is_err());
+    }
+
+    #[test]
     fn a_tools_steady_phase_comes_from_netsample_alone() {
         let work = tempfile::tempdir().unwrap();
         let net = work.path().join("net.json");
@@ -523,6 +807,8 @@ mod tests {
         let json = serde_json::json!({ "label": "dl-s5cmd", "timeline": timeline });
         std::fs::write(&net, serde_json::to_vec(&json).unwrap()).unwrap();
         let args = SteadyArgs {
+            verify: None,
+            check_download: None,
             upload: None,
             download: None,
             net: Some(net),
