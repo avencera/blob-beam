@@ -6,43 +6,62 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Added
 
-- Cloud Storage uses HTTP in `auto` mode, including on Compute Engine.
-  Use `--gcs-transport grpc` to select DirectPath with TLS fallback.
-- Parallel Cloud Storage uploads over gRPC TLS and DirectPath. Eligible
-  buckets support up to 32 temporary objects and one guarded compose.
-  Set the target size with `--gcs-shard-size` or `UploadConfig::gcs_shard_size`.
-- `--gcs-transport grpc-direct` selects DirectPath. The spelling
-  `grpc-directpath` still works.
-
-- Google application default credentials for `gs://` downloads, in pure Rust: a static token
-  (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
-  files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
-  `application_default_credentials.json`), then the GCE/GKE metadata server on first use.
-  If the first check gets no answer within 2 s, requests go unsigned. Checks resume after 10 s
-  and get less frequent if the server stays unavailable. A missing or unsupported credentials
-  file named by the user is an error.
-  `get` and `manifest` print where the credentials came from unless `-q` is given.
-- `gcs_auth::GcsTokenProvider`: concurrent requests share a cached token. The next request
-  triggers refresh within 5 minutes of expiry, or after half the token's lifetime if it lasts
-  less than 10 minutes. After a `401`, a read or write retries once with a different token
-  if one is available. A read can also retry unsigned if the metadata server confirms the
-  service account is gone.
+- Generation-pinned, CRC32C-verified Google Cloud Storage (`gs://`) downloads (`get`, `manifest`)
+  with generation-checked resume, unsigned fallback when no credentials are present, and native
+  `gs://` prefix support in `sync`.
+- Native Google Cloud Storage uploads (`put`, `put -`, `put-tree`) with CRC32C verification,
+  optional BLAKE3 reporting, conditional writes (`--if-absent`, `--if-generation-match`),
+  `--skip-existing checksum` using full-object CRC32C without requiring MD5, XML multipart
+  uploads, guarded compose, durable upload journals, and `uploads list`/`abort`.
+- Pure-Rust Google Application Default Credentials (`gcs_auth::GcsTokenProvider` and `GcsAuth`):
+  static bearer tokens (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and
+  `authorized_user` JSON files (`GOOGLE_APPLICATION_CREDENTIALS`, gcloud's
+  `application_default_credentials.json`), and the GCE/GKE metadata server with shared cached
+  tokens, proactive refresh, and one-shot `401` retry. `get` and `manifest` print where the
+  credentials came from unless `-q` is given.
+- Default-on `gcs-grpc` feature (disabled cleanly with `default-features = false`) adding
+  pure-Rust `google.storage.v2` gRPC transfers over TLS, pure-Rust ALTS (`ALTSRP_GCM_AES128_REKEY`)
+  with DirectPath (`google-c2p` ADS, RLS, and weighted locality routing), and parallel gRPC
+  staged-shard uploads (up to 32 shards published atomically via guarded compose, configured with
+  `--gcs-shard-size` or `UploadConfig::gcs_shard_size`).
+- `--gcs-transport` (`TransportConfig::gcs_transport: GcsTransportMode`): `auto` uses HTTP
+  (including on Compute Engine, based on 50 Gbps and 100 Gbps benchmarks in
+  `bench/RESULTS-GCS.md`); `grpc`, `grpc-tls`, `grpc-direct` (`grpc-directpath`), `grpc-bidi`,
+  and `http` select a transport explicitly.
 
 ### Changed
 
-- Include `gcs_shard_size` in `UploadConfig` literals and handle
-  `UploadMethod::Sharded` in exhaustive matches. XML upload administration
-  requires HTTP. Explicit gRPC modes return `gcs::HttpOnlyAdministration`.
-
-- `SourceResolver::gcs_token` is now `SourceResolver::gcs_auth: GcsAuth`, and `Auth::Bearer`
-  holds a `gcs_auth::BearerAuth`. `BearerToken::new` is now `BearerToken::parse`, which refuses
-  a token that cannot be an `Authorization` header value.
-- `--no-sign-request` also sends `gs://` requests unsigned.
-- Breaking: `WriteResponse` has a new `token_error` field. Set it to `None` in struct literals
-  without a token replacement error. The original `401` remains available, and `into_error()`
-  now preserves a temporary token failure for the retry policy.
+- Breaking: `UploadJob`, `WriterJob`, and `GrowingJob` now take `target: UploadTarget`
+  (`UploadTarget::s3(target, overwrite)` or `UploadTarget::gcs(target, policy)`) instead of
+  separate S3 target and overwrite fields.
+- Breaking: `Uploader::head` takes `ObjectTarget` and returns `ObjectReply<ObjectInfo>`
+  (`ObjectInfo::S3` or `ObjectInfo::Gcs`); `Uploader::delete_object` takes
+  `impl Into<DeleteTarget>` (existing `&S3ObjectTarget` callers continue to convert).
+  `Uploader::list_objects` is now generic over `B: ListBucket` and returns `Vec<B::Entry>`.
+- Breaking: `UploadOutcome` adds `GcsUploaded { receipt, confirmed_by }` and
+  `GcsSkipped { receipt }`; `UploadMethod` adds `Resumable`, `Sharded`, and `Composed`.
+- Breaking: `UploadConfig` adds `gcs_shard_size` and `gcs_sidecars` (use
+  `..UploadConfig::new(state_dir)` or populate the new fields); `TransportConfig` adds
+  `gcs_transport` (use `..TransportConfig::default()` or set it).
+- Breaking: `Provider` adds `Provider::Gcs`; `S3ObjectTarget::provider` is now `S3Provider`,
+  which also owns `detect` and `conditional_writes`.
+- Breaking: `PreparedUpload::checksum()`, `GrowingUpload::checksum()`, and
+  `UploadReport::checksum` now use `UploadChecksum` instead of `ChecksumMode`.
+- Breaking: `RemoteObject` is now opaque with `url()`, `auth()`, and `coding()` accessors and a
+  `RemoteObject::http(..)` constructor.
+- Breaking: `sync::list_objects` takes `&PrefixUrl` instead of `&S3PrefixUrl`, and
+  `sync::ListedObject` is now an enum (`Key` / `Listed`).
+- Breaking: `state::SourceRecord`'s `validator` field is now `version: SourceVersion<GcsRecord>`
+  (existing on-disk state files remain readable via serde alias).
+- Breaking: `SourceResolver::gcs_token` is now `SourceResolver::gcs_auth: GcsAuth`,
+  `Auth::Bearer` holds `gcs_auth::BearerAuth`, `BearerToken::new` is now `BearerToken::parse`,
+  and `WriteResponse` adds `token_error: Option<gcs_auth::TokenError>`.
+- `--no-sign-request` also sends `gs://` requests unsigned. XML multipart `uploads list`/`abort`
+  requires HTTP and returns `gcs::HttpOnlyAdministration` under explicit gRPC modes.
 
 ## [0.5.0] - 2026-12-07
 
@@ -285,7 +304,8 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/avencera/blob-beam/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/avencera/blob-beam/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/avencera/blob-beam/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/avencera/blob-beam/compare/v0.3.0...v0.4.0
