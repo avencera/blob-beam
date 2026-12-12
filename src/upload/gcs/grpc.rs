@@ -7,17 +7,17 @@ use eyre::{Result, ensure, eyre};
 
 use super::stream::{Initiation, PushStep};
 use super::{
-    Confirmation, ContentHeader, Crc32c, GcsBucketTarget, GcsObjectTarget, GcsWritePolicy,
-    ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader, WRITE_MARKER_NAME,
-    WritePrecondition, check_size,
+    Confirmation, ContentHeader, Crc32c, Deferred, GcsBucketTarget, GcsObjectTarget,
+    GcsWritePolicy, ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader,
+    WRITE_MARKER_NAME, WritePrecondition, check_size,
 };
-use crate::gcs::GcsSnapshot;
 use crate::gcs::grpc::Client;
 use crate::gcs::grpc::wire::storage::{
     ComposeObjectRequest, Object, ObjectChecksums, ObjectPreconditions, SourceObject,
     WriteObjectSpec,
 };
 use crate::gcs::grpc::write::{Error, Progress, QueryError, Window, Write};
+use crate::gcs::{GcsKey, GcsSnapshot};
 use crate::retry::{AttemptError, GaveUp, retry};
 use crate::source::Auth;
 use crate::transport::{ActiveGuard, RequestSlot};
@@ -250,7 +250,8 @@ impl Publication {
                 }
                 Err(Error::Refused(reason)) => {
                     if !ambiguous && failures >= self.uploader.config().retry.max_retries {
-                        return Err(eyre!("{reason} (GCS write retry limit reached)"));
+                        return Err(eyre!(reason)
+                            .wrap_err(Deferred::Retry("GCS write retry limit reached")));
                     }
                 }
                 Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
@@ -278,14 +279,15 @@ impl Publication {
         if let Some(crc) = window.finish {
             return self.settle(window.end(), crc).await.map(PushStep::Done);
         }
-        Err(eyre!("GCS write checkpoint could not be confirmed"))
+        Err(Deferred::Retry("GCS write checkpoint could not be confirmed").into())
     }
 }
 
 impl Uploader {
     /// Checks bucket settings for temporary STANDARD objects over gRPC
     ///
-    /// This does not test the caller's object permissions
+    /// Returns false for a missing or unreadable bucket. This does not test the caller's
+    /// object permissions
     ///
     /// Requires the `gcs-grpc` feature
     pub async fn gcs_staging_compatible(&self, bucket: &GcsBucketTarget) -> Result<bool> {
@@ -296,7 +298,7 @@ impl Uploader {
             .map_err(|e| e.into_report(1))?
             .grpc
             .ok_or_else(|| eyre!("select a GCS gRPC transport"))?;
-        let b = retry(
+        let Some(b) = retry(
             &self.config().retry,
             |_| {},
             |_| async {
@@ -308,7 +310,10 @@ impl Uploader {
                 grpc.bucket(bucket.bucket()).await
             },
         )
-        .await?;
+        .await?
+        else {
+            return Ok(false);
+        };
         Ok(b.storage_class == "STANDARD"
             && !b.default_event_based_hold
             && b.encryption.is_none()
@@ -347,26 +352,68 @@ impl Uploader {
             self,
             &UploadTarget::gcs(target.clone(), GcsWritePolicy::Write(condition)),
         )?;
-        let publication = Publication::new(self.clone(), plan, metadata, None, None, None).await?;
-        let client = publication
+        let mut publication =
+            Publication::new(self.clone(), plan, metadata, None, None, None).await?;
+        let sources = sources
+            .iter()
+            .map(|source| {
+                ensure!(
+                    &source.identity().bucket == bucket,
+                    "GCS compose requires a single bucket"
+                );
+                Ok((
+                    source.identity().object.clone(),
+                    super::GcsReceipt::new(
+                        source.generation(),
+                        source.stored_size(),
+                        source.crc32c(),
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        publication.compose_sources(Sources::Listed(&sources)).await
+    }
+}
+
+pub(super) enum Sources<'a> {
+    Listed(&'a [(GcsKey, super::GcsReceipt)]),
+    Staged(&'a super::journal::ShardRecord),
+}
+
+impl Publication {
+    pub(super) async fn settle_compose(&self, size: u64, crc: Crc32c) -> UploadOutcome {
+        self.settle(size, crc)
+            .await
+            .unwrap_or_else(|_| UploadOutcome::Unknown {
+                reason: "GCS compose readback did not match the expected size and CRC32C".into(),
+            })
+    }
+
+    pub(super) async fn compose_sources(&mut self, input: Sources<'_>) -> Result<UploadOutcome> {
+        let client = self
             .endpoint
             .grpc
             .as_ref()
             .ok_or_else(|| eyre!("select a GCS gRPC transport"))?;
+        let bucket = &self.plan.target.identity().bucket;
+        let owned;
+        let (sources, delete_sources) = match input {
+            Sources::Listed(entries) => (entries, false),
+            Sources::Staged(record) => {
+                owned = record.sources(&self.plan.bucket())?;
+                (owned.as_slice(), true)
+            }
+        };
         let mut size = 0;
         let mut crc = Crc32c::default();
         let mut source_objects = Vec::new();
-        for source in sources {
-            ensure!(
-                &source.identity().bucket == bucket,
-                "GCS compose requires a single bucket"
-            );
-            size += source.stored_size();
+        for (name, source) in sources {
+            size += source.size();
             check_size(size)?;
-            crc = crc.combine(source.crc32c(), source.stored_size());
+            crc = crc.combine(source.crc32c(), source.size());
             let generation = source.generation().get() as i64;
             source_objects.push(SourceObject {
-                name: source.identity().object.to_string(),
+                name: name.to_string(),
                 generation,
                 object_preconditions: Some(ObjectPreconditions {
                     if_generation_match: Some(generation),
@@ -374,33 +421,41 @@ impl Uploader {
             });
         }
         let req = ComposeObjectRequest {
-            destination: Some(publication.grpc_object()),
+            destination: Some(self.grpc_object()),
             source_objects,
-            if_generation_match: condition.wire().map(|g| g as i64),
+            if_generation_match: self.plan.condition().wire().map(|g| g as i64),
             object_checksums: Some(ObjectChecksums {
                 crc32c: Some(crc.value()),
             }),
-            delete_source_objects: Some(false),
+            delete_source_objects: Some(delete_sources),
         };
-        let retry = &self.config().retry;
+        let retry = &self.uploader.config().retry;
         let mut failures = 0;
         loop {
             let result = {
-                let _slot = self.transport().request_permit().await?;
+                let _slot = self.uploader.transport().request_permit().await?;
+                if self.is_stopped() {
+                    return Err(Deferred::Interrupted.into());
+                }
                 client.compose(bucket, req.clone()).await
             };
             match result {
-                Ok(obj) => return publication.grpc_receipt(obj, size, crc),
+                Ok(obj) => match self.grpc_receipt(obj, size, crc) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(e) if !delete_sources => return Err(e),
+                    Err(_) => return Ok(self.settle_compose(size, crc).await),
+                },
                 Err(Error::Refused(reason)) => {
-                    ensure!(
-                        failures < retry.max_retries,
-                        "{reason} (GCS compose retry limit reached)"
-                    );
+                    if failures >= retry.max_retries {
+                        return Err(eyre!(reason)
+                            .wrap_err(Deferred::Retry("GCS compose retry limit reached")));
+                    }
                     failures += 1;
+                    self.retries += 1;
                     tokio::time::sleep(retry.delay(failures, None)).await;
                 }
                 Err(Error::Attempt(AttemptError::Transient { .. })) => {
-                    return publication.settle(size, crc).await;
+                    return Ok(self.settle_compose(size, crc).await);
                 }
                 Err(Error::QueryRefused(e) | Error::Attempt(AttemptError::Fatal(e))) => {
                     return Err(e);
@@ -411,14 +466,13 @@ impl Uploader {
                 Err(Error::Conflict {
                     definite_destination: false,
                 }) => {
-                    for s in sources {
-                        let src = GcsBucketTarget::new(bucket.clone(), target.auth().clone())
-                            .object(s.identity().object.clone());
-                        super::head(self, &src, Some(s.generation()))
+                    for (name, s) in sources {
+                        let src = self.plan.bucket().object(name.clone());
+                        super::head(&self.uploader, &src, Some(s.generation()))
                             .await?
                             .into_found()?
                             .receipt()?
-                            .verify(s.stored_size(), s.crc32c())?;
+                            .verify(s.size(), s.crc32c())?;
                     }
                     return Ok(UploadOutcome::Conflict);
                 }

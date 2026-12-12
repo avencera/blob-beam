@@ -315,14 +315,14 @@ struct Hashes {
     digest: Option<Box<blake3::Hasher>>,
     whole: Option<Whole>,
 }
-struct Whole {
+pub(super) struct Whole {
     tree: PartTree,
     offset: u64,
     current: blake3::Hasher,
-    hashes: Vec<(u64, PartHash)>,
+    pub(super) hashes: Vec<(u64, PartHash)>,
 }
 impl Whole {
-    fn new(tree: PartTree, offset: u64) -> Self {
+    pub(super) fn new(tree: PartTree, offset: u64) -> Self {
         Self {
             current: tree.part_hasher(offset / tree.part_size()),
             tree,
@@ -330,7 +330,7 @@ impl Whole {
             hashes: Vec::new(),
         }
     }
-    fn append(&mut self, mut data: &[u8], last: bool) {
+    pub(super) fn append(&mut self, mut data: &[u8], last: bool) {
         let size = self.tree.part_size();
         loop {
             let index = self.offset / size;
@@ -738,7 +738,7 @@ pub(super) async fn compare_multipart(
     init: &SessionInit,
     publish: &mut Publication,
     file: &ActiveFile,
-    layout: super::PartPlan,
+    window: u64,
     receipt: super::GcsReceipt,
 ) -> Result<Option<SessionOutput>> {
     let report =
@@ -753,12 +753,14 @@ pub(super) async fn compare_multipart(
         };
         crc
     } else {
-        for n in layout.numbers() {
+        let len = file.source().len();
+        while hashes.len < len {
             ensure!(!publish.is_stopped(), "GCS comparison stopped");
-            let (offset, len) = layout.range(n);
-            let bytes = read(publish, file, offset, len).await?;
+            let offset = hashes.len;
+            let size = window.min(len - offset);
+            let bytes = read(publish, file, offset, size).await?;
             hashes = tokio::task::spawn_blocking(move || {
-                hashes.update(&bytes, n.get() == layout.count());
+                hashes.update(&bytes, offset + size == len);
                 hashes
             })
             .await?;
@@ -776,7 +778,7 @@ pub(super) async fn compare_multipart(
     let report = publish.report(
         UploadOutcome::GcsSkipped { receipt },
         init.prepared.method,
-        layout.len(),
+        file.source().len(),
         digest,
         Origin::File(file),
     )?;

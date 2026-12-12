@@ -13,8 +13,9 @@ use super::pool::{Lane, PAYLOAD};
 use super::wire::status::{BidiWriteObjectRedirectedError, ErrorInfo};
 use super::wire::storage::{
     BidiWriteObjectRequest, Bucket, ChecksummedData, ComposeObjectRequest, DeleteObjectRequest,
-    FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest, UploadId,
-    WriteObjectSpec, WriteResponse, WriteStatus,
+    FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest,
+    TestIamPermissionsRequest, TestIamPermissionsResponse, UploadId, WriteObjectSpec,
+    WriteResponse, WriteStatus,
 };
 use super::{Client, Replay, RpcError, bucket_name, detail, failure, params, path, request};
 use crate::checksum::Crc32c;
@@ -139,6 +140,17 @@ impl Window {
     }
 }
 
+// match the HTTP policy probe for a missing or unreadable bucket
+fn policy_reply<T>(reply: Result<T, RpcError>) -> Result<Option<T>, AttemptError> {
+    match reply {
+        Ok(value) => Ok(Some(value)),
+        Err(RpcError::Status(s)) if matches!(s.code(), Code::PermissionDenied | Code::NotFound) => {
+            Ok(None)
+        }
+        Err(e) => Err(e.attempt()),
+    }
+}
+
 impl Client {
     pub(crate) async fn begin(
         &self,
@@ -176,14 +188,14 @@ impl Client {
         &self,
         id: &GcsObject,
         generation: Generation,
+        guard: Option<Generation>,
     ) -> Result<(), AttemptError> {
         let generation = generation.get() as i64;
         let req = DeleteObjectRequest {
             bucket: bucket_name(&id.bucket),
             object: id.object.to_string(),
             generation,
-            // select the revision even if another generation is now live
-            if_generation_match: None,
+            if_generation_match: guard.map(|g| g.get() as i64),
         };
         match self
             .unary(&id.bucket, "DeleteObject", Replay::Rejected, req)
@@ -195,18 +207,43 @@ impl Client {
         }
     }
 
-    pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {
+    pub(crate) async fn permits(
+        &self,
+        bucket: &GcsBucketName,
+        required: &[&str],
+    ) -> Result<bool, AttemptError> {
+        let request = TestIamPermissionsRequest {
+            resource: bucket_name(bucket),
+            permissions: required.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let reply: Option<TestIamPermissionsResponse> = policy_reply(
+            self.unary(bucket, "TestIamPermissions", Replay::Read, request)
+                .await,
+        )?;
+        Ok(reply.is_some_and(|reply| {
+            required
+                .iter()
+                .all(|name| reply.permissions.iter().any(|p| p == name))
+        }))
+    }
+
+    pub(crate) async fn bucket(
+        &self,
+        bucket: &GcsBucketName,
+    ) -> Result<Option<Bucket>, AttemptError> {
         let name = bucket_name(bucket);
-        let r: Bucket = self
-            .unary(
+        let r: Option<Bucket> = policy_reply(
+            self.unary(
                 bucket,
                 "GetBucket",
                 Replay::Read,
                 GetBucketRequest { name: name.clone() },
             )
-            .await
-            .map_err(RpcError::attempt)?;
-        if r.name != name || r.storage_class.is_empty() {
+            .await,
+        )?;
+        if r.as_ref()
+            .is_some_and(|b| b.name != name || b.storage_class.is_empty())
+        {
             return Err(AttemptError::fatal(eyre!("invalid GCS bucket metadata")));
         }
         Ok(r)

@@ -37,11 +37,11 @@ impl std::str::FromStr for GcsTransportMode {
         match raw {
             "auto" => Ok(Self::Auto),
             "grpc" => Ok(Self::Grpc),
-            "grpc-directpath" => Ok(Self::GrpcDirectPath),
+            "grpc-direct" | "grpc-directpath" => Ok(Self::GrpcDirectPath),
             "grpc-tls" => Ok(Self::GrpcTls),
             "grpc-bidi" => Ok(Self::GrpcBidi),
             "http" => Ok(Self::Http),
-            _ => eyre::bail!("expected auto, http, grpc, grpc-directpath, grpc-tls or grpc-bidi"),
+            _ => eyre::bail!("expected auto, http, grpc, grpc-direct, grpc-tls or grpc-bidi"),
         }
     }
 }
@@ -59,10 +59,9 @@ impl GcsTransportMode {
     }
 
     pub(crate) fn require_http(self) -> eyre::Result<()> {
-        eyre::ensure!(
-            !self.grpc(),
-            "GCS multipart administration requires --gcs-transport http"
-        );
+        if self.grpc() {
+            return Err(HttpOnlyAdministration.into());
+        }
         Ok(())
     }
 
@@ -75,6 +74,17 @@ impl GcsTransportMode {
         Ok(())
     }
 }
+
+/// XML multipart administration requires an HTTP-capable transport
+#[derive(Debug)]
+pub struct HttpOnlyAdministration;
+
+impl std::fmt::Display for HttpOnlyAdministration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GCS multipart administration requires --gcs-transport http")
+    }
+}
+impl std::error::Error for HttpOnlyAdministration {}
 
 /// An S3 multipart administration request for Cloud Storage
 #[derive(Debug)]

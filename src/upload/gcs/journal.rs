@@ -1,4 +1,4 @@
-//! Durable XML upload intent and generation-specific ownership
+//! Durable XML and gRPC upload intent and generation-specific ownership
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -9,7 +9,10 @@ use std::path::Path;
 use eyre::{Result, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
-use super::{Crc32c, GcsObjectTarget, GcsWritePolicy, Generation, WriteMarker, WritePrecondition};
+use super::{
+    Confirmation, Crc32c, GcsObjectTarget, GcsWritePolicy, Generation, WriteMarker,
+    WritePrecondition,
+};
 use crate::gcs::{GcsBucketName, GcsBucketTarget, GcsKey};
 use crate::s3proto::{ETag, PartNumber, S3Timestamp, UploadId};
 use crate::types::Blake3Hex;
@@ -95,6 +98,14 @@ pub(super) fn job_name(target: &GcsObjectTarget, source: &UploadSource) -> Strin
 
 impl Binding {
     pub(super) fn new(init: &SessionInit, plan: &super::Plan, layout: PartPlan) -> Self {
+        Self::for_layout(init, plan, layout.part_size(), layout.count())
+    }
+    pub(super) fn for_layout(
+        init: &SessionInit,
+        plan: &super::Plan,
+        part_size: u64,
+        count: u16,
+    ) -> Self {
         let job = init.prepared.job();
         let source = &job.source;
         let id = plan.target.identity();
@@ -120,8 +131,8 @@ impl Binding {
             digest: job.digest.clone(),
             report: job.digest.is_report() || init.uploader.config().gcs_sidecars.is_some(),
             file_tree: init.whole_tree.is_some(),
-            part_size: layout.part_size(),
-            count: layout.count(),
+            part_size,
+            count,
         }
     }
     fn name(&self) -> String {
@@ -133,6 +144,24 @@ impl Binding {
             self.offset,
             self.len,
         )
+    }
+    fn check(&self, path: &Path, marker: &WriteMarker) -> Result<()> {
+        let _: GcsBucketName = self.bucket.parse()?;
+        let _: GcsKey = self.key.parse()?;
+        ensure!(
+            path.file_stem().and_then(|s| s.to_str()) == Some(&self.name()),
+            "GCS journal name mismatch"
+        );
+        check_marker(marker)?;
+        super::check_size(self.len)?;
+        ensure!(
+            self.offset
+                .checked_add(self.len)
+                .is_some_and(|end| end <= self.identity.size)
+                && (!self.whole || (self.offset == 0 && self.len == self.identity.size)),
+            "invalid GCS source range"
+        );
+        Ok(())
     }
     fn staged(&self) -> bool {
         matches!(
@@ -280,24 +309,7 @@ impl Record {
     fn parse(bytes: &[u8], path: &Path) -> Result<Self> {
         let r: Self = serde_json::from_slice(bytes).map_err(|_| eyre!("invalid GCS journal"))?;
         let b = &r.binding;
-        let _: GcsBucketName = b.bucket.parse()?;
-        let _: GcsKey = b.key.parse()?;
-        ensure!(
-            path.file_stem().and_then(|s| s.to_str()) == Some(&r.name()),
-            "GCS journal name mismatch"
-        );
-        let uuid = r.marker.as_str().as_bytes();
-        ensure!(
-            uuid[14] == b'4' && matches!(uuid[19], b'8' | b'9' | b'a' | b'b'),
-            "invalid GCS operation marker"
-        );
-        ensure!(
-            b.offset
-                .checked_add(b.len)
-                .is_some_and(|end| end <= b.identity.size)
-                && (!b.whole || (b.offset == 0 && b.len == b.identity.size)),
-            "invalid GCS source range"
-        );
+        b.check(path, &r.marker)?;
         let layout = PartPlan::with_exact_part_size(b.len, b.part_size, Provider::Gcs)?;
         ensure!(
             layout.count() == b.count
@@ -343,6 +355,41 @@ impl Record {
         Ok(r)
     }
     pub(super) fn read(path: &Path) -> Result<Option<Self>> {
+        Saved::read(path)?
+            .map(|r| match r {
+                Saved::Xml(r) => Ok(r),
+                Saved::Shards(_) => Err(eyre!(
+                    "unresolved GCS shard upload, retry with the original settings"
+                )),
+            })
+            .transpose()
+    }
+    pub(super) async fn persist(&mut self, lock: &Journal, phase: Phase) -> Result<()> {
+        self.phase = phase;
+        lock.save(self).await
+    }
+    pub(super) async fn close(&mut self, lock: &Journal, result: Decision) -> Result<()> {
+        self.persist(lock, Phase::Closed(result)).await?;
+        lock.remove()
+    }
+}
+
+fn check_marker(marker: &WriteMarker) -> Result<()> {
+    let uuid = marker.as_str().as_bytes();
+    ensure!(
+        uuid[14] == b'4' && matches!(uuid[19], b'8' | b'9' | b'a' | b'b'),
+        "invalid GCS operation marker"
+    );
+    Ok(())
+}
+
+pub(super) enum Saved {
+    Xml(Record),
+    Shards(ShardRecord),
+}
+
+impl Saved {
+    pub(super) fn read(path: &Path) -> Result<Option<Self>> {
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -351,7 +398,17 @@ impl Record {
             Ok(mut file) => {
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(&mut file, &mut data)?;
-                Self::parse(&data, path).map(Some)
+                #[derive(Deserialize)]
+                struct Header {
+                    format: String,
+                }
+                let header: Header =
+                    serde_json::from_slice(&data).map_err(|_| eyre!("invalid GCS journal"))?;
+                Ok(Some(match header.format.as_str() {
+                    "GcsXmlCrc32cV1" => Self::Xml(Record::parse(&data, path)?),
+                    "GcsShardsCrc32cV1" => Self::Shards(ShardRecord::parse(&data, path)?),
+                    _ => return Err(eyre!("unknown GCS journal format")),
+                }))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -363,7 +420,13 @@ impl Record {
         }
         // only a locked, unstarted plan can be discarded before switching methods
         let lock = Journal::named(dir, name, "GCS multipart upload")?;
-        if Self::read(lock.path())?.is_some_and(|r| r.phase != Phase::Planned) {
+        if !matches!(
+            Self::read(lock.path())?,
+            None | Some(Self::Xml(Record {
+                phase: Phase::Planned,
+                ..
+            }))
+        ) {
             return Ok(true);
         }
         lock.remove()?;
@@ -385,20 +448,246 @@ impl Record {
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with(&prefix) && s.ends_with(".json"))
                 && let Some(r) = Self::read(&path)?
-                && r.binding.bucket == bucket.as_str()
+                && match &r {
+                    Self::Xml(r) => &r.binding,
+                    Self::Shards(r) => &r.binding,
+                }
+                .bucket
+                    == bucket.as_str()
             {
                 records.push(r);
             }
         }
         Ok(records)
     }
-    pub(super) async fn persist(&mut self, lock: &Journal, phase: Phase) -> Result<()> {
-        self.phase = phase;
-        lock.save(self).await
+}
+
+/// Balanced gRPC compose sources with subtree-aligned interior boundaries
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ShardPlan {
+    len: u64,
+    alignment: u64,
+    shards: u8,
+}
+
+impl ShardPlan {
+    pub(super) fn new(len: u64, target: u64, lanes: usize, alignment: u64) -> Self {
+        let shards = len
+            .div_ceil(target)
+            .min(lanes as u64)
+            .min(len.div_ceil(alignment))
+            .clamp(1, 32) as u8;
+        Self {
+            len,
+            alignment,
+            shards,
+        }
     }
-    pub(super) async fn close(&mut self, lock: &Journal, result: Decision) -> Result<()> {
-        self.persist(lock, Phase::Closed(result)).await?;
-        lock.remove()
+    /// Number of independent source objects
+    pub fn count(self) -> u8 {
+        self.shards
+    }
+    /// Zero-based shard range, relative to the uploaded bytes
+    pub fn range(self, index: u8) -> Option<std::ops::Range<u64>> {
+        if index >= self.shards {
+            return None;
+        }
+        let boundary = |i: u8| {
+            let blocks = self.len.div_ceil(self.alignment);
+            ((blocks * u64::from(i) / u64::from(self.shards)) * self.alignment).min(self.len)
+        };
+        Some(boundary(index)..boundary(index + 1))
+    }
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn alignment(self) -> u64 {
+        self.alignment
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum ShardFormat {
+    GcsShardsCrc32cV1,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proof {
+    pub generation: Generation,
+    pub crc: Crc32c,
+    pub object: Vec<PartHash>,
+    pub file: Vec<PartHash>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Shard {
+    pub marker: WriteMarker,
+    pub proof: Option<Proof>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum ShardPhase {
+    Sending,
+    Publishing,
+    Unknown,
+    Cleanup(ShardDecision),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum ShardDecision {
+    Confirmed(Generation, Confirmation),
+    Conflict,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ShardRecord {
+    format: ShardFormat,
+    pub binding: Binding,
+    pub marker: WriteMarker,
+    pub initiated: S3Timestamp,
+    pub phase: ShardPhase,
+    pub shards: Vec<Shard>,
+}
+
+impl ShardRecord {
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn new(binding: Binding) -> Self {
+        Self {
+            format: ShardFormat::GcsShardsCrc32cV1,
+            marker: WriteMarker::new(),
+            initiated: S3Timestamp::now(),
+            phase: ShardPhase::Sending,
+            shards: (0..binding.count)
+                .map(|_| Shard {
+                    marker: WriteMarker::new(),
+                    proof: None,
+                })
+                .collect(),
+            binding,
+        }
+    }
+    pub(super) fn key(&self) -> &str {
+        &self.binding.key
+    }
+    pub(super) fn name(&self) -> String {
+        self.binding.name()
+    }
+    pub(super) fn stage(&self, bucket: &GcsBucketTarget, index: usize) -> Result<GcsObjectTarget> {
+        ensure!(
+            bucket.bucket().as_str() == self.binding.bucket,
+            "wrong GCS shard bucket"
+        );
+        let name = format!(".blob-beam-tmp/{}/{index}", self.marker);
+        ensure!(
+            name != self.key(),
+            "refusing to stage over the GCS destination"
+        );
+        Ok(bucket.object(name.parse()?))
+    }
+    pub(super) fn layout(&self) -> ShardPlan {
+        ShardPlan {
+            len: self.binding.len,
+            alignment: self.binding.part_size,
+            shards: self.binding.count as u8,
+        }
+    }
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn sources(
+        &self,
+        bucket: &GcsBucketTarget,
+    ) -> Result<Vec<(GcsKey, super::GcsReceipt)>> {
+        let layout = self.layout();
+        self.shards
+            .iter()
+            .enumerate()
+            .map(|(i, shard)| {
+                let proof = shard
+                    .proof
+                    .as_ref()
+                    .ok_or_else(|| eyre!("incomplete GCS shards"))?;
+                let range = layout
+                    .range(i as u8)
+                    .ok_or_else(|| eyre!("invalid GCS shard index"))?;
+                Ok((
+                    self.stage(bucket, i)?.identity().object.clone(),
+                    super::GcsReceipt::new(proof.generation, range.end - range.start, proof.crc)?,
+                ))
+            })
+            .collect()
+    }
+    fn parse(data: &[u8], path: &Path) -> Result<Self> {
+        let r: Self =
+            serde_json::from_slice(data).map_err(|_| eyre!("invalid GCS shard journal"))?;
+        let b = &r.binding;
+        b.check(path, &r.marker)?;
+        ensure!(
+            (1..=32).contains(&b.count)
+                && r.shards.len() == usize::from(b.count)
+                && b.part_size.is_power_of_two()
+                && (super::CHUNK..=1 << 33).contains(&b.part_size)
+                && b.len.div_ceil(b.part_size) >= u64::from(b.count)
+                && (!b.file_tree || b.offset.is_multiple_of(b.part_size)),
+            "invalid GCS shard layout"
+        );
+        let mut markers = std::collections::HashSet::from([&r.marker]);
+        for (i, shard) in r.shards.iter().enumerate() {
+            check_marker(&shard.marker)?;
+            ensure!(markers.insert(&shard.marker), "duplicate GCS shard owner");
+            let range = r.layout().range(i as u8).expect("validated shard index");
+            if let Some(p) = &shard.proof {
+                let count = (range.end - range.start).div_ceil(b.part_size) as usize;
+                ensure!(
+                    p.object.len() == if b.report { count } else { 0 }
+                        && p.file.len() == if b.file_tree { count } else { 0 },
+                    "invalid GCS shard hashes"
+                );
+            } else {
+                ensure!(
+                    matches!(
+                        r.phase,
+                        ShardPhase::Sending | ShardPhase::Cleanup(ShardDecision::Failed)
+                    ),
+                    "incomplete GCS publication"
+                );
+            }
+        }
+        Ok(r)
+    }
+    pub(super) async fn cleanup(
+        &self,
+        uploader: &super::Uploader,
+        bucket: &GcsBucketTarget,
+    ) -> Result<()> {
+        let mut error = None;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let result = async {
+                let target = self.stage(bucket, i)?;
+                let pin = shard.proof.as_ref().map(|p| p.generation);
+                let info = match super::head(uploader, &target, pin).await? {
+                    super::ObjectReply::Missing(_) => return Ok(()),
+                    reply => reply.into_found()?,
+                };
+                ensure!(
+                    info.metadata
+                        .get(super::WRITE_MARKER_NAME)
+                        .map(String::as_str)
+                        == Some(shard.marker.as_str()),
+                    "GCS shard owner changed"
+                );
+                if let Some(proof) = &shard.proof {
+                    let range = self.layout().range(i as u8).expect("validated shard index");
+                    info.receipt()?.verify(range.end - range.start, proof.crc)?;
+                }
+                super::delete_generation(uploader, &target, info.generation, true).await
+            }
+            .await;
+            if let Err(e) = result {
+                error.get_or_insert(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 }
 
@@ -407,6 +696,96 @@ mod tests {
     use super::*;
     use crate::gcs_auth::GcsAuth;
     use crate::upload::{MAX_PART_SIZE, MIN_PART_SIZE};
+
+    #[test]
+    fn balanced_shards_cover_each_byte_once() {
+        let target = 256 << 20;
+        let grid = super::super::CHUNK;
+        for count in 1..=32 {
+            for len in [(count - 1) * target + 1, count * target - 1, count * target] {
+                let plan = ShardPlan::new(len, target, 64, grid);
+                assert_eq!(plan.count() as u64, count);
+                let mut end = 0;
+                for i in 0..plan.count() {
+                    let range = plan.range(i).unwrap();
+                    assert_eq!(range.start, end);
+                    assert!(range.end > range.start && range.start.is_multiple_of(grid));
+                    end = range.end;
+                }
+                assert_eq!(end, len);
+                assert_eq!(plan.range(plan.count()), None);
+            }
+        }
+        assert_eq!(
+            ShardPlan::new(5 << 40, target, 64, grid).range(31),
+            Some(((31 * 160) << 30)..(5 << 40))
+        );
+        assert_eq!(ShardPlan::new(5 << 40, target, 2, grid).count(), 2);
+        assert_eq!(ShardPlan::new(target + 1, target, 32, 1 << 30).count(), 1);
+    }
+
+    #[cfg(feature = "gcs-grpc")]
+    #[test]
+    fn shard_journal_requires_full_ordered_evidence() -> Result<()> {
+        let grid = super::super::CHUNK;
+        let len = grid + 13;
+        let bytes = vec![37; len as usize];
+        let bucket = GcsBucketTarget::new("bucket".parse()?, GcsAuth::Unsigned);
+        let mut record = ShardRecord::new(Binding {
+            bucket: "bucket".into(),
+            key: "file".into(),
+            source: Blake3Hex::digest(b"path"),
+            whole: true,
+            offset: 0,
+            len,
+            identity: FileIdentity {
+                dev: 1,
+                ino: 2,
+                size: len,
+                mtime_ns: 3,
+                ctime_ns: 4,
+            },
+            policy: GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+            metadata: Blake3Hex::digest(b"metadata"),
+            content: Blake3Hex::digest(b"content"),
+            digest: ContentDigest::None,
+            report: false,
+            file_tree: false,
+            part_size: grid,
+            count: 2,
+        });
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("{}.json", record.name()));
+        record.phase = ShardPhase::Publishing;
+        for i in [1, 0] {
+            let range = record.layout().range(i).unwrap();
+            let data = &bytes[range.start as usize..range.end as usize];
+            record.shards[i as usize].proof = Some(Proof {
+                generation: Generation::try_from(u64::from(i) + 1)?,
+                crc: Crc32c::of(data),
+                object: vec![],
+                file: vec![],
+            });
+            fs::write(&path, serde_json::to_vec(&record)?)?;
+            if i == 1 {
+                assert!(Saved::read(&path).is_err());
+            }
+        }
+        let Some(Saved::Shards(saved)) = Saved::read(&path)? else {
+            panic!()
+        };
+        let sources = saved.sources(&bucket)?;
+        assert_eq!(sources[1].1.size(), 13);
+        assert_eq!(
+            sources[0].1.crc32c().combine(sources[1].1.crc32c(), 13),
+            Crc32c::of(&bytes)
+        );
+        assert!(Record::read(&path).is_err());
+        record.shards[1].marker = record.shards[0].marker.clone();
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        assert!(Saved::read(&path).is_err());
+        Ok(())
+    }
 
     #[test]
     fn xml_limits_and_ordered_full_checksum() -> Result<()> {

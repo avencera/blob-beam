@@ -8,6 +8,12 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Added
 
+- Parallel Cloud Storage uploads over gRPC TLS and DirectPath. Eligible
+  buckets support up to 32 temporary objects and one guarded compose.
+  Set the target size with `--gcs-shard-size` or `UploadConfig::gcs_shard_size`.
+- `--gcs-transport grpc-direct` selects DirectPath. The spelling
+  `grpc-directpath` still works.
+
 - Google application default credentials for `gs://` downloads, in pure Rust: a static token
   (`--bearer-token`, `GOOGLE_OAUTH_ACCESS_TOKEN`), service account keys and `authorized_user`
   files (`GOOGLE_APPLICATION_CREDENTIALS`, then gcloud's
@@ -23,6 +29,10 @@ All notable changes to blob-beam are listed here. The format follows
   service account is gone.
 
 ### Changed
+
+- Include `gcs_shard_size` in `UploadConfig` literals and handle
+  `UploadMethod::Sharded` in exhaustive matches. XML upload administration
+  requires HTTP. Explicit gRPC modes return `gcs::HttpOnlyAdministration`.
 
 - `SourceResolver::gcs_token` is now `SourceResolver::gcs_auth: GcsAuth`, and `Auth::Bearer`
   holds a `gcs_auth::BearerAuth`. `BearerToken::new` is now `BearerToken::parse`, which refuses

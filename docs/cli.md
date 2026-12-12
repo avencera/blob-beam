@@ -41,7 +41,7 @@ Use `--gcs-transport` for all native Cloud Storage operations in a command.
 | `auto` (default) | Prefer DirectPath on Linux with the default VM account and gRPC support. Otherwise use HTTP |
 | `http` | XML and JSON over HTTPS |
 | `grpc` | Prefer DirectPath when eligible. Use gRPC over TLS if it is unavailable |
-| `grpc-directpath` | Require DirectPath with ALTS. Fail if no direct route is available |
+| `grpc-direct` (also `grpc-directpath`) | Require DirectPath with ALTS. Fail if no direct route is available |
 | `grpc-tls` | Storage v2 over TLS without DirectPath discovery |
 | `grpc-bidi` | Same TLS connection settings with `BidiReadObject` for buckets with access |
 
@@ -139,6 +139,14 @@ JSON receipt with BLAKE3 for each confirmed or matching object generation.
 The name contains a hash of the object URL and the generation. A local write
 failure sets `cleanup_pending` and exits with status 1. The report still
 identifies the confirmed object.
+
+For large closed files, an explicit gRPC mode can upload several temporary
+objects at once. `--gcs-shard-size` sets the target size (default 256 MiB,
+range 5 MiB to 5 GiB). The uploader uses at most 32 streams and reserves
+an 8 MiB buffer per active stream. `--connections` and `--memory` limit
+parallelism. A single stream needs no staging. `auto` keeps its existing
+choice of HTTP multipart or one gRPC stream. Check `method.kind` in the
+JSON report for `sharded`, `resumable`, `single`, `multipart` or `composed`.
 
 GCS reports `gcs_uploaded` or `gcs_skipped` with a receipt containing
 `generation`, `size` and `crc32c`. A failed condition gives `conflict`.
@@ -273,6 +281,9 @@ GCS lists XML uploads and local cleanup work under the destination key.
 objects that need cleanup. `unclaimed` has no matching local fingerprint.
 `initiating` means the journal has no creation reply. `local_direct` has
 no matching open upload in this listing. `unknown` needs reconciliation.
+Use `--gcs-transport http` to list or abort uploads, including inactive
+gRPC shard journals. Select the destination prefix and the writer's state
+directory. The command skips a publication with an unknown result.
 GCS rejects `--show-ids`. The output contains a fingerprint or journal name.
 
 A bucket root requires an exact `--key` for abort. Narrow the prefix and age

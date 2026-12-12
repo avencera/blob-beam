@@ -79,6 +79,20 @@ pub struct ListObjectsResponse {
 }
 
 #[derive(Clone, Message)]
+pub struct TestIamPermissionsRequest {
+    #[prost(string, tag = "1")]
+    pub resource: String,
+    #[prost(string, repeated, tag = "2")]
+    pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Message)]
+pub struct TestIamPermissionsResponse {
+    #[prost(string, repeated, tag = "1")]
+    pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Message)]
 pub struct GetBucketRequest {
     #[prost(string, tag = "1")]
     pub name: String,

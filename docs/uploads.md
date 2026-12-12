@@ -10,7 +10,7 @@ GCS accepts up to 5 TiB. Select the transport before preparing an upload.
 
 With the default Linux Compute Engine account, `auto` and `grpc` prefer DirectPath
 for a bucket in the same region. If discovery or the ALTS connection fails before
-dispatch, the client can use TLS. Use `grpc-directpath` to require ALTS.
+dispatch, the client can use TLS. Use `grpc-direct` to require ALTS.
 `grpc-tls` and `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` disable discovery.
 If the server rejects the ALTS credential, a guarded write can retry over TLS
 with the same generation condition. A resumable write first checks its offset.
@@ -20,8 +20,9 @@ A lost reply does not start a second upload over TLS. The client checks the
 session offset or the published object first. `Transport::gcs_routes()` counts
 the bytes sent on each route.
 
-The gRPC modes send small files in one `BidiWriteObject` call. Larger files, stdin
-and growing files use an ordered resumable write when they exceed the single
+The gRPC modes send small files in one `BidiWriteObject` call. Larger files
+can use parallel shards as described below. Other large files, stdin and
+growing files use an ordered resumable write when they exceed the single
 write limit or the stream's 8 MiB buffer. Each message carries at most 2 MiB and
 its own CRC32C. The last message carries the full CRC32C. The uploader checks
 the write marker, generation, size and checksum of the final object.
@@ -42,6 +43,51 @@ checks the destination for the write marker, size and CRC32C. It reports
 
 Both standard and resumable writes enforce `--if-absent` or `--if-generation-match`
 at publication. They require no temporary objects or bucket policy reads.
+
+### Parallel gRPC uploads
+
+The explicit gRPC modes can split a closed file into up to 32 contiguous
+ranges. The target size is 256 MiB. The number of streams cannot exceed
+the connection count or the number of 8 MiB replay windows that fit in
+memory. Interior boundaries align with the BLAKE3 subtrees. If only one
+stream fits, or if the bucket fails the staging checks below, the uploader
+uses a resumable write to the destination. Stdin and growing files always
+use one stream. `auto` does not select parallel gRPC writes.
+
+The uploader checks the bucket policy and tests create, get and delete
+permissions. It caches the result for 60 seconds and checks a denial again
+on resume. Before the first write it saves a private journal. Each stream
+creates one object under `.blob-beam-tmp/<operation>/<index>` with its own
+write marker and a create-only condition. The uploader checks each generation,
+size and CRC32C. It combines the checksums in file order and publishes the
+destination with one `ComposeObject` request. This request pins every source
+generation and applies the requested destination condition and metadata.
+
+Run the same command with the same file, state directory and settings after
+a process stops. The uploader checks saved shards and restarts incomplete
+streams. It keeps verified shards if the bucket check fails temporarily,
+a stream runs out of retries, another job stops the plan, or the service
+refuses compose before publication. If the bucket no longer permits staging,
+the client cleans up the saved shards and stops. Run the same command again
+to use the single stream fallback.
+
+If compose could have succeeded, the uploader checks the destination marker,
+size and CRC32C before it reports success. This also applies if a source in
+a complete set of saved generations disappears. If the result is unknown, it
+retains the journal and does not repeat the publication. After a confirmed
+write, cancellation or a lost race, cleanup only deletes owned generations.
+Use `uploads list` and `uploads abort --include-journaled` over HTTP to
+remove inactive stages. An unresolved publication stays protected.
+
+If a retry still reports `unknown`, stop all writers for that destination.
+Check the destination generation history and any available audit logs for
+the operation's `blob-beam-write` marker. A missing destination does not
+prove that compose failed. Another writer could have replaced or deleted it.
+If you can establish the outcome independently, check the name, marker,
+generation, size and CRC32C of each remaining shard against the journal.
+Delete only verified temporary generations with a generation precondition.
+After cleanup, move that journal out of the state directory and keep it
+with the evidence. Start a new write only if you intend to publish again.
 
 ### HTTP
 

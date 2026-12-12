@@ -22,11 +22,27 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-use crate::support::transport_config;
+use crate::support::{gcs_checkpoints, transport_config};
 use crate::upload::{PART, config_in};
 
 const SIZE: u64 = 2 * PART + 17;
 const KEY: &str = "data/key";
+
+#[test]
+fn restart_waits_for_the_journal_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("gcs-upload.json");
+    let pending = dir.path().join(".blob-beam.123.1.tmp");
+    fs::write(&journal, br#"{"parts":{}}"#).unwrap();
+    let checkpoint = json!({"parts":{"1":{"size":8388608}}});
+    fs::write(&pending, checkpoint.to_string()).unwrap();
+    assert_eq!(gcs_checkpoints(dir.path()).count(), 0);
+    fs::rename(pending, journal).unwrap();
+    assert_eq!(
+        gcs_checkpoints(dir.path()).collect::<Vec<_>>(),
+        [checkpoint]
+    );
+}
 
 struct Request {
     socket: TcpStream,
@@ -496,7 +512,11 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
             if page == 0 {
                 body.push_str("<IsTruncated>true</IsTruncated><NextPartNumberMarker>1000</NextPartNumberMarker>");
                 for n in 1..=1000 {
-                    body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>&quot;a&amp;amp{n}&quot;</ETag><Size>{PART}</Size></Part>"));
+                    let tag = match n {
+                        2 => "different".to_owned(),
+                        _ => format!("&quot;a&amp;amp{n}&quot;"),
+                    };
+                    body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>{tag}</ETag><Size>{PART}</Size></Part>"));
                 }
             } else {
                 assert!(req.path.ends_with("&part-number-marker=1000"));
@@ -509,6 +529,7 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
         for _ in 2..=1000 {
             crc = crc.combine(first, PART);
         }
+        assert_eq!(server.part(2).await, first);
         let last = server.part(1001).await;
         crc = crc.combine(last, 1);
         let req = server.request("POST").await;
@@ -527,8 +548,8 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
     };
     let (result, ()) = tokio::join!(u.upload(&j), serve);
     let report = result.unwrap();
-    assert_eq!(report.parts_resumed, 1000);
-    assert_eq!(report.sent_bytes, 1);
+    assert_eq!(report.parts_resumed, 999);
+    assert_eq!(report.sent_bytes, PART + 1);
     assert_eq!(report.confirmed_bytes, LEN);
     assert_eq!(check_state(dir.path(), &id), 0);
 }

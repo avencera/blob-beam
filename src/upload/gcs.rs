@@ -4,11 +4,14 @@ mod compose;
 #[cfg(feature = "gcs-grpc")]
 mod grpc;
 mod journal;
+#[cfg(feature = "gcs-grpc")]
+mod shards;
+pub use journal::ShardPlan;
 mod mpu;
 pub use mpu::{GcsUploadInfo, GcsUploadKind};
 mod stream;
-use super::PartPlan;
 use super::session::{SessionInit, SessionRun};
+use super::{MAX_PARTS, PartPlan};
 use crate::gcs::GcsBucketTarget;
 use serde_json::json;
 
@@ -43,7 +46,7 @@ use crate::types::{Blake3Hex, RedactedUrl, parse_decimal};
 
 pub(super) use stream::{growing, writer};
 
-const CHUNK: u64 = 8 << 20;
+pub(super) const CHUNK: u64 = 8 << 20;
 const SINGLE: u64 = 16 << 20;
 // both conditions were checked at finalization by live_resumable_finalization_barriers
 const GUARDED_RESUMABLE: bool = true;
@@ -330,7 +333,12 @@ fn resumable_allowed(uploader: &Uploader, policy: GcsWritePolicy) -> bool {
             ))
 }
 
-fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
+// bound the number of saved hashes without enlarging the replay buffer
+pub(super) fn shard_grid(len: u64) -> u64 {
+    CHUNK.max(len.div_ceil(u64::from(MAX_PARTS)).next_power_of_two())
+}
+
+pub(super) fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
     let provider = match target.auth() {
         GcsAuth::Bearer(BearerAuth::Provider(p)) => Some(p),
         _ => None,
@@ -439,7 +447,30 @@ pub(super) fn prepare(
         } else {
             job.source.part_reads(uploader.config().read_mode, CHUNK)
         };
-        (UploadMethod::Resumable { chunk_size: CHUNK }, reads)
+        let method = if plan.mode.grpc() {
+            let cfg = uploader.config();
+            let lanes = uploader
+                .transport()
+                .config()
+                .connections
+                .get()
+                .min(uploader.inner.pool.buffers_of(CHUNK) as usize);
+            let layout = ShardPlan::new(
+                len,
+                cfg.gcs_shard_size.get(),
+                lanes,
+                terms.part_size.unwrap_or_else(|| shard_grid(len)),
+            );
+            if layout.count() > 1 {
+                workers = usize::from(layout.count());
+                UploadMethod::Sharded { plan: layout }
+            } else {
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            }
+        } else {
+            UploadMethod::Resumable { chunk_size: CHUNK }
+        };
+        (method, reads)
     };
     Ok(PreparedUpload {
         job,
@@ -485,13 +516,28 @@ pub(super) async fn file(
     let dir = &init.uploader.config().state_dir;
     let name = journal::job_name(&plan.target, source);
     match init.prepared.method {
+        #[cfg(feature = "gcs-grpc")]
+        UploadMethod::Sharded { plan: layout } => {
+            let resume = journal::Saved::has_obligation(dir, &name)?;
+            let permit = tokio::select! {
+                biased;
+                () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
+                allowed = compose::eligible(&init.uploader, &plan.target, resume) => allowed,
+            };
+            if resume || matches!(permit, Ok(Some(_))) {
+                // the owner drains active writes and performs cleanup even if the caller drops its future
+                return tokio::spawn(shards::file(init, lane, signal, layout, permit, name))
+                    .await?;
+            }
+            init.prepared.method = UploadMethod::Resumable { chunk_size: CHUNK };
+        }
         UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
-            let has_obligation = journal::Record::has_obligation(dir, &name)?;
+            let has_obligation = journal::Saved::has_obligation(dir, &name)?;
             let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
                 tokio::select! {
                     biased;
                     () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
-                    eligible = compose::eligible(&init.uploader, &plan.target, has_obligation) => eligible,
+                    eligible = compose::eligible(&init.uploader, &plan.target, has_obligation) => eligible.unwrap_or(None),
                 }
             } else {
                 None
@@ -515,8 +561,8 @@ pub(super) async fn file(
             };
         }
         _ => ensure!(
-            !journal::Record::has_obligation(dir, &name)?,
-            "unresolved GCS multipart journal, retry with the original upload settings"
+            !journal::Saved::has_obligation(dir, &name)?,
+            "unresolved GCS upload journal, retry with the original upload settings"
         ),
     }
     stream::file(init, lane, signal).await
@@ -593,7 +639,10 @@ pub(super) async fn head(
             },
         )
         .await
-        .map_err(GaveUp::into_report);
+        .map_err(|error| match error {
+            GaveUp::Exhausted(e) => e.wrap_err(Deferred::Retry("GCS object inspection failed")),
+            GaveUp::Fatal(e) => e,
+        });
     }
     let pin_query = pin.map_or(String::new(), |g| format!("?generation={g}"));
     let url = RedactedUrl::parse(&format!(
@@ -619,6 +668,15 @@ pub(super) async fn delete(
     target: &GcsObjectTarget,
     generation: Generation,
 ) -> Result<()> {
+    delete_generation(uploader, target, generation, false).await
+}
+
+async fn delete_generation(
+    uploader: &Uploader,
+    target: &GcsObjectTarget,
+    generation: Generation,
+    owned: bool,
+) -> Result<()> {
     let endpoint = Endpoint::new(uploader, target).await?;
     ensure!(
         matches!(endpoint.auth, Auth::Bearer(_)),
@@ -635,16 +693,27 @@ pub(super) async fn delete(
                     .request_permit()
                     .await
                     .map_err(AttemptError::Fatal)?;
-                grpc.delete(target.identity(), generation).await
+                grpc.delete(target.identity(), generation, owned.then_some(generation))
+                    .await
             },
         )
         .await
         .map_err(GaveUp::into_report);
     }
-    let url = RedactedUrl::parse(&format!(
-        "{}?generation={generation}",
-        endpoint.object(target)?.expose()
-    ))?;
+    let url = if owned {
+        let id = target.identity();
+        RedactedUrl::parse(&format!(
+            "{}/storage/v1/b/{}/o/{}?generation={generation}&ifGenerationMatch={generation}",
+            endpoint.origin,
+            id.bucket,
+            encode_query_component(id.object.as_str())
+        ))?
+    } else {
+        RedactedUrl::parse(&format!(
+            "{}?generation={generation}",
+            endpoint.object(target)?.expose()
+        ))?
+    };
     retry(
         &uploader.config().retry,
         |_| {},
@@ -695,6 +764,30 @@ enum Post {
     Ambiguous,
 }
 
+#[derive(Debug)]
+enum Deferred {
+    Retry(&'static str),
+    #[cfg(feature = "gcs-grpc")]
+    Interrupted,
+}
+
+impl fmt::Display for Deferred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retry(reason) => f.write_str(reason),
+            #[cfg(feature = "gcs-grpc")]
+            Self::Interrupted => f.write_str("GCS upload interrupted"),
+        }
+    }
+}
+impl std::error::Error for Deferred {}
+
+enum Credit {
+    Destination,
+    #[cfg(feature = "gcs-grpc")]
+    Shard,
+}
+
 struct Publication {
     uploader: Uploader,
     plan: Plan,
@@ -706,6 +799,7 @@ struct Publication {
     stop: Option<Arc<FailureSignal>>,
     sent: Arc<AtomicU64>,
     confirmed: AtomicU64,
+    credit: Credit,
     retries: u32,
     started: Instant,
 }
@@ -732,6 +826,7 @@ impl Publication {
             marker: WriteMarker::new(),
             sent: Arc::default(),
             confirmed: AtomicU64::new(0),
+            credit: Credit::Destination,
             retries: 0,
             started: Instant::now(),
         })
@@ -743,7 +838,7 @@ impl Publication {
 
     fn confirm_up_to(&self, offset: u64) {
         let delta = offset.saturating_sub(self.confirmed.fetch_max(offset, Ordering::Relaxed));
-        if delta > 0 {
+        if delta > 0 && matches!(self.credit, Credit::Destination) {
             self.uploader
                 .inner
                 .bytes_confirmed
@@ -752,7 +847,10 @@ impl Publication {
     }
 
     fn stop_plan(&self) {
-        if let Some(stop) = &self.stop {
+        // the shard owner records the failing result before stopping its siblings
+        if matches!(self.credit, Credit::Destination)
+            && let Some(stop) = &self.stop
+        {
             stop.stop_only();
         }
     }
@@ -1009,7 +1107,7 @@ impl Publication {
         let retry = &self.uploader.config().retry;
         if self.retries >= retry.max_retries {
             self.stop_plan();
-            bail!("GCS upload retry limit reached");
+            return Err(Deferred::Retry("GCS upload retry limit reached").into());
         }
         self.retries += 1;
         Ok(self.wait_for_retry(self.retries).await)

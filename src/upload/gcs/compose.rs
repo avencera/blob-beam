@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 
 use super::journal::Record;
 use super::{
-    Confirmation, Endpoint, GcsInfo, GcsObjectTarget, GcsReceipt, Generation, ObjectReply, Post,
-    Publication, RedactedUrl, UploadOutcome, Uploader, WRITE_MARKER_NAME, WriteBody, WriteMethod,
-    WriteRequest, encode_query_component, head, resource,
+    Confirmation, GcsInfo, GcsObjectTarget, GcsReceipt, Generation, ObjectReply, Post, Publication,
+    RedactedUrl, UploadOutcome, Uploader, WRITE_MARKER_NAME, WriteBody, encode_query_component,
+    head, resource,
 };
-use crate::retry::{AttemptError, is_retryable_status, retry};
+use crate::retry::retry;
 use crate::source::Auth;
 
 const REQUIRED: [&str; 3] = [
@@ -48,12 +48,12 @@ pub(super) async fn eligible(
     uploader: &Uploader,
     target: &GcsObjectTarget,
     reprobe_denied: bool,
-) -> Option<StagingAllowed> {
+) -> Result<Option<StagingAllowed>> {
     let read = uploader
         .transport()
         .gcs(&Auth::from(target.auth()))
         .await
-        .ok()?;
+        .map_err(|e| e.into_report(1))?;
     let bucket = target.identity().bucket.as_str();
     let cell = read.client.staging_policy(bucket);
     let mut cached = cell.lock().await;
@@ -61,7 +61,28 @@ pub(super) async fn eligible(
         && checked_at.elapsed() < STAGING_POLICY_TTL
         && (allowed || !reprobe_denied)
     {
-        return allowed.then_some(StagingAllowed(()));
+        return Ok(allowed.then_some(StagingAllowed(())));
+    }
+    #[cfg(feature = "gcs-grpc")]
+    if let Some(grpc) = &read.grpc {
+        let bucket =
+            super::GcsBucketTarget::new(target.identity().bucket.clone(), target.auth().clone());
+        let allowed = uploader.gcs_staging_compatible(&bucket).await?
+            && retry(
+                &uploader.config().retry,
+                |_| {},
+                |_| async {
+                    let _slot = uploader
+                        .transport()
+                        .request_permit()
+                        .await
+                        .map_err(crate::retry::AttemptError::Fatal)?;
+                    grpc.permits(bucket.bucket(), &REQUIRED).await
+                },
+            )
+            .await?;
+        *cached = Some((allowed, Instant::now()));
+        return Ok(allowed.then_some(StagingAllowed(())));
     }
     let read = &read;
     let get = |path: String| async move {
@@ -93,9 +114,9 @@ pub(super) async fn eligible(
                 .all(|wanted| grants.iter().any(|p| p == wanted))
         }))
     };
-    let allowed = probe.await.ok()?;
+    let allowed = probe.await?;
     *cached = Some((allowed, Instant::now()));
-    allowed.then_some(StagingAllowed(()))
+    Ok(allowed.then_some(StagingAllowed(())))
 }
 
 fn owned(info: &GcsInfo, record: &Record) -> Result<GcsReceipt> {
@@ -135,38 +156,7 @@ pub(super) async fn cleanup(
             "GCS source generation changed"
         ),
     }
-    let endpoint = Endpoint::new(uploader, stage).await?;
-    let id = stage.identity();
-    let url = RedactedUrl::parse(&format!(
-        "{}/storage/v1/b/{}/o/{}?generation={generation}&ifGenerationMatch={generation}",
-        endpoint.origin,
-        id.bucket,
-        encode_query_component(id.object.as_str())
-    ))?;
-    retry(
-        &uploader.config().retry,
-        |_| {},
-        |_| async {
-            let req = WriteRequest::new(
-                WriteMethod::Delete,
-                &url,
-                &endpoint.auth,
-                WriteBody::empty(),
-            );
-            let reply = uploader.transport().send_write(req).await?;
-            match reply.status {
-                StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
-                status if is_retryable_status(status) || reply.has_transient_token_error() => {
-                    Err(AttemptError::transient("GCS stage cleanup failed"))
-                }
-                status => Err(AttemptError::fatal(eyre!(
-                    "GCS stage cleanup returned {status}"
-                ))),
-            }
-        },
-    )
-    .await
-    .map_err(crate::retry::GaveUp::into_report)
+    super::delete_generation(uploader, stage, generation, true).await
 }
 
 pub(super) enum Reply {

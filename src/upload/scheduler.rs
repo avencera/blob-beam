@@ -144,6 +144,7 @@ impl PlanActivity {
 /// Coordinates stop-on-first-fatal-error across every lane, session, worker and hash-ahead task
 pub(crate) struct FailureSignal {
     stopped: AtomicBool,
+    cancelled: AtomicBool,
     notify: Notify,
     first_error: Mutex<Option<eyre::Report>>,
 }
@@ -152,6 +153,7 @@ impl FailureSignal {
     pub(super) fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             notify: Notify::new(),
             first_error: Mutex::new(None),
         }
@@ -159,6 +161,11 @@ impl FailureSignal {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_flag(&self) -> &AtomicBool {
@@ -641,7 +648,9 @@ pub(super) async fn run_single(
         return single_report(gcs::file(init, None, signal.clone()).await, &signal);
     }
     match prepared.method() {
-        UploadMethod::Resumable { .. } | UploadMethod::Composed { .. } => {
+        UploadMethod::Sharded { .. }
+        | UploadMethod::Resumable { .. }
+        | UploadMethod::Composed { .. } => {
             unreachable!("GCS handled above")
         }
         UploadMethod::Single => {
@@ -693,6 +702,7 @@ struct StopOnDrop(Arc<FailureSignal>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
         self.0.stop_only();
     }
 }
@@ -1042,6 +1052,11 @@ fn compute_lane_sizing(
             UploadMethod::Single => {
                 small_units.push(BufferPool::units_for(job.job().source.len()));
             }
+            UploadMethod::Sharded { plan } => {
+                max_large_units = max_large_units.max(BufferPool::units_for(gcs::CHUNK));
+                min_large_part = min_large_part.min(gcs::CHUNK);
+                total_parts = total_parts.saturating_add(usize::from(plan.count()));
+            }
             UploadMethod::Resumable { chunk_size } => {
                 max_large_units = max_large_units.max(BufferPool::units_for(chunk_size));
                 min_large_part = min_large_part.min(chunk_size);
@@ -1195,6 +1210,7 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob
         match ready.prepared.method() {
             UploadMethod::Single => ready_small.push(ready),
             UploadMethod::Multipart { .. }
+            | UploadMethod::Sharded { .. }
             | UploadMethod::Composed { .. }
             | UploadMethod::Resumable { .. } => ready_large.push(LargeJob::File(Box::new(ready))),
         }

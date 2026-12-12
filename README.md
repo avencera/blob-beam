@@ -74,7 +74,11 @@ for bucket requirements and recovery.
 The default build includes `gcs-grpc`. On Linux Compute Engine VMs with an attached
 account, `auto` prefers DirectPath for a bucket in the same region. It can use gRPC
 over TLS if DirectPath is unavailable. Other credentials keep HTTP in `auto`.
-Use `--gcs-transport grpc-directpath` to require ALTS or `grpc-tls` to force TLS.
+Use `--gcs-transport grpc-direct` to require ALTS or `grpc-tls` to force TLS.
+With an explicit gRPC mode, large files can use up to 32 parallel streams.
+The uploader checks bucket policy and permissions before it creates temporary
+objects. It publishes the destination in one compose and removes the sources.
+If staging is unavailable, it uses a single resumable stream.
 Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to disable discovery. Check
 [`Transport::gcs_routes()`](docs/library.md#cloud-storage-routes) for actual data traffic.
 For an HTTP-only CLI, install with `--no-default-features --features cli`.

@@ -1292,6 +1292,7 @@ async fn invalid_compose_and_xml_admin_do_not_issue_requests() -> eyre::Result<(
         .list_gcs_uploads(&f.bucket, "", 1)
         .await
         .unwrap_err();
+    assert!(err.is::<blob_beam::gcs::HttpOnlyAdministration>());
     assert!(err.to_string().contains("requires --gcs-transport http"));
     assert_eq!(
         f.state.lock().unwrap().calls,
@@ -1582,3 +1583,6 @@ async fn refused_final_status_check_settles_while_protocol_and_nonfinal_fail() -
     );
     Ok(())
 }
+
+#[path = "gcs_shards.rs"]
+mod shards;
