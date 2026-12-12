@@ -233,7 +233,7 @@ pub(super) fn object_url(target: &GcsObjectTarget) -> Result<RedactedUrl> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
-    route: crate::gcs::GcsRoute,
+    mode: crate::gcs::GcsTransportMode,
     target: GcsObjectTarget,
     policy: GcsWritePolicy,
     single: u64,
@@ -264,7 +264,7 @@ impl Plan {
             .min(SINGLE)
             .min(cfg.budget.memory());
         Ok(Self {
-            route: uploader.transport().config().gcs_transport.route(),
+            mode: uploader.transport().config().gcs_transport,
             target: target.clone(),
             policy: *policy,
             single,
@@ -272,7 +272,7 @@ impl Plan {
     }
     fn check_route(&self, uploader: &Uploader) -> Result<()> {
         ensure!(
-            self.route == uploader.transport().config().gcs_transport.route(),
+            self.mode == uploader.transport().config().gcs_transport,
             "GCS transport changed since preparation"
         );
         Ok(())
@@ -307,7 +307,7 @@ impl Plan {
         }
         self.allow_resumable(uploader)?;
         Ok(StreamLayout::gcs(
-            if self.route == crate::gcs::GcsRoute::Http
+            if !uses_grpc(uploader, &self.target)
                 && !matches!(sizing, StreamPartSize::Exact(_))
                 && self.single > CHUNK
                 && uploader.pool_fits(SINGLE)
@@ -330,16 +330,33 @@ fn resumable_allowed(uploader: &Uploader, policy: GcsWritePolicy) -> bool {
             ))
 }
 
-pub(super) fn multipart(uploader: &Uploader, len: u64) -> bool {
-    if uploader.transport().config().gcs_transport.grpc() {
+fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
+    let provider = match target.auth() {
+        GcsAuth::Bearer(BearerAuth::Provider(p)) => Some(p),
+        _ => None,
+    };
+    uploader
+        .transport()
+        .config()
+        .gcs_transport
+        .uses_grpc(provider)
+}
+
+fn multipart(uploader: &Uploader, target: &GcsObjectTarget, len: u64) -> bool {
+    if uses_grpc(uploader, target) {
         return false;
     }
     let single = uploader.config().single_put_max.get().min(SINGLE);
     !(len <= single && uploader.pool_fits(len) || len <= CHUNK && uploader.pool_fits(CHUNK))
 }
 
-pub(super) fn multipart_for_report(uploader: &Uploader, len: u64, policy: GcsWritePolicy) -> bool {
-    if !multipart(uploader, len) {
+pub(super) fn multipart_for_report(
+    uploader: &Uploader,
+    target: &GcsObjectTarget,
+    len: u64,
+    policy: GcsWritePolicy,
+) -> bool {
+    if !multipart(uploader, target, len) {
         return false;
     }
     match PartPlan::power_of_two(len, uploader.config().budget.part_size(), Provider::Gcs) {
@@ -361,7 +378,7 @@ pub(super) fn prepare(
     // after a forced single-PUT cutoff, keep a file that fits one replay window on the stream path
     let (method, reads) = if len <= plan.single && uploader.pool_fits(len) {
         (UploadMethod::Single, PartReads::Buffered)
-    } else if multipart(uploader, len) {
+    } else if multipart(uploader, &plan.target, len) {
         let cfg = uploader.config();
         let layout = match terms.part_size {
             Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs),
@@ -747,11 +764,19 @@ impl Publication {
     ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
         let inner = &self.uploader.inner;
         let data = req.method.as_method() == http::Method::PUT && !req.body.is_empty();
+        let payload = data
+            || (req.method.as_method() == http::Method::PUT
+                && !req.headers.contains_key("content-range"));
         if data {
             let sent = self.sent.clone();
             let uploader = self.uploader.clone();
             req.progress = Some(Arc::new(move |n| {
                 sent.fetch_add(n, Ordering::Relaxed);
+                uploader
+                    .transport()
+                    .client()
+                    .routes
+                    .write(crate::gcs::GcsRoute::Http, n);
                 uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
             }));
         }
@@ -777,7 +802,7 @@ impl Publication {
             .flatten();
         inner
             .transport
-            .send_write_tracked(req, lane, Some(active), plan_active, stop)
+            .send_write_tracked(req, payload, lane, Some(active), plan_active, stop)
             .await
     }
 

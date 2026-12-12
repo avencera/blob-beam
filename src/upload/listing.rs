@@ -198,7 +198,7 @@ impl Pages {
                 }
                 let source = RedactedUrl::parse("https://storage.googleapis.com/storage/v1/b/")?;
                 #[cfg(feature = "gcs-grpc")]
-                if transport.config().gcs_transport.grpc() {
+                if cursor.uses_grpc(transport).await? {
                     let (entries, next) = retry(
                         policy,
                         |notice| notify(&source, notice),

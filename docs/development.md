@@ -24,8 +24,39 @@ metadata service, a matching region and a trusted peer identity. A metadata
 host override makes the route ineligible. Storage calls on this transport use
 a separate token cache for `transport=alts`. If the token request fails, the
 caller must discard the route and acquire ordinary credentials for TLS.
-Backend discovery is not active. Live storage calls still use HTTP or gRPC
-over TLS.
+The client sends the Storage target name to the GCE handshaker. The captured
+configuration supplies no account list. As in grpc-go, the client uses the
+service identity from the authenticated handshake and checks the peer network.
+
+### DirectPath discovery
+
+The private protobuf definitions follow Envoy go-control-plane `9c4befd3c419`
+and grpc-go `f3c26c55`. Both control services use TLS with ordinary credentials.
+
+| Service or message | Wire fields |
+|---|---|
+| `/envoy.service.discovery.v3.AggregatedDiscoveryService/StreamAggregatedResources` | Request version 1, node 2, names 3, type 4, nonce 5, error 6. Response version 1, resources 2, type 4, nonce 5 |
+| Listener and HTTP connection manager | API listener 19, RDS 3 or inline routes 4, HTTP filters 5. Route plugins 12, action plugin 37 |
+| Cluster | Type 2, EDS config 3, circuit breakers 10, DNS assignment 33, load balancing 41, load reporting server 42 |
+| Endpoint assignment | Groups 2, group endpoints 2, weight 3, priority 5, endpoint health 2. Resource wrapper TTL 6 |
+| Locality and endpoint policies | Child policy 1, weight expiration 4. ORCA CPU 1, request rate 6, error rate 7, application utilization 9 |
+| `/grpc.lookup.v1.RouteLookupService/RouteLookup` | Request target type 3, keys 4, reason 5, stale header 6. Response header 2, targets 3 |
+| Route lookup config | gRPC builders 2, service 3, timeout 4, max age 5, stale age 6, cache limit 7, default 9 |
+
+ADS connects to `directpath-pa.googleapis.com:443`. The xdstp resource authority
+is `traffic-director-c2p.xds.googleapis.com`. The client accepts the captured
+inline or RDS route with empty HTTPFault and Router filters, EDS with locality
+and client-side weighted round robin or round robin, and the Storage DNS fallback.
+It accepts v3 self load reporting configuration without starting a reporting stream.
+Unsupported policy messages cause a negative acknowledgment. TLS fallback always
+uses `storage.googleapis.com:443`. Only ALTS requests receive lookup header data.
+
+Run `cargo test --lib gcs::direct` for captured discovery, lookup and local
+TLS and ALTS storage tests. `cargo test --test e2e gcs_direct::` checks public
+route selection. The ignored `gce_data` test requires an isolated GCE run with
+a temporary bucket and attached account. Run it first with strict DirectPath
+and then with `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` on the same VM. Compare
+`Transport::gcs_routes()` with the independently downloaded bytes and CRC32C.
 
 ## Storage v2 over TLS
 

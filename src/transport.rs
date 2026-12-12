@@ -212,6 +212,8 @@ impl Default for TransportConfig {
 struct Inner {
     #[cfg(feature = "gcs-grpc")]
     grpc: std::sync::OnceLock<Arc<crate::gcs::grpc::Pool>>,
+    #[cfg(feature = "gcs-grpc")]
+    allow_direct: bool,
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
     emulator_writer: Option<GcsCredentialKey>,
@@ -284,6 +286,25 @@ impl Transport {
             inner: Arc::new(Inner {
                 #[cfg(feature = "gcs-grpc")]
                 grpc: Default::default(),
+                #[cfg(feature = "gcs-grpc")]
+                allow_direct: emulator.is_none()
+                    && lookup.is_none()
+                    && matches!(
+                        config.gcs_transport,
+                        GcsTransportMode::Auto
+                            | GcsTransportMode::Grpc
+                            | GcsTransportMode::GrpcDirectPath
+                    )
+                    && match std::env::var_os("GOOGLE_CLOUD_DISABLE_DIRECT_PATH") {
+                        None => true,
+                        Some(value) if value.eq_ignore_ascii_case("false") => true,
+                        Some(value) if value.eq_ignore_ascii_case("true") => false,
+                        _ => {
+                            return Err(eyre!(
+                                "GOOGLE_CLOUD_DISABLE_DIRECT_PATH must be true or false"
+                            ));
+                        }
+                    },
                 gcs: Mutex::default(),
                 emulator,
                 emulator_writer: None,
@@ -334,6 +355,23 @@ impl Transport {
         } else {
             Auth::None
         };
+        #[cfg(feature = "gcs-grpc")]
+        let direct = provider
+            .as_ref()
+            .filter(|_| self.inner.allow_direct)
+            .and_then(crate::gcs_auth::alts::DefaultGce::selected)
+            .map(|p| {
+                client
+                    .direct
+                    .get_or_init(|| {
+                        Arc::new(crate::gcs::direct::Router::new(
+                            p,
+                            self.client().routes.clone(),
+                            self.config().max_connection_age,
+                        ))
+                    })
+                    .clone()
+            });
         Ok(GcsRead {
             client,
             auth,
@@ -341,14 +379,16 @@ impl Transport {
             grpc: self
                 .config()
                 .gcs_transport
-                .grpc()
+                .uses_grpc(provider.as_ref())
                 .then(|| crate::gcs::grpc::Client {
+                    direct,
                     auth: grpc_auth,
                     pool: self
                         .inner
                         .grpc
                         .get_or_init(|| {
-                            Arc::new(crate::gcs::grpc::Pool::new(
+                            Arc::new(crate::gcs::grpc::Pool::with_metrics(
+                                self.client().routes.clone(),
                                 self.config(),
                                 self.inner.emulator,
                             ))
@@ -356,6 +396,28 @@ impl Transport {
                         .clone(),
                 }),
         })
+    }
+
+    pub(crate) async fn uses_gcs_grpc(&self, auth: &Auth) -> Result<bool> {
+        if self.config().gcs_transport.grpc() {
+            return Ok(true);
+        }
+        #[cfg(feature = "gcs-grpc")]
+        if self.config().gcs_transport == GcsTransportMode::Auto {
+            return Ok(self
+                .gcs(auth)
+                .await
+                .map_err(|e| e.into_report(1))?
+                .grpc
+                .is_some());
+        }
+        let _ = auth;
+        Ok(false)
+    }
+
+    /// Returns cumulative Cloud Storage data counters for this transport and its clones
+    pub fn gcs_routes(&self) -> crate::gcs::GcsRoutes {
+        self.client().routes.snapshot()
     }
 
     /// The settings
@@ -419,7 +481,6 @@ impl Transport {
         let client = self.client();
         #[cfg(feature = "gcs-grpc")]
         if let Some((id, selection)) = object.gcs()
-            && self.config().gcs_transport.grpc()
             && let Some(grpc) = self.gcs(object.auth()).await?.grpc
         {
             let snapshot = match grpc.snapshot(id, selection, object.url()).await? {
@@ -578,6 +639,7 @@ impl Transport {
     pub(crate) async fn send_write_tracked(
         &self,
         request: WriteRequest<'_>,
+        gcs_data: bool,
         lane: Option<&Arc<LaneCap>>,
         active: Option<&AtomicUsize>,
         plan_active: Option<(&AtomicUsize, &AtomicUsize)>,
@@ -615,7 +677,7 @@ impl Transport {
             None => self.request_slot(lane).await.map_err(AttemptError::Fatal)?,
         };
         let guard = active.map(|a| ActiveGuard::enter(a, plan_active));
-        let result = self.inner.client.send_write(request).await;
+        let result = self.inner.client.send_upload(request, gcs_data).await;
         drop(guard);
         match result {
             Ok(response) => Ok(Some((response, permit))),

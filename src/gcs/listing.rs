@@ -57,6 +57,13 @@ impl GcsCursor {
     }
 
     #[cfg(feature = "gcs-grpc")]
+    pub(crate) async fn uses_grpc(&self, transport: &Transport) -> Result<bool> {
+        transport
+            .uses_gcs_grpc(&Auth::from(self.bucket.auth()))
+            .await
+    }
+
+    #[cfg(feature = "gcs-grpc")]
     pub(crate) async fn grpc_page(
         &self,
         transport: &Transport,

@@ -11,6 +11,8 @@ mod download;
 mod gcs_alts;
 mod gcs_auth;
 #[cfg(feature = "gcs-grpc")]
+mod gcs_direct;
+#[cfg(feature = "gcs-grpc")]
 mod gcs_grpc;
 mod gcs_mpu;
 mod gcs_read;

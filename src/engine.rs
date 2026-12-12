@@ -845,7 +845,7 @@ impl Fetcher {
             Some(size)
                 if size <= self.inner.config.min_parallel_size
                     && !(job.object.gcs().is_some()
-                        && self.transport().config().gcs_transport.grpc()) =>
+                        && self.transport().uses_gcs_grpc(job.object.auth()).await?) =>
             {
                 None
             }

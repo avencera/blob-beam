@@ -1344,7 +1344,14 @@ impl Session {
         self.uploader
             .inner
             .transport
-            .send_write_tracked(request, lane, active, plan_active, Some(signal.stop_pair()))
+            .send_write_tracked(
+                request,
+                false,
+                lane,
+                active,
+                plan_active,
+                Some(signal.stop_pair()),
+            )
             .await
     }
 

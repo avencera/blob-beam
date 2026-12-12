@@ -41,6 +41,7 @@ fn action(code: Code) -> ReadAction {
 pub(crate) enum ReadError {
     Invalid(eyre::Report),
     Status(Status),
+    DirectUnavailable(Code),
     Local(AttemptError),
 }
 
@@ -49,7 +50,7 @@ impl ReadError {
         match self {
             Self::Invalid(_) => true,
             Self::Status(status) => action(status.code()) == ReadAction::Invalidate,
-            Self::Local(_) => false,
+            Self::Local(_) | Self::DirectUnavailable(_) => false,
         }
     }
 }
@@ -65,6 +66,7 @@ impl From<ReadError> for AttemptError {
         match error {
             ReadError::Invalid(e) => Self::Fatal(e),
             ReadError::Status(s) => failure(s.code()),
+            ReadError::DirectUnavailable(code) => failure(code),
             ReadError::Local(e) => e,
         }
     }
@@ -159,6 +161,7 @@ impl Client {
         let mut refreshed = false;
         let mut next = range.start();
         let mut spec = read.spec();
+        let mut client = self.clone();
         while next <= range.end() {
             let result = if mode == GcsTransportMode::GrpcBidi {
                 let len = (range.end() + 1 - next).min(PAYLOAD as u64);
@@ -171,10 +174,16 @@ impl Client {
                     Err(e) => Err(e),
                 }
             } else {
-                self.sequential(&read, &mut next, range.end() + 1, token.as_ref(), &mut sink)
+                client
+                    .sequential(&read, &mut next, range.end() + 1, token.as_ref(), &mut sink)
                     .await
             };
             match result {
+                Err(ReadError::DirectUnavailable(_))
+                    if !self.pool.strict && next <= range.end() =>
+                {
+                    client.direct = None;
+                }
                 Err(ReadError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
                     token = self.refresh(token.as_ref()).await?;
                     refreshed = true;
@@ -214,24 +223,38 @@ impl Client {
             end: end as i64,
             complete_length: s.stored_size as i64,
         };
-        let (mut grpc, _permit) = self.pool.acquire(Lane::Data).await;
-        let req = request(req, &params(&s.identity.bucket, false, None), token);
-        self.ready(&mut grpc).await?;
+        let routes = params(&s.identity.bucket, false, None);
+        let mut call = self
+            .acquire(Lane::Data, &s.identity.bucket, "ReadObject", &routes)
+            .await?;
+        let req = request(req, &routes, token);
+        self.ready(&mut call.grpc).await?;
+        call.start(false);
+        let failed = |status: Status| {
+            if let Some(backend) = &call.backend
+                && (transient(status.code()) || status.code() == Code::Unauthenticated)
+            {
+                backend.failed();
+                return ReadError::DirectUnavailable(status.code());
+            }
+            ReadError::Status(status)
+        };
         let mut stream = self
-            .timed(grpc.server_streaming(
+            .timed(call.grpc.server_streaming(
                 req,
                 path("ReadObject"),
                 ProstCodec::<_, ReadObjectResponse>::default(),
             ))
             .await
-            .map_err(ReadError::Status)?
+            .map_err(failed)?
             .into_inner();
         let mut first = true;
-        while let Some(reply) = self
-            .timed(stream.message())
-            .await
-            .map_err(ReadError::Status)?
-        {
+        while let Some(reply) = self.timed(stream.message()).await.map_err(failed)? {
+            if let Some(data) = &reply.checksummed_data {
+                self.pool
+                    .metrics
+                    .read(call.route(), data.content.len() as u64)
+            }
             if first && (reply.content_range != Some(expected) || reply.metadata.is_none()) {
                 return Err(invalid("missing or incorrect GCS read range or metadata"));
             }
@@ -259,6 +282,9 @@ impl Client {
                 *next += len;
             }
         }
+        if let Ok(Some(metadata)) = stream.trailers().await {
+            call.report(&metadata)
+        }
         if *next != end {
             return Err(AttemptError::transient("short GCS read").into());
         }
@@ -273,7 +299,6 @@ impl Client {
         len: u64,
         token: Option<&BearerToken>,
     ) -> Result<Bytes, ReadError> {
-        let (mut grpc, _permit) = self.pool.acquire(Lane::Data).await;
         let mut batch = Batch::new(start, len);
         for redirect in 0..=3 {
             let routes = params(
@@ -287,9 +312,18 @@ impl Client {
             };
             let need_metadata = spec.read_handle.is_none();
             let result = async {
-                self.ready(&mut grpc).await?;
+                let mut call = self
+                    .acquire(
+                        Lane::Data,
+                        &read.snapshot.identity.bucket,
+                        "BidiReadObject",
+                        &routes,
+                    )
+                    .await?;
+                self.ready(&mut call.grpc).await?;
+                call.start(false);
                 let mut stream = self
-                    .timed(grpc.streaming(
+                    .timed(call.grpc.streaming(
                         request(tokio_stream::once(req), &routes, token),
                         path("BidiReadObject"),
                         ProstCodec::<_, BidiReadObjectResponse>::default(),
@@ -314,6 +348,11 @@ impl Client {
                         spec.read_handle = Some(handle);
                     }
                     for data in reply.object_data_ranges {
+                        if let Some(chunk) = &data.checksummed_data {
+                            self.pool
+                                .metrics
+                                .read(call.route(), chunk.content.len() as u64)
+                        }
                         batch.push(data)?;
                     }
                 }

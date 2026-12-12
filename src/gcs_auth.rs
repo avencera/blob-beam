@@ -110,6 +110,7 @@ pub(crate) mod alts {
     use std::sync::Arc;
 
     // only the successful ADC probe can produce a provider with this provenance
+    #[derive(Clone)]
     pub(crate) struct DefaultGce {
         source: Arc<Refreshing>,
         server: MetadataServer,
@@ -127,6 +128,15 @@ pub(crate) mod alts {
                 source: source.clone(),
                 server: server.clone(),
             })
+        }
+
+        pub(crate) async fn authorization(&self) -> Result<HeaderValue, ()> {
+            self.source
+                .cache
+                .get(None, || self.source.fetch())
+                .await
+                .map(|t| t.header_value())
+                .map_err(|_| ())
         }
 
         pub(crate) async fn metadata(&self, field: Field) -> Result<String, ()> {
@@ -889,6 +899,10 @@ impl fmt::Debug for GcsTokenProvider {
 }
 
 impl GcsTokenProvider {
+    pub(crate) fn is_default_gce(&self) -> bool {
+        self.id.provenance == Provenance::DefaultGce
+    }
+
     pub(crate) fn lifetime(&self) -> Weak<ProviderId> {
         Arc::downgrade(&self.id)
     }

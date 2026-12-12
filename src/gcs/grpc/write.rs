@@ -306,23 +306,26 @@ impl Write {
             if stop.is_some_and(FailureSignal::is_stopped) {
                 return Ok(None);
             }
-            let (mut grpc, permit) = if let Some(stop) = stop {
+            let route = params(&self.bucket, true, self.routing.as_deref());
+            let acquire = client.acquire(Lane::Data, &self.bucket, "BidiWriteObject", &route);
+            let mut call = if let Some(stop) = stop {
                 tokio::select! {
                     biased;
                     () = stop.wait_stopped() => return Ok(None),
-                    acquired = client.pool.acquire(Lane::Data) => acquired,
+                    acquired = acquire => acquired,
                 }
             } else {
-                client.pool.acquire(Lane::Data).await
-            };
+                acquire.await
+            }
+            .map_err(before_send)?;
             let ready = if let Some(stop) = stop {
                 tokio::select! {
                     biased;
                     () = stop.wait_stopped() => return Ok(None),
-                    result = client.ready(&mut grpc) => result,
+                    result = client.ready(&mut call.grpc) => result,
                 }
             } else {
-                client.ready(&mut grpc).await
+                client.ready(&mut call.grpc).await
             };
             ready.map_err(before_send)?;
             if stop.is_some_and(FailureSignal::is_stopped) {
@@ -332,7 +335,9 @@ impl Write {
                 *retries += 1;
             }
             dispatched += 1;
-            let route = params(&self.bucket, true, self.routing.as_deref());
+            call.start(true);
+            let actual = call.route();
+            let metrics = client.pool.metrics.clone();
             let progress = count.clone();
             let activity = Arc::new(Notify::new());
             let sent = activity.clone();
@@ -340,6 +345,7 @@ impl Write {
             let messages =
                 tokio_stream::iter(window.messages(self.first.clone(), start)).map(move |msg| {
                     if let Some(data) = &msg.checksummed_data {
+                        metrics.write(actual, data.content.len() as u64);
                         progress(data.content.len() as u64);
                         sent.notify_one();
                     }
@@ -349,7 +355,8 @@ impl Write {
             let mut last = None;
             let result = {
                 let transfer = async {
-                    let mut replies = grpc
+                    let mut replies = call
+                        .grpc
                         .streaming(
                             req,
                             path("BidiWriteObject"),
@@ -367,6 +374,9 @@ impl Write {
                             activity.notify_one();
                         }
                     }
+                    if let Ok(Some(metadata)) = replies.trailers().await {
+                        call.report(&metadata)
+                    }
                     Ok::<_, RpcError>(())
                 };
                 // servers may withhold headers until the last frame of the window
@@ -380,7 +390,13 @@ impl Write {
                     }
                 }
             };
-            drop(permit);
+            drop(call.permit);
+            if let Some(backend) = &call.backend
+                && let Err(RpcError::Status(s)) = &result
+                && (super::transient(s.code()) || s.code() == Code::Unauthenticated)
+            {
+                backend.failed()
+            }
             match result {
                 Ok(()) => {
                     return last.map(Some).ok_or_else(|| {
@@ -390,7 +406,11 @@ impl Write {
                 Err(RpcError::Status(_)) if matches!(last, Some(Progress::Complete(_))) => {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
-                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
+                Err(RpcError::Status(s))
+                    if call.backend.is_none()
+                        && s.code() == Code::Unauthenticated
+                        && !refreshed =>
+                {
                     let replacement = client.refresh(token.as_ref()).await;
                     if self.resumable() {
                         token = replacement?;

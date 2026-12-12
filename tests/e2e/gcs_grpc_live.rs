@@ -34,7 +34,7 @@ struct Live {
     channel: Channel,
 }
 
-async fn cloud(args: &[&str]) -> Vec<u8> {
+pub(crate) async fn cloud(args: &[&str]) -> Vec<u8> {
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     tokio::task::spawn_blocking(move || {
         let mut child = Command::new("gcloud")

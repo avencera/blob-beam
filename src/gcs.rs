@@ -21,6 +21,8 @@ pub enum GcsTransportMode {
     Auto,
     /// Require gRPC support
     Grpc,
+    /// Require DirectPath with ALTS for Storage RPCs
+    GrpcDirectPath,
     /// Require gRPC over TLS
     GrpcTls,
     /// Require gRPC over TLS with bidirectional range reads
@@ -35,24 +37,25 @@ impl std::str::FromStr for GcsTransportMode {
         match raw {
             "auto" => Ok(Self::Auto),
             "grpc" => Ok(Self::Grpc),
+            "grpc-directpath" => Ok(Self::GrpcDirectPath),
             "grpc-tls" => Ok(Self::GrpcTls),
             "grpc-bidi" => Ok(Self::GrpcBidi),
             "http" => Ok(Self::Http),
-            _ => eyre::bail!("expected auto, http, grpc, grpc-tls or grpc-bidi"),
+            _ => eyre::bail!("expected auto, http, grpc, grpc-directpath, grpc-tls or grpc-bidi"),
         }
     }
 }
 
 impl GcsTransportMode {
-    pub(crate) fn route(self) -> GcsRoute {
-        match self {
-            Self::Auto | Self::Http => GcsRoute::Http,
-            Self::Grpc | Self::GrpcTls | Self::GrpcBidi => GcsRoute::GrpcTls,
-        }
+    pub(crate) fn grpc(self) -> bool {
+        !matches!(self, Self::Auto | Self::Http)
     }
 
-    pub(crate) fn grpc(self) -> bool {
-        self.route() == GcsRoute::GrpcTls
+    pub(crate) fn uses_grpc(self, provider: Option<&crate::gcs_auth::GcsTokenProvider>) -> bool {
+        self.grpc()
+            || (self == Self::Auto
+                && cfg!(all(feature = "gcs-grpc", target_os = "linux"))
+                && provider.is_some_and(crate::gcs_auth::GcsTokenProvider::is_default_gce))
     }
 
     pub(crate) fn require_http(self) -> eyre::Result<()> {
@@ -93,5 +96,106 @@ pub enum GcsRoute {
     /// Storage gRPC over TLS
     GrpcTls,
     /// Storage gRPC over DirectPath
-    DirectPath,
+    DirectPathAlts,
+}
+
+/// The authenticated backend network of a DirectPath data call
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPathPeer {
+    /// The Google IPv4 range 34.126.0.0/18
+    Ipv4,
+    /// The Google IPv6 range 2001:4860:8040::/42
+    Ipv6,
+}
+
+/// Object data attempts and bytes, including retries and partial transfers
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct GcsRouteCounters {
+    /// Object read requests dispatched
+    pub read_rpcs: u64,
+    /// Object write requests dispatched
+    pub write_rpcs: u64,
+    /// Object bytes received
+    pub read_bytes: u64,
+    /// Object bytes handed to the transport
+    pub write_bytes: u64,
+}
+
+/// A consistent snapshot for a transport and all its clones
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct GcsRoutes {
+    /// DirectPath data only
+    pub direct_path_alts: GcsRouteCounters,
+    /// Storage gRPC over TLS
+    pub grpc_tls: GcsRouteCounters,
+    /// XML and JSON object data
+    pub http: GcsRouteCounters,
+    /// Most recently dispatched data request
+    pub last_route: Option<GcsRoute>,
+    /// Most recent DirectPath data peer, if any
+    pub last_direct_peer: Option<DirectPathPeer>,
+    /// ADS streams started
+    pub ads_streams: u64,
+    /// Route lookups attempted
+    pub rls_requests: u64,
+    /// New backend connections attempted
+    pub alts_dials: u64,
+    /// Record protocol accepted by the most recent ALTS connection
+    pub alts_record: Option<&'static str>,
+    /// Storage calls sent with a transport-bound metadata token
+    pub bound_calls: u64,
+}
+
+impl GcsRoutes {
+    fn counters(&mut self, route: GcsRoute) -> &mut GcsRouteCounters {
+        match route {
+            GcsRoute::Http => &mut self.http,
+            GcsRoute::GrpcTls => &mut self.grpc_tls,
+            GcsRoute::DirectPathAlts => &mut self.direct_path_alts,
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Metrics(std::sync::Arc<std::sync::Mutex<GcsRoutes>>);
+
+impl Metrics {
+    fn update(&self) -> std::sync::MutexGuard<'_, GcsRoutes> {
+        self.0.lock().expect("route counters")
+    }
+    pub(crate) fn snapshot(&self) -> GcsRoutes {
+        *self.update()
+    }
+    pub(crate) fn read(&self, route: GcsRoute, n: u64) {
+        self.update().counters(route).read_bytes += n
+    }
+    pub(crate) fn write(&self, route: GcsRoute, n: u64) {
+        self.update().counters(route).write_bytes += n
+    }
+    pub(crate) fn start(&self, route: GcsRoute, peer: Option<DirectPathPeer>, write: bool) {
+        let mut s = self.update();
+        s.last_route = Some(route);
+        if peer.is_some() {
+            s.last_direct_peer = peer
+        }
+        let counts = s.counters(route);
+        if write {
+            counts.write_rpcs += 1
+        } else {
+            counts.read_rpcs += 1
+        }
+    }
+}
+
+#[cfg(feature = "gcs-grpc")]
+impl Metrics {
+    fn lookup(&self) {
+        self.update().rls_requests += 1
+    }
+    fn discovery(&self) {
+        self.update().ads_streams += 1
+    }
+    fn dial(&self) {
+        self.update().alts_dials += 1
+    }
 }

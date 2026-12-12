@@ -15,10 +15,10 @@ use tonic::{Request, Response, Status, Streaming};
 use tonic_prost::ProstCodec;
 
 pub(super) const ACCOUNT: &str = "storage@example.test";
-const KEY: [u8; 44] = [42; 44];
+pub(super) const KEY: [u8; 44] = [42; 44];
 const RECORD: &str = "ALTSRP_GCM_AES128_REKEY";
 
-struct Handshake;
+pub(super) struct Handshake;
 
 impl StreamingService<wire::HandshakerReq> for Handshake {
     type Response = wire::HandshakerResp;
