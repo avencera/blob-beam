@@ -1013,7 +1013,18 @@ mod tests {
                 io.write_all(reply.as_bytes()).await.unwrap();
             });
             let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe));
-            let Err(AttemptError::Fatal(error)) = transport.gcs(&auth).await else {
+            assert!(
+                transport
+                    .gcs(&auth)
+                    .await
+                    .is_ok_and(|client| client.grpc.is_none())
+            );
+            let preferred = Transport::new(TransportConfig {
+                gcs_transport: GcsTransportMode::Grpc,
+                ..TransportConfig::default()
+            })
+            .unwrap();
+            let Err(AttemptError::Fatal(error)) = preferred.gcs(&auth).await else {
                 panic!("expected a DirectPath setting error");
             };
             assert_eq!(
