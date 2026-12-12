@@ -4,7 +4,13 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
 ## Cloud Storage
 
-With `--gcs-transport grpc-tls` or `grpc`, the reader uses `GetObject` to select a
+On a Linux VM with the default Compute Engine account, `auto` and `grpc` prefer
+DirectPath for a bucket in the same region. A failed read can continue over TLS
+at the next byte of the selected generation. Use `grpc-directpath` to prohibit
+TLS data transfers. Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to skip discovery.
+`Transport::gcs_routes()` counts the bytes received on each route.
+
+With `grpc-directpath`, `grpc-tls`, `grpc` or automatic gRPC, the reader uses `GetObject` to select a
 generation and checksum, then runs parallel `ReadObject` requests. It checks the
 returned generation, absolute range, byte count and each supplied chunk CRC32C.
 It waits for successful trailers before it marks a range complete. An empty object
@@ -17,7 +23,7 @@ in any order across ranges. A redirect can change the read handle and routing to
 up to three times. The endpoint stays fixed. If the server denies this RPC, use
 `grpc-tls` for ordinary range reads.
 
-With `auto` or `http`, a `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
+With `http` or automatic HTTP, a `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
 CRC32C. If the size or checksum is missing, the reader asks the JSON API for that exact
 generation. Each range request sends `x-goog-if-generation-match`. A response must
 identify the selected generation and the exact byte range. The reader counts the bytes

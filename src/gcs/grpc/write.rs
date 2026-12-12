@@ -16,7 +16,7 @@ use super::wire::storage::{
     FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest, UploadId,
     WriteObjectSpec, WriteResponse, WriteStatus,
 };
-use super::{Client, RpcError, bucket_name, detail, failure, params, path, request};
+use super::{Client, Replay, RpcError, bucket_name, detail, failure, params, path, request};
 use crate::checksum::Crc32c;
 use crate::gcs::{GcsBucketName, Generation};
 use crate::retry::AttemptError;
@@ -152,7 +152,7 @@ impl Client {
                 write_object_spec: Some(spec),
             };
             let id: UploadId = self
-                .unary(bucket, "StartResumableWrite", req)
+                .unary(bucket, "StartResumableWrite", Replay::Rejected, req)
                 .await
                 .map_err(|e| classify(e, guarded))?;
             if id.upload_id.is_empty() {
@@ -185,7 +185,10 @@ impl Client {
             // select the revision even if another generation is now live
             if_generation_match: None,
         };
-        match self.unary(&id.bucket, "DeleteObject", req).await {
+        match self
+            .unary(&id.bucket, "DeleteObject", Replay::Rejected, req)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(RpcError::Status(e)) if e.code() == Code::NotFound => Ok(()),
             Err(e) => Err(e.attempt()),
@@ -195,7 +198,12 @@ impl Client {
     pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {
         let name = bucket_name(bucket);
         let r: Bucket = self
-            .unary(bucket, "GetBucket", GetBucketRequest { name: name.clone() })
+            .unary(
+                bucket,
+                "GetBucket",
+                Replay::Read,
+                GetBucketRequest { name: name.clone() },
+            )
             .await
             .map_err(RpcError::attempt)?;
         if r.name != name || r.storage_class.is_empty() {
@@ -210,7 +218,7 @@ impl Client {
         req: ComposeObjectRequest,
     ) -> Result<Object, Error> {
         let guarded = req.if_generation_match.is_some();
-        self.unary(bucket, "ComposeObject", req)
+        self.unary(bucket, "ComposeObject", Replay::publication(guarded), req)
             .await
             .map_err(|e| classify(e, guarded))
     }
@@ -230,6 +238,7 @@ impl Write {
             .unary(
                 &self.bucket,
                 "CancelResumableWrite",
+                Replay::Rejected,
                 UploadId {
                     upload_id: id.clone(),
                 },
@@ -269,6 +278,7 @@ impl Write {
             .unary(
                 &self.bucket,
                 "QueryWriteStatus",
+                Replay::Read,
                 UploadId {
                     upload_id: id.clone(),
                 },
@@ -297,7 +307,7 @@ impl Write {
         stop: Option<&FailureSignal>,
         retries: &mut u32,
     ) -> Result<Option<Progress>, Error> {
-        let client = self.client.clone();
+        let mut client = self.client.clone();
         let mut token = client.token().await.map_err(before_send)?;
         let mut refreshed = false;
         let mut redirects = 0;
@@ -306,23 +316,26 @@ impl Write {
             if stop.is_some_and(FailureSignal::is_stopped) {
                 return Ok(None);
             }
-            let (mut grpc, permit) = if let Some(stop) = stop {
+            let route = params(&self.bucket, true, self.routing.as_deref());
+            let acquire = client.acquire(Lane::Data, &self.bucket, "BidiWriteObject", &route);
+            let mut call = if let Some(stop) = stop {
                 tokio::select! {
                     biased;
                     () = stop.wait_stopped() => return Ok(None),
-                    acquired = client.pool.acquire(Lane::Data) => acquired,
+                    acquired = acquire => acquired,
                 }
             } else {
-                client.pool.acquire(Lane::Data).await
-            };
+                acquire.await
+            }
+            .map_err(before_send)?;
             let ready = if let Some(stop) = stop {
                 tokio::select! {
                     biased;
                     () = stop.wait_stopped() => return Ok(None),
-                    result = client.ready(&mut grpc) => result,
+                    result = client.ready(&mut call.grpc) => result,
                 }
             } else {
-                client.ready(&mut grpc).await
+                client.ready(&mut call.grpc).await
             };
             ready.map_err(before_send)?;
             if stop.is_some_and(FailureSignal::is_stopped) {
@@ -332,7 +345,9 @@ impl Write {
                 *retries += 1;
             }
             dispatched += 1;
-            let route = params(&self.bucket, true, self.routing.as_deref());
+            call.start(true);
+            let actual = call.route();
+            let metrics = client.pool.metrics.clone();
             let progress = count.clone();
             let activity = Arc::new(Notify::new());
             let sent = activity.clone();
@@ -340,6 +355,7 @@ impl Write {
             let messages =
                 tokio_stream::iter(window.messages(self.first.clone(), start)).map(move |msg| {
                     if let Some(data) = &msg.checksummed_data {
+                        metrics.write(actual, data.content.len() as u64);
                         progress(data.content.len() as u64);
                         sent.notify_one();
                     }
@@ -349,7 +365,8 @@ impl Write {
             let mut last = None;
             let result = {
                 let transfer = async {
-                    let mut replies = grpc
+                    let mut replies = call
+                        .grpc
                         .streaming(
                             req,
                             path("BidiWriteObject"),
@@ -367,6 +384,9 @@ impl Write {
                             activity.notify_one();
                         }
                     }
+                    if let Ok(Some(metadata)) = replies.trailers().await {
+                        call.report(&metadata)
+                    }
                     Ok::<_, RpcError>(())
                 };
                 // servers may withhold headers until the last frame of the window
@@ -380,7 +400,18 @@ impl Write {
                     }
                 }
             };
-            drop(permit);
+            drop(call.permit);
+            if call.backend.is_some()
+                && let Err(RpcError::Status(s)) = &result
+            {
+                log::debug!(target:"blob_beam::directpath","write {}",s.code() as i32);
+            }
+            if let Some(backend) = &call.backend
+                && let Err(RpcError::Status(s)) = &result
+                && (super::transient(s.code()) || s.code() == Code::Unauthenticated)
+            {
+                backend.failed(s.code())
+            }
             match result {
                 Ok(()) => {
                     return last.map(Some).ok_or_else(|| {
@@ -390,11 +421,31 @@ impl Write {
                 Err(RpcError::Status(_)) if matches!(last, Some(Progress::Complete(_))) => {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
-                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
-                    let replacement = client.refresh(token.as_ref()).await;
-                    if self.resumable() {
-                        token = replacement?;
+                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated => {
+                    let replacement = if call.backend.is_some() {
+                        let replay = Replay::publication(self.guarded && last.is_none());
+                        if client.pool.strict || (!self.resumable() && !replay.permits(s.code())) {
+                            return Err(classify(RpcError::Status(s), self.guarded));
+                        }
+                        // retain the generation guard or reconcile the session before changing routes
+                        self.client.direct = None;
+                        client.direct = None;
+                        self.routing = None;
+                        client.token().await
+                    } else {
+                        if refreshed {
+                            return Err(classify(RpcError::Status(s), self.guarded));
+                        }
                         refreshed = true;
+                        // never replay an unguarded single-shot TLS publication onto ALTS
+                        if !self.resumable() && !self.guarded {
+                            self.client.direct = None;
+                            client.direct = None;
+                        }
+                        client.refresh(token.as_ref()).await
+                    };
+                    if self.resumable() {
+                        replacement?;
                         // bytes may have persisted without a checkpoint reply; query before resending
                         match self.query(window).await {
                             Ok(Progress::Persisted(offset))
@@ -402,7 +453,10 @@ impl Write {
                             {
                                 return Ok(Some(Progress::Persisted(offset)));
                             }
-                            Ok(Progress::Persisted(_)) => {}
+                            Ok(Progress::Persisted(_)) => {
+                                // the status request may itself have refreshed the TLS token
+                                token = client.token().await?;
+                            }
                             Ok(progress) => return Ok(Some(progress)),
                             Err(QueryError::Transient(e)) => return Err(Error::Attempt(e)),
                             Err(QueryError::Refused(e)) => return Err(Error::QueryRefused(e)),
@@ -412,7 +466,6 @@ impl Write {
                         }
                     } else {
                         token = replacement.map_err(before_send)?;
-                        refreshed = true;
                     }
                 }
                 Err(RpcError::Status(s))

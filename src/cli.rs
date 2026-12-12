@@ -93,7 +93,7 @@ struct EngineArgs {
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
     #[arg(long, global = true)]
     http2: bool,
-    /// Cloud Storage transport (auto, http, grpc, grpc-tls or grpc-bidi)
+    /// Cloud Storage transport (auto, http, grpc, grpc-directpath, grpc-tls or grpc-bidi)
     #[arg(long, global = true, default_value = "auto")]
     gcs_transport: crate::gcs::GcsTransportMode,
     /// Spread new connections round-robin across a pool of each host's resolved addresses,

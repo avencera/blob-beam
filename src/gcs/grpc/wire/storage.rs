@@ -86,6 +86,8 @@ pub struct GetBucketRequest {
 
 #[derive(Clone, Message)]
 pub struct Bucket {
+    #[prost(string, tag = "5")]
+    pub location: String,
     #[prost(string, tag = "1")]
     pub name: String,
     #[prost(string, tag = "7")]

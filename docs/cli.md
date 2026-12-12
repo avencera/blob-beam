@@ -38,9 +38,19 @@ Use `--gcs-transport` for all native Cloud Storage operations in a command.
 
 | Value | Transport |
 |---|---|
-| `auto` (default), `http` | XML and JSON over HTTPS |
-| `grpc`, `grpc-tls` | Storage v2 over TLS, parallel `ReadObject` ranges and ordered writes |
+| `auto` (default) | Prefer DirectPath on Linux with the default VM account and gRPC support. Otherwise use HTTP |
+| `http` | XML and JSON over HTTPS |
+| `grpc` | Prefer DirectPath when eligible. Use gRPC over TLS if it is unavailable |
+| `grpc-directpath` | Require DirectPath with ALTS. Fail if no direct route is available |
+| `grpc-tls` | Storage v2 over TLS without DirectPath discovery |
 | `grpc-bidi` | Same TLS connection settings with `BidiReadObject` for buckets with access |
+
+DirectPath requires the default Compute Engine metadata service and permission to
+read the bucket location. The client checks that the VM and bucket share a region.
+Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to skip discovery. With this setting,
+`grpc` and the VM account path in `auto` use TLS. Strict DirectPath fails.
+Set the variable to `false` or remove it to permit discovery. Library callers can
+check actual data transfers with `Transport::gcs_routes()`.
 
 For example, run `blob-beam get gs://my-bucket/data/x.bin x.bin --gcs-transport grpc-tls`.
 The gRPC modes require the default `gcs-grpc` feature. A CLI built without it rejects

@@ -475,9 +475,9 @@ fn group_report_part_size(
                     !(len <= single_max && uploader.pool_fits(len)),
                 )
             }
-            super::UploadTarget::Gcs(_, policy) => (
+            super::UploadTarget::Gcs(target, policy) => (
                 super::Provider::Gcs,
-                super::gcs::multipart_for_report(uploader, len, *policy),
+                super::gcs::multipart_for_report(uploader, target, len, *policy),
             ),
         };
         if is_multipart {

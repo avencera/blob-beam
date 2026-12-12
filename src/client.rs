@@ -50,6 +50,7 @@ const WRITE_SLICE: usize = 64 * 1024;
 /// The shared HTTP client, owned by a [`crate::transport::Transport`]
 #[derive(Clone)]
 pub(crate) struct HttpClient {
+    pub(crate) routes: crate::gcs::Metrics,
     inner: Arc<ClientInner>,
     stall_timeout: Duration,
 }
@@ -88,6 +89,7 @@ impl std::fmt::Debug for HttpClient {
 /// A response with the redacted URL of the hop that produced it
 #[derive(Debug)]
 pub(crate) struct Response {
+    gcs_read: bool,
     pub(crate) inner: reqwest::Response,
     pub(crate) url: RedactedUrl,
 }
@@ -138,6 +140,7 @@ impl HttpClient {
         }
         let client = build_client(options, &resolver)?;
         Ok(Self {
+            routes: Default::default(),
             inner: Arc::new(ClientInner {
                 config: *options,
                 resolver,
@@ -198,9 +201,29 @@ impl HttpClient {
         target: &RemoteObject,
         headers: &HeaderMap,
     ) -> Result<Response, AttemptError> {
+        self.send_read(method, target, headers, false).await
+    }
+
+    pub(crate) async fn send_gcs(
+        &self,
+        method: Method,
+        target: &RemoteObject,
+        headers: &HeaderMap,
+    ) -> Result<Response, AttemptError> {
+        let data = method == Method::GET;
+        self.send_read(method, target, headers, data).await
+    }
+
+    async fn send_read(
+        &self,
+        method: Method,
+        target: &RemoteObject,
+        headers: &HeaderMap,
+        gcs_read: bool,
+    ) -> Result<Response, AttemptError> {
         let auth = AttemptAuth::for_request(target.auth()).await?;
         let response = self
-            .send_hops(method.clone(), target, headers, &auth)
+            .send_hops(method.clone(), target, headers, &auth, gcs_read)
             .await?;
         if response.status() != StatusCode::UNAUTHORIZED
             || response.url.origin_key() != target.url().origin_key()
@@ -210,7 +233,8 @@ impl HttpClient {
         match auth.after_unauthorized().await? {
             Some(refreshed) => {
                 drop(response);
-                self.send_hops(method, target, headers, &refreshed).await
+                self.send_hops(method, target, headers, &refreshed, gcs_read)
+                    .await
             }
             None => Ok(response),
         }
@@ -223,6 +247,7 @@ impl HttpClient {
         target: &RemoteObject,
         headers: &HeaderMap,
         auth: &AttemptAuth<'_>,
+        gcs_read: bool,
     ) -> Result<Response, AttemptError> {
         let origin = target.url().origin_key();
         let mut url = target.url().clone();
@@ -254,6 +279,9 @@ impl HttpClient {
                 .client()
                 .request(method.clone(), url.expose().clone())
                 .headers(hop_headers);
+            if gcs_read {
+                self.routes.start(crate::gcs::GcsRoute::Http, None, false)
+            }
             let response = match tokio::time::timeout(self.stall_timeout, request.send()).await {
                 Err(_) => {
                     return Err(AttemptError::transient(format!(
@@ -284,6 +312,7 @@ impl HttpClient {
                 else {
                     return Ok(Response {
                         inner: response,
+                        gcs_read,
                         url,
                     });
                 };
@@ -300,6 +329,7 @@ impl HttpClient {
             }
             return Ok(Response {
                 inner: response,
+                gcs_read,
                 url,
             });
         }
@@ -317,6 +347,14 @@ impl HttpClient {
     pub(crate) async fn send_write(
         &self,
         request: WriteRequest<'_>,
+    ) -> Result<WriteResponse, AttemptError> {
+        self.send_upload(request, false).await
+    }
+
+    pub(crate) async fn send_upload(
+        &self,
+        request: WriteRequest<'_>,
+        gcs_data: bool,
     ) -> Result<WriteResponse, AttemptError> {
         let WriteRequest {
             method,
@@ -336,6 +374,7 @@ impl HttpClient {
         }
         let attempt_auth = AttemptAuth::for_request(auth).await?;
         let parts = WriteParts {
+            gcs_data,
             method: &method,
             url,
             headers: &headers,
@@ -366,6 +405,7 @@ impl HttpClient {
         auth: &AttemptAuth<'_>,
     ) -> Result<WriteResponse, AttemptError> {
         let WriteParts {
+            gcs_data,
             method,
             url,
             headers,
@@ -380,6 +420,9 @@ impl HttpClient {
         headers.remove(TRANSFER_ENCODING);
         headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
         apply_auth(auth, method, url, &mut headers, body.payload()).map_err(AttemptError::Fatal)?;
+        if gcs_data {
+            self.routes.start(crate::gcs::GcsRoute::Http, None, true)
+        }
         let watch = Arc::new(BodyWatch::new(len));
         let counting = CountingBody {
             bytes: body.into_bytes(),
@@ -455,6 +498,7 @@ impl HttpClient {
             .read_body(
                 Response {
                     inner: response,
+                    gcs_read: false,
                     url: url.clone(),
                 },
                 response_limit,
@@ -492,6 +536,13 @@ impl HttpClient {
             ))),
             Ok(Ok(chunk)) => Ok(chunk),
         };
+        if response.gcs_read
+            && response.status().is_success()
+            && let Ok(Some(bytes)) = &result
+        {
+            self.routes
+                .read(crate::gcs::GcsRoute::Http, bytes.len() as u64);
+        }
         if result.is_err() {
             self.penalize(&response.url, response.inner.remote_addr());
         }
@@ -661,6 +712,7 @@ fn check_redirect(
 /// A write request's parts, borrowed so a `401` retry can send them again
 #[derive(Clone, Copy)]
 struct WriteParts<'a> {
+    gcs_data: bool,
     method: &'a Method,
     url: &'a RedactedUrl,
     headers: &'a HeaderMap,

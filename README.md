@@ -71,9 +71,13 @@ sending a matching file. HTTP uses parallel XML parts for large files. A guarded
 publish a temporary object with one conditional compose. See [GCS uploads](docs/uploads.md#google-cloud-storage)
 for bucket requirements and recovery.
 
-The default build includes `gcs-grpc`. Use `--gcs-transport grpc-tls` for Cloud Storage
-reads, listings and writes over TLS. `auto` keeps the HTTP path. For an HTTP-only CLI,
-install with `--no-default-features --features cli`.
+The default build includes `gcs-grpc`. On Linux Compute Engine VMs with an attached
+account, `auto` prefers DirectPath for a bucket in the same region. It can use gRPC
+over TLS if DirectPath is unavailable. Other credentials keep HTTP in `auto`.
+Use `--gcs-transport grpc-directpath` to require ALTS or `grpc-tls` to force TLS.
+Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to disable discovery. Check
+[`Transport::gcs_routes()`](docs/library.md#cloud-storage-routes) for actual data traffic.
+For an HTTP-only CLI, install with `--no-default-features --features cli`.
 
 ## What it handles
 

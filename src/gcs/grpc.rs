@@ -1,4 +1,4 @@
-//! Storage v2 over TLS, with per-call credentials and bounded streaming
+//! Storage v2 over TLS or ALTS, with per-call credentials and bounded streaming
 
 mod pool;
 mod read;
@@ -13,7 +13,7 @@ use eyre::{Result, ensure, eyre};
 use http::{HeaderMap, StatusCode, uri::PathAndQuery};
 use prost::Message;
 use tokio::time::timeout;
-use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
+use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue};
 use tonic_prost::ProstCodec;
 
 use super::{GcsBucketName, GcsSelection, GcsSnapshot, Generation};
@@ -29,17 +29,39 @@ use pool::Lane;
 pub(crate) use pool::Pool;
 use wire::storage::{GetObjectRequest, ListObjectsRequest, ListObjectsResponse, Object};
 
+#[derive(Clone, Copy)]
+enum Replay {
+    Read,
+    Rejected,
+    Never,
+}
+
+impl Replay {
+    fn publication(guarded: bool) -> Self {
+        if guarded { Self::Rejected } else { Self::Never }
+    }
+
+    fn permits(self, code: Code) -> bool {
+        match self {
+            Self::Read => transient(code) || code == Code::Unauthenticated,
+            Self::Rejected => code == Code::Unauthenticated,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Client {
     pub(crate) pool: Arc<Pool>,
+    pub(crate) direct: Option<Arc<super::direct::Router>>,
     pub(crate) auth: Option<BearerAuth>,
 }
 
-fn bucket_name(bucket: &GcsBucketName) -> String {
+pub(super) fn bucket_name(bucket: &GcsBucketName) -> String {
     format!("projects/_/buckets/{bucket}")
 }
 
-fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
+pub(super) fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
     let resource = bucket_name(bucket);
     let value = if bidi {
         resource
@@ -54,11 +76,15 @@ fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
     params
 }
 
-fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<T> {
-    let mut req = Request::new(message);
+pub(super) fn route<T>(req: &mut Request<T>, params: &str) {
     let mut routing = MetadataValue::try_from(params).expect("escaped routing header");
     routing.set_sensitive(true);
     req.metadata_mut().insert("x-goog-request-params", routing);
+}
+
+fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<T> {
+    let mut req = Request::new(message);
+    route(&mut req, params);
     if let Some(token) = token {
         let mut value =
             MetadataValue::try_from(token.header_value().as_bytes()).expect("checked token");
@@ -68,7 +94,7 @@ fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<
     req
 }
 
-fn path(method: &'static str) -> PathAndQuery {
+pub(super) fn path(method: &'static str) -> PathAndQuery {
     format!("/google.storage.v2.Storage/{method}")
         .parse()
         .expect("static RPC path")
@@ -144,8 +170,42 @@ impl Client {
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("GCS RPC stalled")))
     }
 
+    async fn acquire(
+        &self,
+        lane: Lane,
+        bucket: &GcsBucketName,
+        method: &str,
+        params: &str,
+    ) -> Result<pool::Call, AttemptError> {
+        if let Some(router) = &self.direct {
+            for _ in 0..2 {
+                let Some(selected) = router
+                    .select(bucket, method, params, self.pool.strict)
+                    .await
+                else {
+                    break;
+                };
+                let call = self.pool.acquire(lane, Some(selected)).await;
+                // the route may have rotated while admission waited for a permit
+                if call
+                    .backend
+                    .as_ref()
+                    .is_some_and(super::direct::Backend::current)
+                {
+                    return Ok(call);
+                }
+            }
+        }
+        if self.pool.strict {
+            return Err(AttemptError::fatal(eyre!(
+                "Cloud Storage DirectPath unavailable"
+            )));
+        }
+        Ok(self.pool.acquire(lane, None).await)
+    }
+
     // readiness failures precede dispatch, so a publication can safely be attempted again
-    async fn ready(&self, grpc: &mut Grpc<Channel>) -> Result<(), AttemptError> {
+    async fn ready(&self, grpc: &mut Grpc<super::direct::Payload>) -> Result<(), AttemptError> {
         timeout(self.pool.timeout, grpc.ready())
             .await
             .map_err(|_| failure(Code::DeadlineExceeded))?
@@ -156,24 +216,55 @@ impl Client {
         &self,
         bucket: &GcsBucketName,
         method: &'static str,
+        replay: Replay,
         message: M,
     ) -> Result<R, RpcError> {
         let mut token = self.token().await?;
         let params = params(bucket, false, None);
         let mut refreshed = false;
+        let mut tls_only = false;
         loop {
-            let (mut grpc, permit) = self.pool.acquire(Lane::Control).await;
+            let mut call = if tls_only {
+                self.pool.acquire(Lane::Control, None).await
+            } else {
+                self.acquire(Lane::Control, bucket, method, &params).await?
+            };
             let req = request(message.clone(), &params, token.as_ref());
-            self.ready(&mut grpc).await?;
+            self.ready(&mut call.grpc).await?;
             let result = self
-                .timed(grpc.unary(req, path(method), ProstCodec::default()))
+                .timed(call.grpc.unary(req, path(method), ProstCodec::default()))
                 .await;
-            drop(permit);
+            drop(call.permit);
+            if let Some(backend) = &call.backend {
+                match &result {
+                    Ok(reply) => backend.report(reply.metadata()),
+                    Err(s) => {
+                        log::debug!(target:"blob_beam::directpath","unary {}",s.code() as i32);
+                        if transient(s.code()) || s.code() == Code::Unauthenticated {
+                            backend.failed(s.code())
+                        }
+                    }
+                }
+            }
             match result {
                 Ok(reply) => return Ok(reply.into_inner()),
-                Err(e) if e.code() == Code::Unauthenticated && !refreshed => {
+                Err(e)
+                    if call.backend.is_some() && !self.pool.strict && replay.permits(e.code()) =>
+                {
+                    token = self.token().await?;
+                    tls_only = true;
+                }
+                Err(e)
+                    if call.backend.is_none()
+                        && e.code() == Code::Unauthenticated
+                        && !refreshed =>
+                {
                     token = self.refresh(token.as_ref()).await?;
                     refreshed = true;
+                    // never replay an unguarded TLS publication onto ALTS if DirectPath recovers
+                    if matches!(replay, Replay::Never) {
+                        tls_only = true;
+                    }
                 }
                 Err(e) => return Err(RpcError::Status(e)),
             }
@@ -193,7 +284,7 @@ impl Client {
             generation,
             if_generation_match,
         };
-        let reply: Result<Object, _> = self.unary(&id.bucket, "GetObject", req).await;
+        let reply: Result<Object, _> = self.unary(&id.bucket, "GetObject", Replay::Read, req).await;
         let status = |code| {
             StatusError::new(
                 code,
@@ -257,7 +348,7 @@ impl Client {
             page_size: 100,
         };
         let page: ListObjectsResponse = self
-            .unary(bucket, "ListObjects", req)
+            .unary(bucket, "ListObjects", Replay::Read, req)
             .await
             .map_err(RpcError::attempt)?;
         let objects = page
@@ -448,7 +539,12 @@ mod tests {
 
         let probe = MetadataProbe::new(MetadataServer::new(&format!("http://{meta_addr}"))?);
         let client = Client {
-            pool: Arc::new(Pool::new(&TransportConfig::default(), Some(storage_addr))),
+            direct: None,
+            pool: Arc::new(Pool::with_metrics(
+                Default::default(),
+                &TransportConfig::default(),
+                Some(storage_addr),
+            )),
             auth: Some(BearerAuth::MetadataOrUnsigned(probe)),
         };
         let bucket = "bucket".parse()?;

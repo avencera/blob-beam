@@ -1,35 +1,377 @@
 //! Private DirectPath admission and authenticated transport
 
+// only static labels, protocol enums and status codes belong in discovery diagnostics
+macro_rules! diagnostic {
+    ($($arg:tt)*) => { log::debug!(target: "blob_beam::directpath", $($arg)*) };
+}
+
+mod ads;
 mod alts;
 mod connector;
+mod picker;
 mod record;
+mod rls;
+
 use super::grpc::wire::handshaker;
 
-use crate::gcs_auth::{
-    GcsTokenProvider,
-    alts::{AltsBound, DefaultGce, Field, ReacquireTls},
-};
+use super::{DirectPathPeer, GcsBucketName, Metrics};
+use crate::gcs_auth::alts::{AltsBound, DefaultGce, Field, ReacquireTls};
+use crate::source::BearerToken;
 use alts::AltsHandshakeConfig;
 use connector::AltsConnector;
 use futures::future::BoxFuture;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::time::{Instant, timeout};
 use tonic::body::Body;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tower_service::Service;
+
+fn peer_class(peer: SocketAddr) -> Option<DirectPathPeer> {
+    if peer.port() == 0 {
+        return None;
+    }
+    match peer.ip() {
+        IpAddr::V4(ip) if matches!(ip.octets(), [34, 126, 0..64, _]) => Some(DirectPathPeer::Ipv4),
+        IpAddr::V6(ip) if matches!(ip.segments(), [0x2001, 0x4860, 0x8040..0x8080, ..]) => {
+            Some(DirectPathPeer::Ipv6)
+        }
+        _ => None,
+    }
+}
+
+fn tls(url: &'static str) -> Channel {
+    Endpoint::from_static(url)
+        .tls_config(ClientTlsConfig::new().with_webpki_roots())
+        .expect("fixed TLS endpoint")
+        .connect_lazy()
+}
+
+#[derive(Clone)]
+struct Control {
+    ads: Channel,
+    rls: Channel,
+    provider: DefaultGce,
+    metrics: Metrics,
+    ipv6: bool,
+}
+
+impl Control {
+    async fn request<T>(&self, msg: T) -> Option<tonic::Request<T>> {
+        let token = self.provider.token().await.ok()?;
+        Self::authorized(msg, &token)
+    }
+
+    fn authorized<T>(msg: T, token: &BearerToken) -> Option<tonic::Request<T>> {
+        let mut req = tonic::Request::new(msg);
+        let value = token.header_value();
+        let mut auth = tonic::metadata::MetadataValue::try_from(value.as_bytes()).ok()?;
+        auth.set_sensitive(true);
+        req.metadata_mut().insert("authorization", auth);
+        Some(req)
+    }
+
+    async fn region(&self, bucket: &GcsBucketName) -> Option<String> {
+        use super::grpc::{
+            bucket_name, params, path, route,
+            wire::storage::{Bucket, GetBucketRequest},
+        };
+        let name = bucket_name(bucket);
+        let mut token = self.provider.token().await.ok()?;
+        let mut refreshed = false;
+        loop {
+            let mut req = Self::authorized(GetBucketRequest { name: name.clone() }, &token)?;
+            route(&mut req, &params(bucket, false, None));
+            let mut grpc = tonic::client::Grpc::new(self.rls.clone());
+            grpc.ready().await.ok()?;
+            let reply: Result<tonic::Response<Bucket>, tonic::Status> = grpc
+                .unary(req, path("GetBucket"), tonic_prost::ProstCodec::default())
+                .await;
+            match reply {
+                Ok(reply) => {
+                    let reply = reply.into_inner();
+                    return (reply.name == name && !reply.location.is_empty())
+                        .then_some(reply.location);
+                }
+                Err(s) if s.code() == tonic::Code::Unauthenticated && !refreshed => {
+                    token = self.provider.refresh(&token).await.ok()?;
+                    refreshed = true;
+                }
+                Err(s) => {
+                    diagnostic!("region {}", s.code() as i32);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+struct Live {
+    discovery: OnceLock<ads::Discovery>,
+    eligible: DirectPathEligibility,
+}
+
+struct Connection {
+    opened: Instant,
+    channel: OnceCell<Channel>,
+}
+
+const CHANNELS: usize = 8;
+const BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+enum Availability {
+    #[default]
+    Cold,
+    Ready(Instant),
+    TlsOnly(Instant),
+}
+
+#[derive(Default)]
+struct BucketRoute {
+    location: OnceCell<String>,
+    availability: std::sync::Mutex<Availability>,
+}
+
+impl BucketRoute {
+    fn available(&self, now: Instant) -> bool {
+        !matches!(*self.availability.lock().expect("route"), Availability::TlsOnly(until) if until > now)
+    }
+
+    fn backoff(&self, started: Instant) {
+        let mut state = self.availability.lock().expect("route");
+        // a slow discovery attempt must not override a newer successful selection
+        if !matches!(*state, Availability::Ready(at) if at > started) {
+            *state = Availability::TlsOnly(Instant::now() + BACKOFF);
+        }
+    }
+}
+
+pub(crate) struct Router {
+    control: Control,
+    live: OnceCell<Live>,
+    regions: Mutex<std::collections::HashMap<GcsBucketName, (Instant, Arc<BucketRoute>)>>,
+    connections: Mutex<std::collections::HashMap<SocketAddr, Arc<Connection>>>,
+    max_age: Option<Duration>,
+}
+
+pub(crate) struct Selected {
+    pub payload: Payload,
+    pub backend: Backend,
+}
+
+pub(crate) struct Backend {
+    pick: ads::Pick,
+    route: Arc<BucketRoute>,
+    bound: AltsBound,
+    token: BearerToken,
+}
+
+impl Backend {
+    pub fn current(&self) -> bool {
+        self.pick.current()
+    }
+    pub fn class(&self) -> DirectPathPeer {
+        peer_class(self.pick.peer.addr).expect("validated backend")
+    }
+    pub fn failed(&self, code: tonic::Code) {
+        if code == tonic::Code::Unauthenticated {
+            self.bound.invalidate(&self.token);
+            self.route.backoff(Instant::now());
+        } else {
+            self.pick.peer.failed()
+        }
+    }
+    pub fn report(&self, trailers: &tonic::metadata::MetadataMap) {
+        self.pick.peer.report(trailers)
+    }
+}
+
+impl Router {
+    pub(crate) fn new(provider: DefaultGce, metrics: Metrics, max_age: Option<Duration>) -> Self {
+        Self {
+            control: Control {
+                provider,
+                metrics,
+                ipv6: false,
+                ads: tls("https://directpath-pa.googleapis.com:443"),
+                rls: tls("https://storage.googleapis.com:443"),
+            },
+            live: OnceCell::new(),
+            regions: Mutex::default(),
+            connections: Mutex::default(),
+            max_age,
+        }
+    }
+
+    async fn bucket_route(&self, bucket: &GcsBucketName) -> Arc<BucketRoute> {
+        let mut regions = self.regions.lock().await;
+        let now = Instant::now();
+        regions.retain(|_, (deadline, _)| *deadline > now);
+        regions
+            .entry(bucket.clone())
+            .or_insert_with(|| (now + Duration::from_secs(300), Arc::default()))
+            .1
+            .clone()
+    }
+
+    async fn local(
+        &self,
+        bucket: &GcsBucketName,
+        location: &OnceCell<String>,
+    ) -> Result<Option<(&Live, &ads::Discovery)>, ()> {
+        let region = location
+            .get_or_try_init(|| async {
+                let region = self.control.region(bucket).await;
+                diagnostic!("location {}", region.is_some());
+                region.ok_or(())
+            })
+            .await?;
+        let live = self
+            .live
+            .get_or_try_init(|| async {
+                let eligible = DirectPathEligibility::check(Some(self.control.provider.clone()))
+                    .await
+                    .inspect_err(|e| diagnostic!("admission {e:?}"))
+                    .map_err(|_| ())?;
+                diagnostic!("eligible");
+                Ok::<_, ()>(Live {
+                    discovery: OnceLock::new(),
+                    eligible,
+                })
+            })
+            .await?;
+        if !live.eligible.serves(region) {
+            return Ok(None);
+        }
+        let discovery = live.discovery.get_or_init(|| {
+            let mut control = self.control.clone();
+            control.ipv6 = live.eligible.ipv6;
+            ads::Discovery::start(control, live.eligible.zone.clone())
+        });
+        Ok(Some((live, discovery)))
+    }
+
+    async fn connection(&self, live: &Live, peer: &picker::Peer) -> Option<Channel> {
+        let slot = {
+            let mut slots = self.connections.lock().await;
+            if let Some(age) = self.max_age {
+                slots.retain(|_, s| s.opened.elapsed() < age)
+            }
+            if slots.len() >= CHANNELS
+                && !slots.contains_key(&peer.addr)
+                && let Some(old) = slots
+                    .iter()
+                    .min_by_key(|(_, s)| s.opened)
+                    .map(|(addr, _)| *addr)
+            {
+                slots.remove(&old);
+            }
+            slots
+                .entry(peer.addr)
+                .or_insert_with(|| {
+                    Arc::new(Connection {
+                        opened: Instant::now(),
+                        channel: OnceCell::new(),
+                    })
+                })
+                .clone()
+        };
+        slot.channel
+            .get_or_try_init(|| async {
+                self.control.metrics.dial();
+                live.eligible.connect(peer.addr).await.map(|alts| {
+                    self.control.metrics.update().alts_record = Some(alts::PROTOCOL);
+                    alts.channel
+                })
+            })
+            .await
+            .ok()
+            .cloned()
+    }
+
+    pub(crate) async fn select(
+        &self,
+        bucket: &GcsBucketName,
+        method: &str,
+        params: &str,
+        strict: bool,
+    ) -> Option<Selected> {
+        let wait = Duration::from_secs(if strict { 12 } else { 2 });
+        let route = self.bucket_route(bucket).await;
+        let started = Instant::now();
+        if !strict && !route.available(started) {
+            return None;
+        }
+        let result = timeout(wait, async {
+            let Some((live, discovery)) = self.local(bucket, &route.location).await? else {
+                return Ok(None);
+            };
+            for _ in 0..2 {
+                let Some(pick) = discovery.pick(method, params).await else {
+                    return Ok(None);
+                };
+                let Some(channel) = self.connection(live, &pick.peer).await else {
+                    pick.peer.failed();
+                    continue;
+                };
+                let (payload, token) = AltsChannel {
+                    channel,
+                    bound: &live.eligible.bound,
+                }
+                .prepare_with_token(pick.header.clone(), self.control.metrics.clone())
+                .await
+                .inspect_err(|_| diagnostic!("bound refused"))
+                .map_err(|_| ())?;
+                if !pick.current() {
+                    continue;
+                }
+                return Ok(Some(Selected {
+                    payload,
+                    backend: Backend {
+                        pick,
+                        route: route.clone(),
+                        bound: live.eligible.bound.clone(),
+                        token,
+                    },
+                }));
+            }
+            Err::<_, ()>(())
+        })
+        .await;
+        match result {
+            Ok(Ok(selected)) => {
+                if selected.is_some() {
+                    let now = Instant::now();
+                    let mut state = route.availability.lock().expect("route");
+                    if !matches!(*state, Availability::TlsOnly(until) if until > now) {
+                        *state = Availability::Ready(now);
+                    }
+                }
+                selected
+            }
+            _ => {
+                if !strict {
+                    route.backoff(started);
+                }
+                None
+            }
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ineligible {
     Credentials,
     Host,
-    Disabled,
     Bootstrap,
     Metadata,
     Universe,
-    Locality,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "zone and IPv6 feed discovery"))]
 pub(crate) struct DirectPathEligibility {
     pub(crate) zone: String,
     pub(crate) ipv6: bool,
@@ -37,41 +379,35 @@ pub(crate) struct DirectPathEligibility {
 }
 
 impl DirectPathEligibility {
-    #[expect(dead_code, reason = "discovery will supply the serving region")]
-    pub(crate) async fn check(
-        provider: Option<&GcsTokenProvider>,
-        region: &str,
-    ) -> Result<Self, Ineligible> {
+    fn serves(&self, region: &str) -> bool {
+        self.zone
+            .rsplit_once('-')
+            .is_some_and(|(local, _)| local.eq_ignore_ascii_case(region))
+    }
+
+    pub(crate) async fn check(provider: Option<DefaultGce>) -> Result<Self, Ineligible> {
         if !cfg!(target_os = "linux") {
             return Err(Ineligible::Host);
         }
         let product = tokio::fs::read_to_string("/sys/class/dmi/id/product_name")
             .await
             .map_err(|_| Ineligible::Host)?;
-        Self::admit(provider, region, &product, |key| {
+        Self::admit(provider, &product, |key| {
             std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
         })
         .await
     }
 
     async fn admit(
-        provider: Option<&GcsTokenProvider>,
-        region: &str,
+        provider: Option<DefaultGce>,
         product: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, Ineligible> {
-        let source = provider
-            .and_then(DefaultGce::selected)
-            .ok_or(Ineligible::Credentials)?;
+        let source = provider.ok_or(Ineligible::Credentials)?;
         if env("GCE_METADATA_HOST").is_some()
             || !matches!(product.trim(), "Google" | "Google Compute Engine")
         {
             return Err(Ineligible::Host);
-        }
-        if env("GOOGLE_CLOUD_DISABLE_DIRECT_PATH")
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-        {
-            return Err(Ineligible::Disabled);
         }
         if env("GRPC_XDS_BOOTSTRAP").is_some() || env("GRPC_XDS_BOOTSTRAP_CONFIG").is_some() {
             return Err(Ineligible::Bootstrap);
@@ -85,7 +421,7 @@ impl DirectPathEligibility {
             source.metadata(Field::Ipv6)
         )
         .map_err(|_| Ineligible::Metadata)?;
-        if universe.trim() != "googleapis.com" {
+        if !matches!(universe.trim(), "" | "googleapis.com") {
             return Err(Ineligible::Universe);
         }
         let ["projects", project, "zones", name] =
@@ -94,14 +430,11 @@ impl DirectPathEligibility {
             return Err(Ineligible::Metadata);
         };
         if project.is_empty()
-            || region.is_empty()
             || !name.rsplit_once('-').is_some_and(|(prefix, suffix)| {
-                prefix.eq_ignore_ascii_case(region)
-                    && suffix.len() == 1
-                    && suffix.as_bytes()[0].is_ascii_lowercase()
+                !prefix.is_empty() && suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_lowercase()
             })
         {
-            return Err(Ineligible::Locality);
+            return Err(Ineligible::Metadata);
         }
         Ok(Self {
             zone: name.to_owned(),
@@ -112,26 +445,12 @@ impl DirectPathEligibility {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only discovery can select a backend")
-    )]
-    pub(crate) async fn connect(
-        &self,
-        peer: SocketAddr,
-        account: &str,
-    ) -> Result<AltsChannel<'_>, ReacquireTls> {
-        // only DirectPath backend networks may receive the handshaker's first flight
-        let allowed = match peer.ip() {
-            IpAddr::V4(ip) => matches!(ip.octets(), [34, 126, 0..64, _]),
-            IpAddr::V6(ip) => {
-                self.ipv6 && matches!(ip.segments(), [0x2001, 0x4860, 0x8040..0x8080, ..])
-            }
-        };
-        if !allowed || peer.port() == 0 {
+    async fn connect(&self, peer: SocketAddr) -> Result<AltsChannel<'_>, ReacquireTls> {
+        peer_class(peer).ok_or(ReacquireTls)?;
+        if peer.is_ipv6() && !self.ipv6 {
             return Err(ReacquireTls);
         }
-        let config = AltsHandshakeConfig::new(account).map_err(|_| ReacquireTls)?;
+        let config = AltsHandshakeConfig::new(None).map_err(|_| ReacquireTls)?;
         self.dial(peer, config).await
     }
 
@@ -158,15 +477,53 @@ pub(crate) struct AltsChannel<'a> {
 // a prepared service can send exactly one storage RPC with its own bound token
 pub(crate) struct Payload {
     channel: Channel,
-    authorization: Option<http::HeaderValue>,
+    credentials: Credentials,
+}
+enum Credentials {
+    Tls,
+    Direct {
+        authorization: Option<http::HeaderValue>,
+        metrics: Metrics,
+        header: Option<http::HeaderValue>,
+    },
 }
 
 impl AltsChannel<'_> {
-    pub(super) async fn prepare(&self) -> Result<Payload, ReacquireTls> {
-        Ok(Payload {
+    pub(super) async fn prepare_with_token(
+        &self,
+        header: Option<http::HeaderValue>,
+        metrics: Metrics,
+    ) -> Result<(Payload, BearerToken), ReacquireTls> {
+        let token = self.bound.token().await?;
+        let payload = Payload {
             channel: self.channel.clone(),
-            authorization: Some(self.bound.authorization().await?),
-        })
+            credentials: Credentials::Direct {
+                authorization: Some(token.header_value()),
+                header,
+                metrics,
+            },
+        };
+        Ok((payload, token))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn prepare(
+        &self,
+        header: Option<http::HeaderValue>,
+        metrics: Metrics,
+    ) -> Result<Payload, ReacquireTls> {
+        self.prepare_with_token(header, metrics)
+            .await
+            .map(|(payload, _)| payload)
+    }
+}
+
+impl Payload {
+    pub(super) fn tls(channel: Channel) -> Self {
+        Self {
+            channel,
+            credentials: Credentials::Tls,
+        }
     }
 }
 
@@ -180,17 +537,29 @@ impl Service<http::Request<Body>> for Payload {
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        let Some(value) = self.authorization.take().filter(|_| {
+        if let Credentials::Direct {
+            metrics,
+            authorization,
+            header,
+        } = &mut self.credentials
+        {
+            let Some(value) = authorization.take().filter(|_| {
+                request
+                    .uri()
+                    .path()
+                    .starts_with("/google.storage.v2.Storage/")
+            }) else {
+                return Box::pin(async { Err(std::io::Error::other("invalid ALTS payload RPC")) });
+            };
             request
-                .uri()
-                .path()
-                .starts_with("/google.storage.v2.Storage/")
-        }) else {
-            return Box::pin(async { Err(std::io::Error::other("invalid ALTS payload RPC")) });
-        };
-        request
-            .headers_mut()
-            .insert(http::header::AUTHORIZATION, value);
+                .headers_mut()
+                .insert(http::header::AUTHORIZATION, value);
+            metrics.update().bound_calls += 1;
+            diagnostic!("bound sent");
+            if let Some(data) = header.take() {
+                request.headers_mut().insert("x-google-rls-data", data);
+            }
+        }
         let response = self.channel.call(request);
         Box::pin(async move { response.await.map_err(std::io::Error::other) })
     }
@@ -202,9 +571,11 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
+    include!("../../tests/e2e/gcs_direct_mock.rs");
     use super::{DirectPathEligibility, Ineligible, ReacquireTls, alts, test_support as mock};
     use crate::TransportConfig;
     use crate::gcs::grpc::Pool;
+    use crate::gcs_auth::alts::DefaultGce;
     use crate::gcs_auth::{
         CredentialsFile, GcsTokenProvider, MetadataServer, alts::test_support::attached,
     };
@@ -220,6 +591,14 @@ mod tests {
     const TOKEN: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
 
     async fn identity(bound_ok: bool, flavor: &str) -> (GcsTokenProvider, Arc<Mutex<Vec<String>>>) {
+        instance(bound_ok, flavor, false).await
+    }
+
+    async fn instance(
+        bound_ok: bool,
+        flavor: &str,
+        defaults: bool,
+    ) -> (GcsTokenProvider, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let probe = attached(listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -239,7 +618,14 @@ mod tests {
                 );
                 let path = request.split_whitespace().nth(1).unwrap();
                 log.lock().unwrap().push(path.to_string());
+                if defaults && (path.ends_with("/universe-domain") || path.ends_with("/ipv6s")) {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nMetadata-Flavor: Google\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
                 let body = match path {
+                    TOKEN if log.lock().unwrap().iter().filter(|p| *p == TOKEN).count() > 1 => {
+                        r#"{"access_token":"replacement","expires_in":3600,"token_type":"Bearer"}"#
+                    }
                     TOKEN => {
                         r#"{"access_token":"ordinary","expires_in":3600,"token_type":"Bearer"}"#
                     }
@@ -268,6 +654,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_universe_and_ipv6_use_gce_defaults() {
+        let (provider, _) = instance(true, "Google", true).await;
+        let eligible =
+            DirectPathEligibility::admit(DefaultGce::selected(&provider), "Google", |_| None)
+                .await
+                .unwrap();
+        assert_eq!(eligible.zone, "us-central1-a");
+        assert!(!eligible.ipv6);
+    }
+
+    #[tokio::test]
     async fn require_default_identity_and_trusted_locality() {
         let user = serde_json::json!({"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"refresh"});
         let service = serde_json::json!({"type":"service_account","client_email":"sa@example.test","private_key":include_str!("../../tests/fixtures/cf-test-pkcs8.pem")});
@@ -287,9 +684,13 @@ mod tests {
             Some(file(service)),
         ] {
             assert_eq!(
-                DirectPathEligibility::admit(provider.as_ref(), "us-central1", "Google", |_| None)
-                    .await
-                    .err(),
+                DirectPathEligibility::admit(
+                    provider.as_ref().and_then(DefaultGce::selected),
+                    "Google",
+                    |_| None
+                )
+                .await
+                .err(),
                 Some(Ineligible::Credentials)
             );
         }
@@ -301,12 +702,6 @@ mod tests {
                 "GCE_METADATA_HOST",
                 "metadata.google.internal",
                 Ineligible::Host,
-            ),
-            (
-                "Google",
-                "GOOGLE_CLOUD_DISABLE_DIRECT_PATH",
-                "true",
-                Ineligible::Disabled,
             ),
             (
                 "Google",
@@ -328,7 +723,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                DirectPathEligibility::admit(Some(&provider), "us-central1", product, |k| (k
+                DirectPathEligibility::admit(DefaultGce::selected(&provider), product, |k| (k
                     == key)
                     .then(|| value.to_owned()))
                 .await
@@ -337,15 +732,16 @@ mod tests {
             );
         }
         assert_eq!(requests.lock().unwrap().as_slice(), [TOKEN]);
-        assert_eq!(
-            DirectPathEligibility::admit(Some(&provider), "us-central2", "Google", |_| None)
+        let admitted =
+            DirectPathEligibility::admit(DefaultGce::selected(&provider), "Google", |_| None)
                 .await
-                .err(),
-            Some(Ineligible::Locality)
-        );
+                .unwrap();
+        assert!(!admitted.serves("us-central2"));
+        assert!(!admitted.serves("US"));
+        assert!(admitted.serves("US-CENTRAL1"));
         let (impostor, _) = identity(true, "other").await;
         assert_eq!(
-            DirectPathEligibility::admit(Some(&impostor), "us-central1", "Google", |_| None)
+            DirectPathEligibility::admit(DefaultGce::selected(&impostor), "Google", |_| None)
                 .await
                 .err(),
             Some(Ineligible::Metadata)
@@ -355,19 +751,24 @@ mod tests {
     #[tokio::test]
     async fn alts_pool_binds_only_payload_calls_and_fails_before_dispatch() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let pool = Pool::new(
+            let pool = Pool::with_metrics(
+                Default::default(),
                 &TransportConfig {
                     connections: 1.try_into().unwrap(),
                     ..Default::default()
                 },
                 None,
             );
+            let acquire = async |channel: &super::AltsChannel<'_>| {
+                let grpc =
+                    tonic::client::Grpc::new(channel.prepare(None, Default::default()).await?);
+                Ok::<_, ReacquireTls>((grpc, pool.data_permit().await))
+            };
             let mut occupied = None;
             for allowed in [true, false] {
                 let (provider, log) = identity(allowed, "Google").await;
                 let eligible = DirectPathEligibility::admit(
-                    Some(&provider),
-                    "US-CENTRAL1",
+                    DefaultGce::selected(&provider),
                     "Google Compute Engine\n",
                     |_| None,
                 )
@@ -376,15 +777,12 @@ mod tests {
                 assert_eq!(eligible.zone, "us-central1-a");
                 assert!(eligible.ipv6);
                 let (local, peer, mut calls) = mock::start().await;
-                assert_eq!(
-                    eligible.connect(peer, mock::ACCOUNT).await.err(),
-                    Some(ReacquireTls)
-                );
+                assert_eq!(eligible.connect(peer).await.err(), Some(ReacquireTls));
                 let config = alts::test_support::local(local, mock::ACCOUNT);
                 let channel = eligible.dial(peer, config).await.unwrap();
                 if allowed {
                     for _ in 0..2 {
-                        let (mut grpc, _permit) = pool.acquire_alts(&channel).await.unwrap();
+                        let (mut grpc, _permit) = acquire(&channel).await.unwrap();
                         grpc.ready().await.unwrap();
                         let mut request = Request::new(mock::GetObject {
                             name: "x".repeat(9000),
@@ -404,12 +802,11 @@ mod tests {
                         assert_eq!(object.name, "x".repeat(9000));
                         assert_eq!(calls.recv().await, Some(()));
                     }
-                    occupied = Some(pool.acquire_alts(&channel).await.unwrap().1);
+                    occupied = Some(acquire(&channel).await.unwrap().1);
                 } else {
                     // a failed token request must not queue behind the only data permit
                     let result =
-                        tokio::time::timeout(Duration::from_secs(1), pool.acquire_alts(&channel))
-                            .await;
+                        tokio::time::timeout(Duration::from_secs(1), acquire(&channel)).await;
                     assert_eq!(
                         result.expect("blocked on data capacity").err(),
                         Some(ReacquireTls)

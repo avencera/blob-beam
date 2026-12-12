@@ -1,7 +1,7 @@
 //! Storage v2 contracts on a local tonic service
 
 #[path = "gcs_grpc_live.rs"]
-mod live;
+pub(super) mod live;
 #[path = "../../src/gcs/grpc/wire/status.rs"]
 mod status;
 #[path = "../../src/gcs/grpc/wire/storage.rs"]

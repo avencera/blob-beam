@@ -10,8 +10,8 @@ use tonic::client::Grpc;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::TransportConfig;
-use crate::gcs::direct::{AltsChannel, Payload};
-use crate::gcs_auth::alts::ReacquireTls;
+use crate::gcs::direct::{Backend, Payload, Selected};
+use crate::gcs::{GcsRoute, GcsTransportMode, Metrics};
 
 pub(super) const PAYLOAD: usize = 2 << 20;
 const ENVELOPE: usize = PAYLOAD + (128 << 10);
@@ -33,6 +33,8 @@ impl Slot {
 }
 
 pub(crate) struct Pool {
+    pub(super) metrics: Metrics,
+    pub(super) strict: bool,
     endpoint: Endpoint,
     max_age: Option<Duration>,
     data: Vec<Mutex<Slot>>,
@@ -43,24 +45,14 @@ pub(crate) struct Pool {
     pub(super) timeout: Duration,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Lane {
     Data,
     Control,
 }
 
 impl Pool {
-    #[cfg_attr(not(test), expect(dead_code, reason = "awaiting DirectPath discovery"))]
-    pub(crate) async fn acquire_alts(
-        &self,
-        channel: &AltsChannel<'_>,
-    ) -> Result<(Grpc<Payload>, OwnedSemaphorePermit), ReacquireTls> {
-        let grpc = Grpc::new(channel.prepare().await?)
-            .max_decoding_message_size(ENVELOPE)
-            .max_encoding_message_size(ENVELOPE);
-        Ok((grpc, self.data_permit().await))
-    }
-
-    async fn data_permit(&self) -> OwnedSemaphorePermit {
+    pub(crate) async fn data_permit(&self) -> OwnedSemaphorePermit {
         self.bytes
             .clone()
             .acquire_many_owned((ENVELOPE + PAYLOAD) as u32)
@@ -68,8 +60,11 @@ impl Pool {
             .expect("pool never closes")
     }
 
-    pub(crate) fn new(config: &TransportConfig, emulator: Option<SocketAddr>) -> Self {
-        let timeout = config.stall_timeout;
+    pub(crate) fn with_metrics(
+        metrics: Metrics,
+        config: &TransportConfig,
+        emulator: Option<SocketAddr>,
+    ) -> Self {
         let endpoint = match emulator {
             Some(addr) => {
                 Endpoint::from_shared(format!("http://{addr}")).expect("loopback address")
@@ -77,13 +72,23 @@ impl Pool {
             None => Endpoint::from_static("https://storage.googleapis.com:443")
                 .tls_config(ClientTlsConfig::new().with_webpki_roots())
                 .expect("static storage TLS endpoint"),
-        }
-        .connect_timeout(timeout)
-        .tcp_nodelay(true)
-        .http2_adaptive_window(false)
-        .initial_stream_window_size(16 << 20)
-        .initial_connection_window_size(64 << 20)
-        .buffer_size(STREAMS);
+        };
+        Self::from_endpoint(metrics, config, endpoint)
+    }
+
+    pub(crate) fn from_endpoint(
+        metrics: Metrics,
+        config: &TransportConfig,
+        endpoint: Endpoint,
+    ) -> Self {
+        let timeout = config.stall_timeout;
+        let endpoint = endpoint
+            .connect_timeout(timeout)
+            .tcp_nodelay(true)
+            .http2_adaptive_window(false)
+            .initial_stream_window_size(16 << 20)
+            .initial_connection_window_size(64 << 20)
+            .buffer_size(STREAMS);
 
         let count = config.connections.get().min(CHANNELS);
         let streams = config.connections.get().min(count * STREAMS);
@@ -93,6 +98,8 @@ impl Pool {
         let control = Mutex::new(Slot::new(&endpoint));
         Self {
             endpoint,
+            metrics,
+            strict: config.gcs_transport == GcsTransportMode::GrpcDirectPath,
             max_age: config.max_connection_age,
             data,
             next: AtomicUsize::new(0),
@@ -115,27 +122,64 @@ impl Pool {
         guard.channel.clone()
     }
 
-    pub(super) async fn acquire(&self, lane: Lane) -> (Grpc<Channel>, OwnedSemaphorePermit) {
-        let (channel, permit) = match lane {
-            Lane::Data => {
-                let permit = self.data_permit().await;
-                let i = self.next.fetch_add(1, Ordering::Relaxed) % self.data.len();
-                (self.checkout(&self.data[i]), permit)
-            }
-            // status and cancellation cannot queue behind stalled data streams
-            Lane::Control => (
-                self.checkout(&self.control),
-                self.controls
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("pool never closes"),
-            ),
+    pub(super) async fn acquire(&self, lane: Lane, selected: Option<Selected>) -> Call {
+        let permit = match lane {
+            Lane::Data => self.data_permit().await,
+            Lane::Control => self
+                .controls
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("pool never closes"),
         };
-        let grpc = Grpc::new(channel)
+        let (payload, backend) = if let Some(selected) = selected {
+            (selected.payload, Some(selected.backend))
+        } else {
+            let slot = match lane {
+                Lane::Data => {
+                    &self.data[self.next.fetch_add(1, Ordering::Relaxed) % self.data.len()]
+                }
+                Lane::Control => &self.control,
+            };
+            (Payload::tls(self.checkout(slot)), None)
+        };
+        let grpc = Grpc::new(payload)
             .max_decoding_message_size(ENVELOPE)
             .max_encoding_message_size(ENVELOPE);
-        (grpc, permit)
+        Call {
+            grpc,
+            permit,
+            backend,
+            metrics: self.metrics.clone(),
+        }
+    }
+}
+
+pub(super) struct Call {
+    pub grpc: Grpc<Payload>,
+    pub permit: OwnedSemaphorePermit,
+    pub backend: Option<Backend>,
+    metrics: Metrics,
+}
+impl Call {
+    pub fn route(&self) -> GcsRoute {
+        if self.backend.is_some() {
+            GcsRoute::DirectPathAlts
+        } else {
+            GcsRoute::GrpcTls
+        }
+    }
+    pub fn start(&self, write: bool) {
+        self.metrics.start(
+            self.route(),
+            self.backend.as_ref().map(Backend::class),
+            write,
+        )
+    }
+    pub fn report(&self, metadata: &tonic::metadata::MetadataMap) {
+        if let Some(backend) = &self.backend {
+            backend.report(metadata)
+        }
     }
 }
 
@@ -152,13 +196,13 @@ mod tests {
             connections: 1.try_into().unwrap(),
             ..Default::default()
         };
-        let pool = Pool::new(&cfg, None);
-        let (_, data) = pool.acquire(Lane::Data).await;
+        let pool = Pool::with_metrics(Default::default(), &cfg, None);
+        let data = pool.acquire(Lane::Data, None).await.permit;
         assert_eq!(pool.bytes.available_permits(), 0);
-        let (_, control) = timeout(Duration::from_secs(1), pool.acquire(Lane::Control))
+        let control = timeout(Duration::from_secs(1), pool.acquire(Lane::Control, None))
             .await
             .unwrap();
-        assert_eq!(control.num_permits(), 1);
+        assert_eq!(control.permit.num_permits(), 1);
         assert_eq!(pool.bytes.available_permits(), 0);
         drop(data);
         assert_eq!(
@@ -186,7 +230,8 @@ mod tests {
             identity.local_addr()?
         ))?)?;
         let storage = TcpListener::bind("127.0.0.1:0").await?;
-        let pool = Arc::new(Pool::new(
+        let pool = Arc::new(Pool::with_metrics(
+            Default::default(),
             &TransportConfig::default(),
             Some(storage.local_addr()?),
         ));
@@ -200,6 +245,7 @@ mod tests {
                 .await;
         });
         let client = Client {
+            direct: None,
             pool: pool.clone(),
             auth: Some(BearerAuth::Provider(provider)),
         };
@@ -258,8 +304,12 @@ mod tests {
             max_connection_age: Some(Duration::from_millis(50)),
             ..Default::default()
         };
-        let pool = Arc::new(Pool::new(&cfg, Some(addr)));
-        let client = super::super::Client { pool, auth: None };
+        let pool = Arc::new(Pool::with_metrics(Default::default(), &cfg, Some(addr)));
+        let client = super::super::Client {
+            pool,
+            auth: None,
+            direct: None,
+        };
         let bucket = "bucket".parse()?;
         let _ = client.bucket(&bucket).await;
         assert_eq!(connections.load(Ordering::SeqCst), 1);

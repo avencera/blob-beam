@@ -24,13 +24,13 @@ static HANDSHAKES: Semaphore = Semaphore::const_new(LIMIT);
 const DEADLINE: Duration = Duration::from_secs(10);
 const FRAME: usize = 1 << 20;
 const BUDGET: usize = 4 << 20;
-const PROTOCOL: &str = "ALTSRP_GCM_AES128_REKEY";
+pub(super) const PROTOCOL: &str = "ALTSRP_GCM_AES128_REKEY";
 const RPC: Version = Version { major: 2, minor: 1 };
 
 #[derive(Clone)]
 pub(super) struct AltsHandshakeConfig {
     endpoint: Endpoint,
-    account: Arc<str>,
+    account: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,14 +52,14 @@ impl From<Failure> for io::Error {
 }
 
 impl AltsHandshakeConfig {
-    // the expected service account must come from trusted policy, never from the reply
-    pub(super) fn new(account: &str) -> Result<Self, Failure> {
-        if account.is_empty() || account.trim() != account {
+    // google-c2p uses the storage target name and no account list, as in grpc-go
+    pub(super) fn new(account: Option<&str>) -> Result<Self, Failure> {
+        if account.is_some_and(|name| name.is_empty() || name.trim() != name) {
             return Err(Failure::Identity);
         }
         Ok(Self {
             endpoint: Endpoint::from_static("http://metadata.google.internal.:8080"),
-            account: account.into(),
+            account: account.map(Arc::from),
         })
     }
 
@@ -69,9 +69,13 @@ impl AltsHandshakeConfig {
             application_protocols: vec!["grpc".into()],
             record_protocols: vec![PROTOCOL.into()],
             target_name: "storage.googleapis.com".into(),
-            target_identities: vec![Identity {
-                identity_oneof: Some(Name::ServiceAccount(self.account.to_string())),
-            }],
+            target_identities: self
+                .account
+                .iter()
+                .map(|name| Identity {
+                    identity_oneof: Some(Name::ServiceAccount(name.to_string())),
+                })
+                .collect(),
             rpc_versions: Some(RpcProtocolVersions {
                 min_rpc_version: Some(RPC),
                 max_rpc_version: Some(RPC),
@@ -95,7 +99,8 @@ impl AltsHandshakeConfig {
             .peer_identity
             .as_ref()
             .and_then(|id| id.identity_oneof.as_ref());
-        if !matches!(name, Some(Name::ServiceAccount(account)) if account == &*self.account) {
+        if !matches!(name, Some(Name::ServiceAccount(account)) if !account.trim().is_empty() && self.account.as_deref().is_none_or(|expected|account==expected))
+        {
             return Err(Failure::Identity);
         }
         let versions = result.peer_rpc_versions.ok_or(Failure::Version)?;
@@ -157,7 +162,7 @@ impl AltsHandshakeConfig {
                 .and_then(Result::ok)
                 .ok_or(Failure::LocalService)?;
             let consumed = response.bytes_consumed as usize;
-            if response.status.is_none_or(|s| s.code != 0) || consumed > input.len() {
+            if response.status.is_some_and(|s| s.code != 0) || consumed > input.len() {
                 return Err(Failure::Protocol);
             }
             let output = &response.out_frames;
@@ -207,7 +212,7 @@ pub(super) mod test_support {
 
     pub(crate) fn local(addr: SocketAddr, account: &str) -> AltsHandshakeConfig {
         assert!(addr.ip().is_loopback());
-        let mut config = AltsHandshakeConfig::new(account).unwrap();
+        let mut config = AltsHandshakeConfig::new(Some(account)).unwrap();
         config.endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
         config
     }
@@ -246,7 +251,7 @@ mod tests {
 
     #[test]
     fn reject_bad_negotiation() {
-        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let config = AltsHandshakeConfig::new(Some("storage")).unwrap();
         let rejected = |f: fn(&mut HandshakerResult), error| {
             let mut result = success();
             f(&mut result);
@@ -289,7 +294,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_errors_close_the_peer() {
-        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let config = AltsHandshakeConfig::new(Some("storage")).unwrap();
         let (tx, _rx) = mpsc::channel(1);
         for (reply, expected) in [
             (
@@ -302,13 +307,6 @@ mod tests {
             (
                 HandshakerResp {
                     status: Some(HandshakerStatus { code: 3 }),
-                    ..response()
-                },
-                Failure::Protocol,
-            ),
-            (
-                HandshakerResp {
-                    status: None,
                     ..response()
                 },
                 Failure::Protocol,
@@ -350,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn split_peer_flight_can_require_more_bytes_without_consuming_any() {
-        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let config = AltsHandshakeConfig::new(Some("storage")).unwrap();
         let (peer, mut remote) = duplex(128);
         let (tx, mut rx) = mpsc::channel::<HandshakerReq>(2);
         let (responses, replies) = mpsc::channel(2);
@@ -395,7 +393,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<HandshakerReq>(2);
         remote.write_all(b"ab").await.unwrap();
         let mut remote = server(remote, &[1; 44]);
-        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let config = AltsHandshakeConfig::new(Some("storage")).unwrap();
         let (responses, replies) = mpsc::channel(2);
         let script = async {
             responses.send(Ok(response())).await.unwrap();
@@ -439,7 +437,7 @@ mod tests {
     async fn handshake_deadline_includes_queue_time() {
         assert_eq!(LIMIT, 16);
         let _all = HANDSHAKES.acquire_many(16).await.unwrap();
-        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let config = AltsHandshakeConfig::new(Some("storage")).unwrap();
         let result = config.handshake(duplex(64).0).await;
         assert_eq!(result.err(), Some(Failure::Timeout));
     }

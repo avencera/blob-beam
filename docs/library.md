@@ -12,12 +12,12 @@ blob-beam = { version = "0.5", default-features = false }
 This configuration omits the CLI and gRPC dependencies. Add `features = ["gcs-grpc"]`
 to use gRPC without the CLI. The wire definitions ship with the crate. No protobuf
 compiler is required. This feature also includes the private ALTS transport.
-Backend discovery is not active, so gRPC calls still use TLS.
+Linux Compute Engine clients can use DirectPath with the attached VM account.
 
 | Feature | Default | What it adds |
 |---|---|---|
 | `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
-| `gcs-grpc` | on | Cloud Storage v2 over TLS with its own HTTP/2 connections |
+| `gcs-grpc` | on | Cloud Storage v2 over TLS or DirectPath with its own HTTP/2 connections |
 | `http2` | off | `--http2` / `TransportConfig::http2`, through reqwest's `http2` |
 | `mmap` | off | `digest::blake3_file` (and a download's read-back BLAKE3 check) through a memory map, through blake3's `mmap` |
 
@@ -96,11 +96,28 @@ gets its own GCS client. Clones of that provider share the client across token r
 The client cache releases unused entries when a new provider connects. The cache does
 not keep credentials alive after you drop the provider and its requests.
 Set `TransportConfig::gcs_transport` to `GcsTransportMode::Http` to require HTTP.
-`Auto` also uses HTTP. Select `GcsTransportMode::GrpcTls` or `Grpc` for Storage v2 at
-`storage.googleapis.com:443`. These modes use `ReadObject`. Select `GrpcBidi` only
-when the bucket and project support `BidiReadObject`. These connections use webpki roots
-and a separate channel for metadata, status and cancellation. The provider supplies a
-bearer token for each authenticated RPC. A refused token can be replaced once.
+With `gcs-grpc`, `Auto` uses gRPC for the default Linux Compute Engine account
+and HTTP for other credentials. `Grpc` requires gRPC. Both modes prefer DirectPath
+on eligible VMs and can use TLS. `GrpcDirectPath` requires ALTS for Storage data
+and fails when DirectPath is unavailable. `GrpcTls` forces TLS.
+Select `GrpcBidi` for TLS with `BidiReadObject` only when the project has access.
+All other gRPC modes use `ReadObject`. Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true`
+before you build the transport to skip DirectPath discovery.
+
+### Cloud Storage routes
+
+`Transport::gcs_routes()` returns cumulative counters shared by all transport clones.
+Take snapshots before and after an isolated transfer. Compare `read_bytes`,
+`write_bytes`, `read_rpcs` and `write_rpcs` under `direct_path_alts`, `grpc_tls`
+and `http`. These counters include retries and partial transfers. Metadata and
+discovery do not count as object data. Use the receipt or download report to
+check completion. A DirectPath-only run must show data on ALTS and no data on
+the other routes.
+
+`last_route` identifies the most recent data request. `last_direct_peer` identifies
+the last DirectPath network family. Both start empty. The snapshot also gives
+the negotiated ALTS record protocol, calls with bound credentials, connection
+attempts, ADS streams and route lookups. It contains no peer addresses or tokens.
 
 With the `gcs-grpc` feature and a gRPC transport,
 `Uploader::gcs_staging_compatible` checks the bucket settings.

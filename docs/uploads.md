@@ -6,7 +6,19 @@ What `put`, `put -` and `put-tree` (and `Uploader`) do on the wire and on disk.
 
 GCS accepts up to 5 TiB. Select the transport before preparing an upload.
 
-### gRPC over TLS
+### gRPC over DirectPath or TLS
+
+With the default Linux Compute Engine account, `auto` and `grpc` prefer DirectPath
+for a bucket in the same region. If discovery or the ALTS connection fails before
+dispatch, the client can use TLS. Use `grpc-directpath` to require ALTS.
+`grpc-tls` and `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` disable discovery.
+If the server rejects the ALTS credential, a guarded write can retry over TLS
+with the same generation condition. A resumable write first checks its offset.
+An unguarded single write or compose fails on that rejection. Further requests
+to the same bucket in preferred modes use TLS for 30 seconds.
+A lost reply does not start a second upload over TLS. The client checks the
+session offset or the published object first. `Transport::gcs_routes()` counts
+the bytes sent on each route.
 
 The gRPC modes send small files in one `BidiWriteObject` call. Larger files, stdin
 and growing files use an ordered resumable write when they exceed the single

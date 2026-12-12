@@ -21,6 +21,8 @@ use crate::types::{RedactedUrl, parse_decimal};
 pub(crate) type StagingPolicyCell = Arc<tokio::sync::Mutex<Option<(bool, Instant)>>>;
 
 pub(crate) struct GcsClient {
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) direct: std::sync::OnceLock<Arc<super::direct::Router>>,
     provider: Option<Weak<ProviderId>>,
     origin: String,
     http: HttpClient,
@@ -34,6 +36,8 @@ impl GcsClient {
         http: HttpClient,
     ) -> Self {
         Self {
+            #[cfg(feature = "gcs-grpc")]
+            direct: Default::default(),
             provider: provider.map(GcsTokenProvider::lifetime),
             origin: emulator.map_or_else(
                 || "https://storage.googleapis.com".into(),
@@ -117,7 +121,7 @@ impl GcsRead {
         };
         let url = RedactedUrl::parse(&url).map_err(AttemptError::Fatal)?;
         let target = RemoteObject::http(url, self.auth.clone(), StoredCoding::AcceptGzip);
-        self.client.http.send(method, &target, &headers).await
+        self.client.http.send_gcs(method, &target, &headers).await
     }
 
     async fn metadata(
