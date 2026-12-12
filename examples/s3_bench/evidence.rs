@@ -63,11 +63,10 @@ impl Evidence {
             .last_route
             .ok_or_else(|| eyre::eyre!("no GCS data calls"))?;
         let requested = match mode {
-            GcsTransportMode::Http => GcsRoute::Http,
+            GcsTransportMode::Auto | GcsTransportMode::Http => GcsRoute::Http,
             GcsTransportMode::GrpcTls => GcsRoute::GrpcTls,
             GcsTransportMode::GrpcDirectPath => GcsRoute::DirectPathAlts,
             GcsTransportMode::Grpc if route != GcsRoute::Http => route,
-            GcsTransportMode::Auto => route,
             _ => bail!("unsupported GCS benchmark route"),
         };
         ensure!(requested == route, "unexpected GCS payload route");

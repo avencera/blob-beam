@@ -475,9 +475,9 @@ fn group_report_part_size(
                     !(len <= single_max && uploader.pool_fits(len)),
                 )
             }
-            super::UploadTarget::Gcs(target, policy) => (
+            super::UploadTarget::Gcs(_, policy) => (
                 super::Provider::Gcs,
-                super::gcs::multipart_for_report(uploader, target, len, *policy),
+                super::gcs::multipart_for_report(uploader, len, *policy),
             ),
         };
         if is_multipart {
@@ -497,9 +497,10 @@ fn group_report_part_size(
         }
     }
     // a gRPC stream hashes larger subtrees incrementally when every range can use that grid
-    let grpc_only = job_indices.iter().all(|&i| {
-        matches!(&plan.jobs[i].target, super::UploadTarget::Gcs(t, _) if super::gcs::uses_grpc(uploader, t))
-    });
+    let grpc_only = uploader.transport().config().gcs_transport.grpc()
+        && job_indices
+            .iter()
+            .all(|&i| matches!(plan.jobs[i].target, super::UploadTarget::Gcs(_, _)));
     if grpc_only {
         let mut grid = job_indices
             .iter()

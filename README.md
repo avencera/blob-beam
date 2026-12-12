@@ -71,9 +71,9 @@ sending a matching file. HTTP uses parallel XML parts for large files. A guarded
 publish a temporary object with one conditional compose. See [GCS uploads](docs/uploads.md#google-cloud-storage)
 for bucket requirements and recovery.
 
-The default build includes `gcs-grpc`. On Linux Compute Engine VMs with an attached
-account, `auto` prefers DirectPath for a bucket in the same region. It can use gRPC
-over TLS if DirectPath is unavailable. Other credentials keep HTTP in `auto`.
+The default build includes `gcs-grpc`. The default `auto` mode uses HTTP, including on
+Compute Engine. Use `--gcs-transport grpc` to prefer DirectPath on eligible Linux VMs
+and use gRPC over TLS if DirectPath is unavailable.
 Use `--gcs-transport grpc-direct` to require ALTS or `grpc-tls` to force TLS.
 With an explicit gRPC mode, large files can use up to 32 parallel streams.
 The uploader checks bucket policy and permissions before it creates temporary

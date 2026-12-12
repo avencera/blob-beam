@@ -4,13 +4,14 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
 ## Cloud Storage
 
-On a Linux VM with the default Compute Engine account, `auto` and `grpc` prefer
+The default `auto` mode uses HTTP. On a Linux VM with the default
+Compute Engine account, `grpc` prefers
 DirectPath for a bucket in the same region. A failed read can continue over TLS
 at the next byte of the selected generation. Use `grpc-direct` (alias `grpc-directpath`) to prohibit
 TLS data transfers. Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to skip discovery.
 `Transport::gcs_routes()` counts the bytes received on each route.
 
-With `grpc-direct`, `grpc-tls`, `grpc` or automatic gRPC, the reader uses `GetObject` to select a
+With `grpc-direct`, `grpc-tls` or `grpc`, the reader uses `GetObject` to select a
 generation and checksum, then runs parallel `ReadObject` requests. It checks the
 returned generation, absolute range, byte count and each supplied chunk CRC32C.
 It waits for successful trailers before it marks a range complete. An empty object

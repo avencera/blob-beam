@@ -950,10 +950,6 @@ impl fmt::Debug for GcsTokenProvider {
 }
 
 impl GcsTokenProvider {
-    pub(crate) fn is_default_gce(&self) -> bool {
-        self.id.provenance == Provenance::DefaultGce
-    }
-
     pub(crate) fn lifetime(&self) -> Weak<ProviderId> {
         Arc::downgrade(&self.id)
     }

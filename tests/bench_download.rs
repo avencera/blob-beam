@@ -858,6 +858,17 @@ fn gcs_download_excludes_incomplete_or_mixed_payloads() {
         )
     };
     let result = sample(routes, 8192).unwrap();
+    assert!(
+        Evidence::capture(
+            GcsTransportMode::Auto,
+            Flow::Download,
+            routes,
+            "f".repeat(64),
+            8192,
+            8192
+        )
+        .is_err()
+    );
     assert_eq!(serde_json::to_value(&result).unwrap()["route"], "GrpcTls");
     assert!(!result.has_retransmits());
     assert!(sample(routes, 8193).is_err());

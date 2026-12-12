@@ -310,7 +310,7 @@ impl Plan {
         }
         self.allow_resumable(uploader)?;
         Ok(StreamLayout::gcs(
-            if !uses_grpc(uploader, &self.target)
+            if !self.mode.grpc()
                 && !matches!(sizing, StreamPartSize::Exact(_))
                 && self.single > CHUNK
                 && uploader.pool_fits(SINGLE)
@@ -338,33 +338,16 @@ pub(super) fn shard_grid(len: u64) -> u64 {
     CHUNK.max(len.div_ceil(u64::from(MAX_PARTS)).next_power_of_two())
 }
 
-pub(super) fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
-    let provider = match target.auth() {
-        GcsAuth::Bearer(BearerAuth::Provider(p)) => Some(p),
-        _ => None,
-    };
-    uploader
-        .transport()
-        .config()
-        .gcs_transport
-        .uses_grpc(provider)
-}
-
-fn multipart(uploader: &Uploader, target: &GcsObjectTarget, len: u64) -> bool {
-    if uses_grpc(uploader, target) {
+fn multipart(uploader: &Uploader, len: u64) -> bool {
+    if uploader.transport().config().gcs_transport.grpc() {
         return false;
     }
     let single = uploader.config().single_put_max.get().min(SINGLE);
     !(len <= single && uploader.pool_fits(len) || len <= CHUNK && uploader.pool_fits(CHUNK))
 }
 
-pub(super) fn multipart_for_report(
-    uploader: &Uploader,
-    target: &GcsObjectTarget,
-    len: u64,
-    policy: GcsWritePolicy,
-) -> bool {
-    if !multipart(uploader, target, len) {
+pub(super) fn multipart_for_report(uploader: &Uploader, len: u64, policy: GcsWritePolicy) -> bool {
+    if !multipart(uploader, len) {
         return false;
     }
     match PartPlan::power_of_two(len, uploader.config().budget.part_size(), Provider::Gcs) {
@@ -386,7 +369,7 @@ pub(super) fn prepare(
     // after a forced single-PUT cutoff, keep a file that fits one replay window on the stream path
     let (method, reads) = if len <= plan.single && uploader.pool_fits(len) {
         (UploadMethod::Single, PartReads::Buffered)
-    } else if multipart(uploader, &plan.target, len) {
+    } else if multipart(uploader, len) {
         let cfg = uploader.config();
         let layout = match terms.part_size {
             Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs),

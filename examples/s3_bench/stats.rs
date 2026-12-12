@@ -222,6 +222,8 @@ struct Connections {
 #[derive(Debug, Deserialize)]
 struct NetTimeline {
     label: String,
+    #[serde(default)]
+    command: Vec<String>,
     timeline: Vec<(u64, usize, usize, u64)>,
 }
 
@@ -517,15 +519,24 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
         }
         Input::Net(_) => {
             let uri = format!("gs://{}/{}", listing.bucket, listing.prefix);
+            let [.., tool, storage, cp, recursive, source, dest] = net.command.as_slice() else {
+                bail!("expected a recursive gcloud copy");
+            };
+            let (remote, local) = match net.direction {
+                Direction::Send => (dest, source),
+                Direction::Receive => (source, dest),
+            };
             ensure!(
-                net.command
-                    .iter()
-                    .any(|s| Path::new(s).file_name().is_some_and(|v| v == "gcloud"))
-                    && net.command.windows(2).any(|w| w == ["storage", "cp"])
+                Path::new(tool).file_name().is_some_and(|v| v == "gcloud")
+                    && storage == "storage"
+                    && cp == "cp"
+                    && recursive == "--recursive"
+                    && remote.trim_end_matches('/') == uri.trim_end_matches('/')
+                    && !local.contains("://")
                     && net
-                        .command
-                        .iter()
-                        .any(|s| s.trim_end_matches('/') == uri.trim_end_matches('/')),
+                        .sync_dir
+                        .as_deref()
+                        .is_none_or(|p| p == Path::new(local)),
                 "expected the verified gcloud copy"
             );
         }
@@ -631,6 +642,14 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
         }
         Input::Net(path) => {
             let net: NetTimeline = read_json(path)?;
+            ensure!(
+                useful.is_some()
+                    || !net
+                        .command
+                        .iter()
+                        .any(|s| s.starts_with("gs://") || s.starts_with("--gcs-transport")),
+                "GCS requires --verify"
+            );
             let bytes = net.bytes();
             // the phase is of the bytes `ss` saw, a little under the run's own (bytes after a
             // connection's last sample before it closes are missed)
@@ -770,6 +789,20 @@ mod tests {
         };
         let rate = steady_of(&args).unwrap().useful.unwrap();
         assert_eq!(rate.gib_per_sec, 1000.0 / 1073741824.0);
+        let unverified = SteadyArgs {
+            upload: None,
+            download: None,
+            net: Some(net.clone()),
+            verify: None,
+            check_download: None,
+            nic_gbps: 50.0,
+        };
+        assert!(steady_of(&unverified).is_err());
+        timer["command"].as_array_mut().unwrap().swap(4, 5);
+        write(&net, &timer);
+        assert!(steady_of(&args).is_err());
+        timer["command"].as_array_mut().unwrap().swap(4, 5);
+        write(&net, &timer);
         for (key, value) in [
             ("ok", json!(false)),
             ("crc_ok", json!(0)),

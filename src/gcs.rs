@@ -16,7 +16,7 @@ pub use types::{
 /// Requested Cloud Storage transport
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum GcsTransportMode {
-    /// Select a supported route
+    /// Use HTTP for Cloud Storage, including on Compute Engine
     #[default]
     Auto,
     /// Require gRPC support
@@ -49,13 +49,6 @@ impl std::str::FromStr for GcsTransportMode {
 impl GcsTransportMode {
     pub(crate) fn grpc(self) -> bool {
         !matches!(self, Self::Auto | Self::Http)
-    }
-
-    pub(crate) fn uses_grpc(self, provider: Option<&crate::gcs_auth::GcsTokenProvider>) -> bool {
-        self.grpc()
-            || (self == Self::Auto
-                && cfg!(all(feature = "gcs-grpc", target_os = "linux"))
-                && provider.is_some_and(crate::gcs_auth::GcsTokenProvider::is_default_gce))
     }
 
     pub(crate) fn require_http(self) -> eyre::Result<()> {
