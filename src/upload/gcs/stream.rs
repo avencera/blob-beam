@@ -116,16 +116,23 @@ impl Publication {
                 {
                     return Ok(Initiation::Conflict);
                 }
-                Ok(Some((reply, _permit)))
+                Ok(Some((reply, permit)))
                     if !is_retryable_status(reply.status) && !reply.has_transient_token_error() =>
                 {
                     if !reply.status.is_success() {
                         self.stop_plan();
                     }
+                    drop(permit);
                     break reply;
                 }
+                Ok(Some((_, permit))) => {
+                    drop(permit);
+                    if !self.backoff().await? {
+                        return Ok(Initiation::Interrupted);
+                    }
+                }
                 Err(AttemptError::Fatal(e)) => return Err(e),
-                _ => {
+                Err(AttemptError::Transient { .. }) => {
                     if !self.backoff().await? {
                         return Ok(Initiation::Interrupted);
                     }
@@ -229,12 +236,14 @@ impl Publication {
                 }
             };
             match reply {
-                Some((r, _permit)) if r.status == StatusCode::PERMANENT_REDIRECT => {
+                Some((r, permit)) if r.status == StatusCode::PERMANENT_REDIRECT => {
+                    drop(permit);
                     let next = acknowledged(r.header("range"))?;
                     ensure!(
                         (floor..=end).contains(&next),
                         "GCS acknowledged an offset outside the replay window"
                     );
+                    self.confirm_up_to(next);
                     if next == end && final_crc.is_none() {
                         return Ok(PushStep::Continue);
                     }
@@ -254,31 +263,35 @@ impl Publication {
                         continue;
                     }
                 }
-                Some((r, _permit)) if matches!(r.status, StatusCode::OK | StatusCode::CREATED) => {
+                Some((r, permit)) if matches!(r.status, StatusCode::OK | StatusCode::CREATED) => {
+                    drop(permit);
                     let crc =
                         final_crc.ok_or_else(|| eyre!("GCS published an incomplete stream"))?;
                     let receipt = resource(&r.body, &self.plan.target, None)?
                         .receipt()?
                         .verify(end, crc)?;
+                    self.confirm_up_to(end);
                     return Ok(PushStep::Done(UploadOutcome::GcsUploaded {
                         receipt,
                         confirmed_by: Confirmation::Reply,
                     }));
                 }
-                Some((r, _permit))
+                Some((r, permit))
                     if matches!(r.status, StatusCode::NOT_FOUND | StatusCode::GONE) =>
                 {
                     if let Some(crc) = final_crc {
+                        drop(permit);
                         return self.settle(end, crc).await.map(PushStep::Done);
                     }
                     self.stop_plan();
                     bail!("GCS resumable session expired before the final chunk")
                 }
-                Some((r, _permit))
+                Some((r, permit))
                     if r.status == StatusCode::PRECONDITION_FAILED
                         && self.plan.condition().wire().is_some() =>
                 {
                     if ambiguous && let Some(crc) = final_crc {
+                        drop(permit);
                         return self.settle(end, crc).await.map(PushStep::Done);
                     }
                     return Ok(PushStep::Done(UploadOutcome::Conflict));
@@ -452,8 +465,15 @@ impl Stream {
                 }
                 Initiation::Interrupted => return Ok(PushStep::Interrupted),
             };
+            // cancel an in-flight session instead of hashing or sending data after a sibling fails
+            if self.publish.is_stopped() {
+                return Ok(PushStep::Interrupted);
+            }
         }
         while !bytes.is_empty() {
+            if self.publish.is_stopped() {
+                return Ok(PushStep::Interrupted);
+            }
             let chunk = bytes.split_to(bytes.len().min(CHUNK as usize));
             let final_chunk = last && bytes.is_empty();
             let first = self.hashes.len;

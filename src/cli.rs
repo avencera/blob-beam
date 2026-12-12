@@ -561,7 +561,9 @@ impl PutArgs {
 impl PutTreeArgs {
     fn overwrite(&self) -> Result<Overwrite> {
         match (self.skip_existing, self.if_absent) {
-            (Some(_), true) => bail!("--skip-existing conflicts with --if-absent, pick one"),
+            (Some(SkipExisting::Checksum), true) => bail!(
+                "--skip-existing checksum replaces objects whose bytes differ, which --if-absent never does; pick one"
+            ),
             (Some(SkipExisting::Checksum), false) => Ok(Overwrite::IfChecksumDiffers),
             (_, true) => Ok(Overwrite::IfAbsent),
             (_, false) => Ok(Overwrite::Always),
@@ -1904,5 +1906,44 @@ mod tests {
         );
         let refused = dns(&["get", "https://h/x", "/tmp/x", "--dns-refresh", "5s"]).unwrap_err();
         assert!(refused.contains("need --dns-pool"), "{refused}");
+    }
+
+    #[test]
+    fn put_tree_allows_size_skip_with_if_absent_and_rejects_checksum_skip_with_if_absent() {
+        let parsed = Cli::try_parse_as(
+            "blob-beam",
+            [
+                "blob-beam",
+                "put-tree",
+                "--skip-existing",
+                "size",
+                "--if-absent",
+                "/tmp/src",
+                "s3://bucket/prefix/",
+            ],
+        )
+        .unwrap();
+        let Command::PutTree { tree, .. } = parsed.command else {
+            panic!("expected PutTree")
+        };
+        assert_eq!(tree.overwrite().unwrap(), Overwrite::IfAbsent);
+
+        let parsed = Cli::try_parse_as(
+            "blob-beam",
+            [
+                "blob-beam",
+                "put-tree",
+                "--skip-existing",
+                "checksum",
+                "--if-absent",
+                "/tmp/src",
+                "s3://bucket/prefix/",
+            ],
+        )
+        .unwrap();
+        let Command::PutTree { tree, .. } = parsed.command else {
+            panic!("expected PutTree")
+        };
+        assert!(tree.overwrite().is_err());
     }
 }

@@ -169,12 +169,17 @@ impl Request {
 }
 impl Mock {
     async fn new(single: usize) -> Self {
+        Self::with_connections(single, transport_config().connections.get()).await
+    }
+    async fn with_connections(single: usize, connections: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let auth = MockGcp::start(Vec::new()).await;
         let provider =
             GcsTokenProvider::metadata(MetadataServer::new(&auth.base()).unwrap()).unwrap();
+        let mut transport_cfg = transport_config();
+        transport_cfg.connections = std::num::NonZeroUsize::new(connections).unwrap();
         let transport = Transport::with_gcs_write_emulator(
-            transport_config(),
+            transport_cfg,
             listener.local_addr().unwrap(),
             &provider,
         )
@@ -575,19 +580,23 @@ async fn tree_compares_complete_evidence_and_saves_versioned_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("input");
     std::fs::write(&file, b"abc").unwrap();
-    let mut cfg = mock.uploader.config().clone();
-    cfg.gcs_sidecars = Some(dir.path().join("receipts"));
-    let uploader =
-        Uploader::with_transport(mock.uploader.transport().clone(), cfg, upload::silent());
     let hash = blake3::hash(b"abc").to_hex().to_string();
-    for case in [
+    for (case_idx, case) in [
         "match",
         "change",
         "meta",
         "missing",
         "permission",
         "content",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let receipt_dir = dir.path().join(format!("receipts-{case_idx}"));
+        let mut cfg = mock.uploader.config().clone();
+        cfg.gcs_sidecars = Some(receipt_dir.clone());
+        let uploader =
+            Uploader::with_transport(mock.uploader.transport().clone(), cfg, upload::silent());
         let mut metadata = ObjectMetadata::new();
         metadata.insert("run", "test").unwrap();
         metadata
@@ -642,7 +651,7 @@ async fn tree_compares_complete_evidence_and_saves_versioned_receipts() {
             if case == "match" { 0 } else { 3 }
         );
         assert!(!report.has_unsettled());
-        let receipt = std::fs::read_dir(dir.path().join("receipts"))
+        let receipt = std::fs::read_dir(&receipt_dir)
             .unwrap()
             .next()
             .unwrap()
@@ -1013,4 +1022,158 @@ async fn transient_token_refresh_errors_retry_across_gcs_write_paths() {
         let (result, ()) = tokio::join!(producer, server);
         result.unwrap();
     }
+}
+
+#[tokio::test]
+async fn connections_1_recovery_settle_does_not_deadlock() {
+    // 1. XML PUT returning 500 must release its RequestSlot before settle() sends GET
+    {
+        let mock = Mock::with_connections(CHUNK, 1).await;
+        let data = b"hello-settle";
+        let producer = async {
+            let mut writer = mock.writer(WRITE);
+            writer.write_all(data).await.unwrap();
+            writer.finish().await.unwrap()
+        };
+        let server = async {
+            let put = mock.next("PUT").await;
+            let marker = put.headers["x-goog-meta-blob-beam-write"].clone();
+            put.respond(500, "", "").await;
+            let get = mock.next("GET").await;
+            get.respond(200, "", &resource(data, &marker).to_string())
+                .await;
+        };
+        let (report, ()) = timeout(WAIT, async { tokio::join!(producer, server) })
+            .await
+            .expect("XML PUT settle deadlocked with connections=1");
+        assert!(matches!(
+            report.outcome,
+            UploadOutcome::GcsUploaded {
+                confirmed_by: Confirmation::Head,
+                ..
+            }
+        ));
+    }
+
+    // 2. Resumable final-chunk 404/410 must release its RequestSlot before settle() sends GET
+    {
+        let mock = Mock::with_connections(0, 1).await;
+        let data = b"resumable-settle";
+        let producer = async {
+            let mut writer = mock.writer(WRITE);
+            writer.write_all(data).await.unwrap();
+            writer.finish().await.unwrap()
+        };
+        let server = async {
+            let marker = mock.start("").await;
+            let put = mock.next("PUT").await;
+            put.respond(404, "", "").await;
+            let get = mock.next("GET").await;
+            get.respond(200, "", &resource(data, &marker).to_string())
+                .await;
+        };
+        let (report, ()) = timeout(WAIT, async { tokio::join!(producer, server) })
+            .await
+            .expect("resumable final-chunk settle deadlocked with connections=1");
+        assert!(matches!(
+            report.outcome,
+            UploadOutcome::GcsUploaded {
+                confirmed_by: Confirmation::Head,
+                ..
+            }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn resumable_308_updates_bytes_confirmed_before_publication() {
+    let mock = Mock::new(CHUNK).await;
+    let bytes = vec![11u8; CHUNK + 7];
+    let producer = async {
+        let mut writer = mock.writer(WRITE);
+        writer.write_all(&bytes).await.unwrap();
+        writer.finish().await.unwrap()
+    };
+    let server = async {
+        let marker = mock.start("").await;
+        let first = mock.next("PUT").await;
+        assert_eq!(first.bytes.len(), CHUNK);
+        assert_eq!(mock.uploader.counters().bytes_confirmed, 0);
+        first.respond(308, "Range: bytes=0-8388607\r\n", "").await;
+
+        let second = mock.next("PUT").await;
+        assert_eq!(second.bytes, &bytes[CHUNK..]);
+        // first chunk's 308 acknowledgment must already be counted before publication
+        assert_eq!(mock.uploader.counters().bytes_confirmed, CHUNK as u64);
+        second
+            .respond(200, "", &resource(&bytes, &marker).to_string())
+            .await;
+    };
+    let (report, ()) = tokio::join!(producer, server);
+    assert_eq!(report.confirmed_bytes, bytes.len() as u64);
+    assert_eq!(mock.uploader.counters().bytes_confirmed, bytes.len() as u64);
+}
+
+#[tokio::test]
+async fn stopped_plan_cancels_in_flight_resumable_session_without_data_put() {
+    let mock = Mock::new(0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.bin");
+    let b = dir.path().join("b.bin");
+    std::fs::write(&a, b"fail-me").unwrap();
+    std::fs::write(&b, b"cancel-me-body").unwrap();
+    let plan = UploadPlan {
+        jobs: vec![
+            UploadJob {
+                source: UploadSource::deferred(&a).unwrap(),
+                target: mock.target("dir/a", WRITE),
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            },
+            UploadJob {
+                source: UploadSource::deferred(&b).unwrap(),
+                target: mock.target("dir/b", WRITE),
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            },
+        ],
+        ..UploadPlan::default()
+    };
+    let server = async {
+        // accept both initiation POSTs; fail job a first, then return a session URL to job b
+        let first = mock.next("POST").await;
+        let second = mock.next("POST").await;
+        let (fail_req, ok_req) = if first.path.contains("name=dir%2Fa") {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        fail_req.respond(403, "", "").await;
+        // brief pause so job a triggers stop_plan() before job b's POST finishes
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ok_req
+            .respond(
+                200,
+                &format!(
+                    "Location: http://{}/upload/storage/v1/b/bucket/o?upload_id=cancel-me\r\n",
+                    mock.listener.local_addr().unwrap()
+                ),
+                "",
+            )
+            .await;
+        // job b must cancel its opened session instead of sending any data PUT
+        let cancel = mock.next("DELETE").await;
+        assert!(
+            cancel.path.contains("upload_id=cancel-me"),
+            "{}",
+            cancel.path
+        );
+        cancel.respond(499, "", "").await;
+    };
+    let (result, ()) = tokio::join!(
+        mock.uploader
+            .upload_plan(&plan, BulkUploadOptions::default()),
+        server
+    );
+    assert!(result.is_err());
 }

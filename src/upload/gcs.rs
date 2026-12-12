@@ -455,6 +455,7 @@ struct Publication {
     activity: Option<Arc<PlanActivity>>,
     stop: Option<Arc<FailureSignal>>,
     sent: Arc<AtomicU64>,
+    confirmed: u64,
     retries: u32,
     started: Instant,
 }
@@ -479,9 +480,25 @@ impl Publication {
             stop,
             marker: WriteMarker::new(),
             sent: Arc::default(),
+            confirmed: 0,
             retries: 0,
             started: Instant::now(),
         })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.is_stopped())
+    }
+
+    fn confirm_up_to(&mut self, offset: u64) {
+        let delta = offset.saturating_sub(self.confirmed);
+        if delta > 0 {
+            self.confirmed = offset;
+            self.uploader
+                .inner
+                .bytes_confirmed
+                .fetch_add(delta, Ordering::Relaxed);
+        }
     }
 
     fn stop_plan(&self) {
@@ -605,12 +622,16 @@ impl Publication {
                     return self.settle(size, crc).await.map(Some);
                 }
                 Err(AttemptError::Fatal(e)) => return Err(e),
-                Ok(Some((r, _permit)))
+                Ok(Some((r, permit)))
                     if r.status.is_server_error() || r.status == StatusCode::REQUEST_TIMEOUT =>
                 {
+                    drop(permit);
                     return self.settle(size, crc).await.map(Some);
                 }
-                Ok(Some((r, _permit))) if r.status.is_success() => break r,
+                Ok(Some((r, permit))) if r.status.is_success() => {
+                    drop(permit);
+                    break r;
+                }
                 Ok(Some((r, _permit))) => {
                     self.stop_plan();
                     bail!("GCS PUT returned {}", r.status);
@@ -667,7 +688,7 @@ impl Publication {
     }
 
     fn report(
-        &self,
+        &mut self,
         outcome: UploadOutcome,
         method: UploadMethod,
         size: u64,
@@ -686,15 +707,10 @@ impl Publication {
             }
         };
         let target = object_url(&self.plan.target)?;
-        let confirmed_bytes = if matches!(outcome, UploadOutcome::GcsUploaded { .. }) {
-            size
-        } else {
-            0
-        };
-        self.uploader
-            .inner
-            .bytes_confirmed
-            .fetch_add(confirmed_bytes, Ordering::Relaxed);
+        if matches!(outcome, UploadOutcome::GcsUploaded { .. }) {
+            self.confirm_up_to(size);
+        }
+        let confirmed_bytes = self.confirmed;
         let blake3 = blake3.filter(|_| outcome.holds_source());
         let mut cleanup_pending = None;
         if let Some(directory) = &self.uploader.config().gcs_sidecars

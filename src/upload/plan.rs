@@ -9,6 +9,7 @@ use std::time::Duration;
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::Serialize;
 
+use crate::source::S3Endpoint;
 use crate::types::Blake3Hex;
 use crate::upload::digest::PartTree;
 use crate::upload::growing::{GrowingJob, PreparedGrowing};
@@ -240,6 +241,23 @@ impl PreparedUploadPlan {
     }
 }
 
+/// Treats S3 targets aimed at `https://storage.googleapis.com` as the same logical store as
+/// native `gs://` targets so mixed plans cannot write one object twice under different URL forms
+fn logical_endpoint(endpoint: &S3Endpoint) -> String {
+    if let Some(url) = &endpoint.endpoint_url
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.path().trim_end_matches('/').is_empty()
+        && url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("storage.googleapis.com")
+        })
+    {
+        return "gs".to_owned();
+    }
+    endpoint_label(endpoint)
+}
+
 /// Validates every job, target uniqueness, and whole-file group before any byte is sent
 pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<PreparedUploadPlan> {
     let config = uploader.config();
@@ -260,7 +278,7 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
         let (logical, url) = match target {
             super::UploadTarget::S3(t, _) => (
                 (
-                    endpoint_label(&t.endpoint),
+                    logical_endpoint(&t.endpoint),
                     t.bucket.to_string(),
                     t.key.to_string(),
                 ),
@@ -591,5 +609,65 @@ mod tests {
             Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {}
             Err(err) => panic!("unexpected error creating non-UTF-8 test file: {err}"),
         }
+    }
+
+    #[test]
+    fn mixed_plan_rejects_s3_gcs_interop_and_native_gcs_same_object() {
+        use crate::gcs::GcsBucketTarget;
+        use crate::gcs_auth::GcsAuth;
+        use crate::source::{Addressing, BearerToken, S3Auth};
+        use crate::upload::{
+            ContentDigest, GcsWritePolicy, ObjectMetadata, Overwrite, S3BucketTarget, StateDir,
+            UploadConfig, UploadSource, UploadTarget, WritePrecondition,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let uploader = Uploader::new(
+            UploadConfig::new(StateDir::new(dir.path().join("state")).unwrap()),
+            crate::upload::silent(),
+        )
+        .unwrap();
+        let s3_bucket = S3BucketTarget {
+            endpoint: S3Endpoint::new(
+                Some("https://storage.googleapis.com"),
+                "auto",
+                Addressing::Auto,
+            )
+            .unwrap(),
+            bucket: "shared-bucket".parse().unwrap(),
+            auth: S3Auth::Unsigned,
+        };
+        let gcs_bucket = GcsBucketTarget::new(
+            "shared-bucket".parse().unwrap(),
+            GcsAuth::static_token(BearerToken::parse("token").unwrap()),
+        );
+        let plan = UploadPlan {
+            jobs: vec![
+                UploadJob {
+                    source: UploadSource::deferred(&file).unwrap(),
+                    target: UploadTarget::s3(
+                        s3_bucket.object("dir/object.bin".parse().unwrap()),
+                        Overwrite::Always,
+                    ),
+                    metadata: ObjectMetadata::new(),
+                    digest: ContentDigest::None,
+                },
+                UploadJob {
+                    source: UploadSource::deferred(&file).unwrap(),
+                    target: UploadTarget::gcs(
+                        gcs_bucket.object("dir/object.bin".parse().unwrap()),
+                        GcsWritePolicy::Write(WritePrecondition::Unconditional),
+                    ),
+                    metadata: ObjectMetadata::new(),
+                    digest: ContentDigest::None,
+                },
+            ],
+            ..UploadPlan::default()
+        };
+        let err = prepare_plan(&uploader, &plan).unwrap_err();
+        assert!(format!("{err:#}").contains("more than once"), "{err:#}");
     }
 }

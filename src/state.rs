@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -302,38 +303,55 @@ pub(crate) enum AtomicWrite {
     PrivateDurable,
 }
 
-/// Writes `bytes` to `<path>.tmp` without following a symlink, syncs it and renames it over
-/// `path`
+/// Writes `bytes` to a unique temporary file beside `path` without following a symlink, syncs it
+/// and renames it over `path`
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], how: AtomicWrite) -> io::Result<()> {
-    let tmp = tmp_path(path);
-    {
+    let (tmp, mut file) = create_unique_tmp(path, how)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if how == AtomicWrite::PrivateDurable {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn create_unique_tmp(path: &Path, how: AtomicWrite) -> io::Result<(PathBuf, File)> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = tmp_path(path, pid, seq);
         let mut options = OpenOptions::new();
         options
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .custom_flags(libc::O_NOFOLLOW);
         if how == AtomicWrite::PrivateDurable {
             options.mode(0o600);
         }
-        let mut file: File = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    fs::rename(&tmp, path)?;
-    if how == AtomicWrite::PrivateDurable {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
 }
 
-fn tmp_path(path: &Path) -> PathBuf {
+fn tmp_path(path: &Path, pid: u32, seq: u64) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
+    name.push(format!(".tmp.{pid}.{seq}"));
     PathBuf::from(name)
 }
 
@@ -473,5 +491,29 @@ mod tests {
         assert!(modified.same_version(&modified));
         assert!(!Validator::default().same_version(&Validator::default()));
         assert_eq!(etag("W/\"a\"").strong_etag(), None);
+    }
+
+    #[test]
+    fn concurrent_write_atomic_never_leaves_empty_or_torn_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt.json");
+        let payload = br#"{"generation":17,"crc32c":"AAAAAA==","blake3":"0000"}"#;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        write_atomic(path, payload, AtomicWrite::Replace).unwrap();
+                        let got = fs::read(path).unwrap();
+                        assert_eq!(got.as_slice(), payload);
+                    }
+                });
+            }
+        });
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("receipt.json")]);
     }
 }
