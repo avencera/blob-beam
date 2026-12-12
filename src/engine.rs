@@ -685,6 +685,19 @@ impl Fetcher {
             .map_err(AttemptError::Fatal)?;
         if let Some((identity, selection)) = object.gcs() {
             let gcs = self.inner.transport.gcs(object.auth()).await?;
+            #[cfg(feature = "gcs-grpc")]
+            if let Some(grpc) = gcs.grpc {
+                let snapshot = grpc
+                    .snapshot(identity, selection, object.url())
+                    .await?
+                    .into_found()
+                    .map_err(AttemptError::Fatal)?;
+                return Ok(Probe::Known(RemoteMeta {
+                    total: snapshot.stored_size(),
+                    accepts_ranges: true,
+                    version: SourceVersion::Gcs(snapshot),
+                }));
+            }
             let head = gcs
                 .send(
                     Method::HEAD,
@@ -829,7 +842,13 @@ impl Fetcher {
 
         // a small file of known size is one GET: no probe, no ranges, nothing to resume
         let probe = match job.size {
-            Some(size) if size <= self.inner.config.min_parallel_size => None,
+            Some(size)
+                if size <= self.inner.config.min_parallel_size
+                    && !(job.object.gcs().is_some()
+                        && self.transport().config().gcs_transport.grpc()) =>
+            {
+                None
+            }
             _ => Some(self.probe(&job.object, lane).await?),
         };
         let remote_total = match &probe {
@@ -1755,6 +1774,26 @@ impl RangeTask {
             }
             SourceVersion::Gcs(snapshot) => {
                 let gcs = self.fetcher.transport().gcs(segment.object.auth()).await?;
+                #[cfg(feature = "gcs-grpc")]
+                if let Some(grpc) = gcs.grpc {
+                    let (_, selection) = segment.object.gcs().expect("GCS segment");
+                    return grpc
+                        .read(
+                            self.fetcher.transport().config().gcs_transport,
+                            snapshot,
+                            selection,
+                            remote,
+                            crate::gcs::grpc::Sink::File(writer, &|len| {
+                                self.fetcher.count(&self.stats, len)
+                            }),
+                        )
+                        .await
+                        .inspect_err(|e| {
+                            if matches!(e, AttemptError::Fatal(_)) {
+                                invalidate();
+                            }
+                        });
+                }
                 let target = match segment.object.gcs() {
                     Some((_, GcsSelection::Pinned(_))) => {
                         GcsRequestTarget::PinnedGeneration(snapshot.generation())

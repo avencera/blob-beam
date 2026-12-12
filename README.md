@@ -67,9 +67,13 @@ Use `gs://` with `get`, `sync`, a mixed `manifest`, `put`, `put -`, `put-tree` a
 object's generation and CRC32C before it publishes the file. Gzip objects stay compressed.
 GCS uploads require credentials and verify the stored generation, size and CRC32C.
 Use `--if-absent` to prevent replacement or `--skip-existing checksum` to avoid
-sending a matching file. Large files use parallel XML parts. A guarded upload can
+sending a matching file. HTTP uses parallel XML parts for large files. A guarded upload can
 publish a temporary object with one conditional compose. See [GCS uploads](docs/uploads.md#google-cloud-storage)
 for bucket requirements and recovery.
+
+The default build includes `gcs-grpc`. Use `--gcs-transport grpc-tls` for Cloud Storage
+reads, listings and writes over TLS. `auto` keeps the HTTP path. For an HTTP-only CLI,
+install with `--no-default-features --features cli`.
 
 ## What it handles
 
@@ -93,7 +97,7 @@ for bucket requirements and recovery.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.5", default-features = false }   # leaves out the CLI's clap and color-eyre
+blob-beam = { version = "0.5", default-features = false }   # HTTP library without CLI or gRPC
 ```
 
 ```rust

@@ -1,0 +1,340 @@
+//! Standard, non-appendable writes. A session ID never leaves the RPC owner
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use eyre::{ensure, eyre};
+use tokio_stream::StreamExt;
+use tonic::{Code, Status};
+use tonic_prost::ProstCodec;
+
+use super::pool::{Lane, PAYLOAD};
+use super::wire::status::{BidiWriteObjectRedirectedError, ErrorInfo};
+use super::wire::storage::{
+    BidiWriteObjectRequest, Bucket, ChecksummedData, ComposeObjectRequest, DeleteObjectRequest,
+    FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest, UploadId,
+    WriteObjectSpec, WriteResponse, WriteStatus,
+};
+use super::{Client, RpcError, bucket_name, detail, failure, params, path, request};
+use crate::checksum::Crc32c;
+use crate::gcs::{GcsBucketName, Generation};
+use crate::retry::AttemptError;
+use crate::source::GcsObject;
+
+pub(crate) enum Error {
+    Conflict,
+    Attempt(AttemptError),
+}
+
+impl From<AttemptError> for Error {
+    fn from(e: AttemptError) -> Self {
+        Self::Attempt(e)
+    }
+}
+
+fn classify(e: RpcError, guarded: bool) -> Error {
+    if let RpcError::Status(s) = &e
+        && guarded
+        && matches!(s.code(), Code::FailedPrecondition | Code::AlreadyExists)
+        && (s.code() == Code::AlreadyExists
+            || detail::<ErrorInfo>(s, "google.rpc.ErrorInfo").is_some_and(|i| {
+                matches!(i.reason.as_str(), "conditionNotMet" | "CONDITION_NOT_MET")
+            })
+            || s.message().trim()
+                == "At least one of the pre-conditions you specified did not hold.")
+    {
+        return Error::Conflict;
+    }
+    Error::Attempt(e.attempt())
+}
+
+pub(crate) enum Progress {
+    Persisted(u64),
+    Complete(Box<Object>),
+}
+
+pub(crate) struct Write {
+    client: Client,
+    bucket: GcsBucketName,
+    first: FirstMessage,
+    guarded: bool,
+    routing: Option<String>,
+    confirmed: u64,
+}
+
+pub(crate) struct Window {
+    pub(crate) data: Bytes,
+    pub(crate) first: u64,
+    pub(crate) finish: Option<Crc32c>,
+}
+
+impl Window {
+    pub(crate) fn end(&self) -> u64 {
+        self.first + self.data.len() as u64
+    }
+
+    fn messages(
+        &self,
+        first: FirstMessage,
+        offset: u64,
+    ) -> impl Iterator<Item = BidiWriteObjectRequest> + use<> {
+        let mut first = Some(first);
+        let mut data = self.data.slice((offset - self.first) as usize..);
+        let mut pos = offset;
+        let finish = self.finish;
+        std::iter::from_fn(move || {
+            if data.is_empty() && first.is_none() {
+                return None;
+            }
+            let content = data.split_to(data.len().min(PAYLOAD));
+            let crc32c = Some(Crc32c::of(&content).value());
+            let last = data.is_empty();
+            let write_offset = pos as i64;
+            pos += content.len() as u64;
+            Some(BidiWriteObjectRequest {
+                first_message: first.take(),
+                write_offset,
+                checksummed_data: Some(ChecksummedData { content, crc32c }),
+                object_checksums: finish.filter(|_| last).map(|c| ObjectChecksums {
+                    crc32c: Some(c.value()),
+                }),
+                state_lookup: last && finish.is_none(),
+                flush: last && finish.is_none(),
+                finish_write: last && finish.is_some(),
+            })
+        })
+    }
+}
+
+impl Client {
+    pub(crate) async fn begin(
+        &self,
+        bucket: &GcsBucketName,
+        spec: WriteObjectSpec,
+        resumable: bool,
+    ) -> Result<Write, Error> {
+        let guarded = spec.if_generation_match.is_some();
+        let first = if resumable {
+            let req = StartResumableWriteRequest {
+                write_object_spec: Some(spec),
+            };
+            let id: UploadId = self
+                .unary(bucket, "StartResumableWrite", req)
+                .await
+                .map_err(|e| classify(e, guarded))?;
+            if id.upload_id.is_empty() {
+                return Err(AttemptError::fatal(eyre!("GCS omitted upload ID")).into());
+            }
+            FirstMessage::UploadId(id.upload_id)
+        } else {
+            FirstMessage::Spec(Box::new(spec))
+        };
+        Ok(Write {
+            client: self.clone(),
+            bucket: bucket.clone(),
+            first,
+            guarded,
+            routing: None,
+            confirmed: 0,
+        })
+    }
+
+    pub(crate) async fn delete(
+        &self,
+        id: &GcsObject,
+        generation: Generation,
+    ) -> Result<(), AttemptError> {
+        let generation = generation.get() as i64;
+        let req = DeleteObjectRequest {
+            bucket: bucket_name(&id.bucket),
+            object: id.object.to_string(),
+            generation,
+            if_generation_match: Some(generation),
+        };
+        match self.unary(&id.bucket, "DeleteObject", req).await {
+            Ok(()) => Ok(()),
+            Err(RpcError::Status(e)) if e.code() == Code::NotFound => Ok(()),
+            Err(e) => Err(e.attempt()),
+        }
+    }
+
+    pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {
+        let name = bucket_name(bucket);
+        let r: Bucket = self
+            .unary(bucket, "GetBucket", GetBucketRequest { name: name.clone() })
+            .await
+            .map_err(RpcError::attempt)?;
+        if r.name != name || r.storage_class.is_empty() {
+            return Err(AttemptError::fatal(eyre!("invalid GCS bucket metadata")));
+        }
+        Ok(r)
+    }
+
+    pub(crate) async fn compose(
+        &self,
+        bucket: &GcsBucketName,
+        req: ComposeObjectRequest,
+    ) -> Result<Object, Error> {
+        let guarded = req.if_generation_match.is_some();
+        self.unary(bucket, "ComposeObject", req)
+            .await
+            .map_err(|e| classify(e, guarded))
+    }
+}
+
+impl Write {
+    pub(crate) fn resumable(&self) -> bool {
+        matches!(self.first, FirstMessage::UploadId(_))
+    }
+
+    pub(crate) async fn cancel(&self) -> Result<(), AttemptError> {
+        let FirstMessage::UploadId(id) = &self.first else {
+            return Ok(());
+        };
+        match self
+            .client
+            .unary(
+                &self.bucket,
+                "CancelResumableWrite",
+                UploadId {
+                    upload_id: id.clone(),
+                },
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(RpcError::Status(s)) if s.code() == Code::NotFound => Ok(()),
+            Err(e) => Err(e.attempt()),
+        }
+    }
+
+    fn accept(&mut self, status: WriteStatus, window: &Window) -> eyre::Result<Progress> {
+        match status {
+            WriteStatus::PersistedSize(n) => {
+                let next = u64::try_from(n)?;
+                ensure!(
+                    (self.confirmed..=window.end()).contains(&next),
+                    "GCS offset outside replay window"
+                );
+                self.confirmed = next;
+                Ok(Progress::Persisted(next))
+            }
+            WriteStatus::Resource(obj) => {
+                ensure!(window.finish.is_some(), "GCS published an incomplete write");
+                Ok(Progress::Complete(obj))
+            }
+        }
+    }
+
+    pub(crate) async fn query(&mut self, window: &Window) -> Result<Progress, AttemptError> {
+        let FirstMessage::UploadId(id) = &self.first else {
+            unreachable!("only resumable writes have status")
+        };
+        let r: WriteResponse = self
+            .client
+            .unary(
+                &self.bucket,
+                "QueryWriteStatus",
+                UploadId {
+                    upload_id: id.clone(),
+                },
+            )
+            .await
+            .map_err(RpcError::attempt)?;
+        let status = r
+            .write_status
+            .ok_or_else(|| AttemptError::fatal(eyre!("missing GCS write status")))?;
+        self.accept(status, window).map_err(AttemptError::Fatal)
+    }
+
+    pub(crate) async fn send(
+        &mut self,
+        window: &Window,
+        count: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Result<Progress, Error> {
+        let client = self.client.clone();
+        let mut token = client.token().await?;
+        let mut refreshed = false;
+        let mut redirects = 0;
+        loop {
+            let (mut grpc, _permit) = client.pool.acquire(Lane::Data).await;
+            let route = params(&self.bucket, true, self.routing.as_deref());
+            let progress = count.clone();
+            let start = if self.resumable() { self.confirmed } else { 0 };
+            let messages =
+                tokio_stream::iter(window.messages(self.first.clone(), start)).map(move |msg| {
+                    if let Some(data) = &msg.checksummed_data {
+                        progress(data.content.len() as u64);
+                    }
+                    msg
+                });
+            let req = request(messages, &route, token.as_ref());
+            let mut last = None;
+            let result = async {
+                let mut replies = client
+                    .timed(async {
+                        grpc.ready()
+                            .await
+                            .map_err(|_| Status::unavailable("channel closed"))?;
+                        grpc.streaming(
+                            req,
+                            path("BidiWriteObject"),
+                            ProstCodec::<_, WriteResponse>::default(),
+                        )
+                        .await
+                    })
+                    .await?
+                    .into_inner();
+                while let Some(reply) = client.timed(replies.message()).await? {
+                    if matches!(last, Some(Progress::Complete(_))) {
+                        return Err(Status::data_loss("extra write reply"));
+                    }
+                    if let Some(status) = reply.write_status {
+                        last = Some(
+                            self.accept(status, window)
+                                .map_err(|_| Status::data_loss("invalid persisted offset"))?,
+                        );
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    return last.ok_or_else(|| {
+                        Error::Attempt(AttemptError::transient("missing GCS write reply"))
+                    });
+                }
+                Err(_) if matches!(last, Some(Progress::Complete(_))) => {
+                    return Err(AttemptError::transient("lost GCS write trailers").into());
+                }
+                Err(s) if s.code() == Code::Unauthenticated && !refreshed => {
+                    token = Some(client.refresh(token.as_ref()).await?);
+                    if last.is_some() {
+                        return Err(AttemptError::transient(
+                            "GCS write authentication expired after checkpoint",
+                        )
+                        .into());
+                    }
+                    refreshed = true;
+                }
+                Err(s) if s.code() == Code::Aborted && redirects < 3 && last.is_none() => {
+                    let Some(r) = detail::<BidiWriteObjectRedirectedError>(
+                        &s,
+                        "google.storage.v2.BidiWriteObjectRedirectedError",
+                    )
+                    .filter(|r| {
+                        r.write_handle.is_none()
+                            && r.generation.is_none()
+                            && r.routing_token.as_ref().is_some_and(|t| !t.is_empty())
+                    }) else {
+                        return Err(failure(Code::Aborted).into());
+                    };
+                    self.routing = r.routing_token;
+                    redirects += 1;
+                }
+                Err(e) => return Err(classify(RpcError::Status(e), self.guarded)),
+            }
+        }
+    }
+}

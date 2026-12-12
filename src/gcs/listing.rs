@@ -56,6 +56,28 @@ impl GcsCursor {
         matches!(self.next, Next::Finished)
     }
 
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) async fn grpc_page(
+        &self,
+        transport: &Transport,
+    ) -> Result<(Vec<GcsSnapshot>, Option<String>), AttemptError> {
+        let _permit = transport
+            .request_permit()
+            .await
+            .map_err(AttemptError::Fatal)?;
+        let grpc = transport
+            .gcs(&Auth::from(self.bucket.auth()))
+            .await?
+            .grpc
+            .expect("gRPC mode");
+        let token = match &self.next {
+            Next::First => "",
+            Next::After(token) => token,
+            Next::Finished => unreachable!(),
+        };
+        grpc.list(self.bucket.bucket(), &self.prefix, token).await
+    }
+
     pub(crate) async fn request(
         &self,
         transport: &Transport,
@@ -80,18 +102,28 @@ impl GcsCursor {
         if page.kind != "storage#objects" {
             bail!("unexpected Cloud Storage listing response");
         }
-        let mut entries = Vec::with_capacity(page.items.len());
-        for item in page.items {
-            let snapshot = item.snapshot()?;
+        let entries = page
+            .items
+            .into_iter()
+            .map(WireObject::snapshot)
+            .collect::<Result<_>>()?;
+        self.accept(entries, page.next_page_token)
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        entries: Vec<GcsSnapshot>,
+        next: Option<String>,
+    ) -> Result<Vec<GcsSnapshot>> {
+        for snapshot in &entries {
             let identity = snapshot.identity();
             if &identity.bucket != self.bucket.bucket()
                 || !identity.object.as_str().starts_with(&self.prefix)
             {
                 bail!("GCS listed an object outside the requested prefix");
             }
-            entries.push(snapshot);
         }
-        self.next = match page.next_page_token {
+        self.next = match next {
             None => Next::Finished,
             Some(token) if token.is_empty() || !self.seen.insert(token.clone()) => {
                 bail!("empty or repeated GCS page token")

@@ -1,6 +1,8 @@
 //! Cloud Storage publication, metadata and generation-specific receipts
 
 mod compose;
+#[cfg(feature = "gcs-grpc")]
+mod grpc;
 mod journal;
 mod mpu;
 pub use mpu::{GcsUploadInfo, GcsUploadKind};
@@ -231,6 +233,7 @@ pub(super) fn object_url(target: &GcsObjectTarget) -> Result<RedactedUrl> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
+    route: crate::gcs::GcsRoute,
     target: GcsObjectTarget,
     policy: GcsWritePolicy,
     single: u64,
@@ -261,10 +264,18 @@ impl Plan {
             .min(SINGLE)
             .min(cfg.budget.memory());
         Ok(Self {
+            route: uploader.transport().config().gcs_transport.route(),
             target: target.clone(),
             policy: *policy,
             single,
         })
+    }
+    fn check_route(&self, uploader: &Uploader) -> Result<()> {
+        ensure!(
+            self.route == uploader.transport().config().gcs_transport.route(),
+            "GCS transport changed since preparation"
+        );
+        Ok(())
     }
     fn condition(&self) -> WritePrecondition {
         match self.policy {
@@ -296,7 +307,8 @@ impl Plan {
         }
         self.allow_resumable(uploader)?;
         Ok(StreamLayout::gcs(
-            if !matches!(sizing, StreamPartSize::Exact(_))
+            if self.route == crate::gcs::GcsRoute::Http
+                && !matches!(sizing, StreamPartSize::Exact(_))
                 && self.single > CHUNK
                 && uploader.pool_fits(SINGLE)
             {
@@ -319,6 +331,9 @@ fn resumable_allowed(uploader: &Uploader, policy: GcsWritePolicy) -> bool {
 }
 
 pub(super) fn multipart(uploader: &Uploader, len: u64) -> bool {
+    if uploader.transport().config().gcs_transport.grpc() {
+        return false;
+    }
     let single = uploader.config().single_put_max.get().min(SINGLE);
     !(len <= single && uploader.pool_fits(len) || len <= CHUNK && uploader.pool_fits(CHUNK))
 }
@@ -448,6 +463,7 @@ pub(super) async fn file(
     let PreparedKind::Gcs(plan) = &mut init.prepared.kind else {
         unreachable!()
     };
+    plan.check_route(&init.uploader)?;
     let source = &init.prepared.job.source;
     let dir = &init.uploader.config().state_dir;
     let name = journal::job_name(&plan.target, source);
@@ -501,6 +517,8 @@ pub(super) fn prepare_growing(uploader: &Uploader, job: GrowingJob) -> Result<Pr
 }
 
 struct Endpoint {
+    #[cfg(feature = "gcs-grpc")]
+    grpc: Option<crate::gcs::grpc::Client>,
     origin: String,
     auth: Auth,
 }
@@ -520,6 +538,8 @@ impl Endpoint {
         Ok(Self {
             origin,
             auth: client.auth,
+            #[cfg(feature = "gcs-grpc")]
+            grpc: client.grpc,
         })
     }
     fn object(&self, target: &GcsObjectTarget) -> Result<RedactedUrl> {
@@ -538,6 +558,26 @@ pub(super) async fn head(
 ) -> Result<ObjectReply<GcsInfo>> {
     let endpoint = Endpoint::new(uploader, target).await?;
     let id = target.identity();
+    #[cfg(feature = "gcs-grpc")]
+    if let Some(grpc) = endpoint.grpc {
+        use crate::gcs::GcsSelection;
+        let selection = pin.map_or(GcsSelection::Current, GcsSelection::Pinned);
+        let url = object_url(target)?;
+        return retry(
+            &uploader.config().retry,
+            |_| {},
+            |_| async {
+                let _permit = uploader
+                    .transport()
+                    .request_permit()
+                    .await
+                    .map_err(AttemptError::Fatal)?;
+                grpc.get(id, &selection, &url).await
+            },
+        )
+        .await
+        .map_err(GaveUp::into_report);
+    }
     let pin_query = pin.map_or(String::new(), |g| format!("?generation={g}"));
     let url = RedactedUrl::parse(&format!(
         "{}/storage/v1/b/{}/o/{}{pin_query}",
@@ -567,6 +607,23 @@ pub(super) async fn delete(
         matches!(endpoint.auth, Auth::Bearer(_)),
         "GCS deletes require credentials"
     );
+    #[cfg(feature = "gcs-grpc")]
+    if let Some(grpc) = endpoint.grpc {
+        return retry(
+            &uploader.config().retry,
+            |_| {},
+            |_| async {
+                let _permit = uploader
+                    .transport()
+                    .request_permit()
+                    .await
+                    .map_err(AttemptError::Fatal)?;
+                grpc.delete(target.identity(), generation).await
+            },
+        )
+        .await
+        .map_err(GaveUp::into_report);
+    }
     let url = RedactedUrl::parse(&format!(
         "{}?generation={generation}",
         endpoint.object(target)?.expose()
@@ -645,6 +702,7 @@ impl Publication {
         activity: Option<Arc<PlanActivity>>,
         stop: Option<Arc<FailureSignal>>,
     ) -> Result<Self> {
+        plan.check_route(&uploader)?;
         let endpoint = Endpoint::new(&uploader, &plan.target).await?;
         Ok(Self {
             uploader,

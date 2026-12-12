@@ -8,6 +8,8 @@ mod crc64;
 mod dns_pool;
 mod download;
 mod gcs_auth;
+#[cfg(feature = "gcs-grpc")]
+mod gcs_grpc;
 mod gcs_mpu;
 mod gcs_read;
 mod gcs_write;

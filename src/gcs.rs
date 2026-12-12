@@ -1,5 +1,7 @@
-//! Cloud Storage object identity, version selection and HTTP reads
+//! Cloud Storage object identity, version selection and transport selection
 
+#[cfg(feature = "gcs-grpc")]
+pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod listing;
 mod types;
@@ -17,6 +19,10 @@ pub enum GcsTransportMode {
     Auto,
     /// Require gRPC support
     Grpc,
+    /// Require gRPC over TLS
+    GrpcTls,
+    /// Require gRPC over TLS with bidirectional range reads
+    GrpcBidi,
     /// Require HTTP
     Http,
 }
@@ -27,17 +33,38 @@ impl std::str::FromStr for GcsTransportMode {
         match raw {
             "auto" => Ok(Self::Auto),
             "grpc" => Ok(Self::Grpc),
+            "grpc-tls" => Ok(Self::GrpcTls),
+            "grpc-bidi" => Ok(Self::GrpcBidi),
             "http" => Ok(Self::Http),
-            _ => eyre::bail!("expected auto, grpc or http"),
+            _ => eyre::bail!("expected auto, http, grpc, grpc-tls or grpc-bidi"),
         }
     }
 }
 
 impl GcsTransportMode {
+    pub(crate) fn route(self) -> GcsRoute {
+        match self {
+            Self::Auto | Self::Http => GcsRoute::Http,
+            Self::Grpc | Self::GrpcTls | Self::GrpcBidi => GcsRoute::GrpcTls,
+        }
+    }
+
+    pub(crate) fn grpc(self) -> bool {
+        self.route() == GcsRoute::GrpcTls
+    }
+
+    pub(crate) fn require_http(self) -> eyre::Result<()> {
+        eyre::ensure!(
+            !self.grpc(),
+            "GCS multipart administration requires --gcs-transport http"
+        );
+        Ok(())
+    }
+
     pub(crate) fn supported(self) -> eyre::Result<()> {
-        if self == Self::Grpc {
+        if self.grpc() && !cfg!(feature = "gcs-grpc") {
             eyre::bail!(
-                "GCS gRPC support is unavailable in this build, use HTTP or a build with gRPC support"
+                "GCS gRPC support is unavailable in this build, use --gcs-transport http or build with --features gcs-grpc"
             );
         }
         Ok(())
