@@ -399,6 +399,8 @@ impl Stream {
         }
     }
     async fn abort(&mut self, error: eyre::Report) -> eyre::Report {
+        // stop sibling jobs before waiting for remote cleanup
+        self.publish.stop_plan();
         #[cfg(feature = "gcs-grpc")]
         if let Route::Grpc(write) = &self.route
             && write.cancel().await.is_err()

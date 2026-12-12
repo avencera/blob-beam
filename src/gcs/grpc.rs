@@ -13,7 +13,7 @@ use eyre::{Result, ensure, eyre};
 use http::{HeaderMap, StatusCode, uri::PathAndQuery};
 use prost::Message;
 use tokio::time::timeout;
-use tonic::{Code, Request, Status, metadata::MetadataValue};
+use tonic::{Code, Request, Status, client::Grpc, metadata::MetadataValue, transport::Channel};
 use tonic_prost::ProstCodec;
 
 use super::{GcsBucketName, GcsSelection, GcsSnapshot, Generation};
@@ -74,16 +74,24 @@ fn path(method: &'static str) -> PathAndQuery {
         .expect("static RPC path")
 }
 
+fn transient(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::ResourceExhausted
+            | Code::Internal
+            | Code::Unknown
+            | Code::Cancelled
+    )
+}
+
 fn failure(code: Code) -> AttemptError {
     let message = format!("Cloud Storage gRPC returned {code:?}");
-    match code {
-        Code::Unavailable
-        | Code::DeadlineExceeded
-        | Code::ResourceExhausted
-        | Code::Internal
-        | Code::Unknown
-        | Code::Cancelled => AttemptError::transient(message),
-        _ => AttemptError::fatal(eyre!(message)),
+    if transient(code) {
+        AttemptError::transient(message)
+    } else {
+        AttemptError::fatal(eyre!(message))
     }
 }
 
@@ -125,6 +133,14 @@ impl Client {
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("GCS RPC stalled")))
     }
 
+    // readiness failures precede dispatch, so a publication can safely be attempted again
+    async fn ready(&self, grpc: &mut Grpc<Channel>) -> Result<(), AttemptError> {
+        timeout(self.pool.timeout, grpc.ready())
+            .await
+            .map_err(|_| failure(Code::DeadlineExceeded))?
+            .map_err(|_| failure(Code::Unavailable))
+    }
+
     async fn unary<M: Message + Clone + 'static, R: Message + Default + 'static>(
         &self,
         bucket: &GcsBucketName,
@@ -137,13 +153,9 @@ impl Client {
         loop {
             let (mut grpc, permit) = self.pool.acquire(Lane::Control).await;
             let req = request(message.clone(), &params, token.as_ref());
+            self.ready(&mut grpc).await?;
             let result = self
-                .timed(async {
-                    grpc.ready()
-                        .await
-                        .map_err(|_| Status::unavailable("channel closed"))?;
-                    grpc.unary(req, path(method), ProstCodec::default()).await
-                })
+                .timed(grpc.unary(req, path(method), ProstCodec::default()))
                 .await;
             drop(permit);
             match result {

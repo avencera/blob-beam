@@ -24,6 +24,8 @@ use crate::source::GcsObject;
 
 pub(crate) enum Error {
     Conflict,
+    // no publication was possible, even on a single-shot request
+    Refused(String),
     Attempt(AttemptError),
 }
 
@@ -33,12 +35,25 @@ impl From<AttemptError> for Error {
     }
 }
 
+fn before_send(error: AttemptError) -> Error {
+    match error {
+        AttemptError::Transient { reason, .. } => Error::Refused(reason),
+        fatal => Error::Attempt(fatal),
+    }
+}
+
 fn classify(e: RpcError, guarded: bool) -> Error {
-    if let RpcError::Status(s) = &e
-        && guarded
+    let s = match e {
+        RpcError::Local(error) => return before_send(error),
+        RpcError::Status(status) => status,
+    };
+    if s.code() == Code::ResourceExhausted {
+        return before_send(failure(s.code()));
+    }
+    if guarded
         && matches!(s.code(), Code::FailedPrecondition | Code::AlreadyExists)
         && (s.code() == Code::AlreadyExists
-            || detail::<ErrorInfo>(s, "google.rpc.ErrorInfo").is_some_and(|i| {
+            || detail::<ErrorInfo>(&s, "google.rpc.ErrorInfo").is_some_and(|i| {
                 matches!(i.reason.as_str(), "conditionNotMet" | "CONDITION_NOT_MET")
             })
             || s.message().trim()
@@ -46,7 +61,7 @@ fn classify(e: RpcError, guarded: bool) -> Error {
     {
         return Error::Conflict;
     }
-    Error::Attempt(e.attempt())
+    Error::Attempt(failure(s.code()))
 }
 
 pub(crate) enum Progress {
@@ -260,11 +275,12 @@ impl Write {
         count: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Result<Progress, Error> {
         let client = self.client.clone();
-        let mut token = client.token().await?;
+        let mut token = client.token().await.map_err(before_send)?;
         let mut refreshed = false;
         let mut redirects = 0;
         loop {
             let (mut grpc, permit) = client.pool.acquire(Lane::Data).await;
+            client.ready(&mut grpc).await.map_err(before_send)?;
             let route = params(&self.bucket, true, self.routing.as_deref());
             let progress = count.clone();
             let activity = Arc::new(Notify::new());
@@ -282,9 +298,6 @@ impl Write {
             let mut last = None;
             let result = {
                 let transfer = async {
-                    grpc.ready()
-                        .await
-                        .map_err(|_| RpcError::Status(Status::unavailable("channel closed")))?;
                     let mut replies = grpc
                         .streaming(
                             req,
@@ -327,13 +340,15 @@ impl Write {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
                 Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
-                    token = Some(client.refresh(token.as_ref()).await?);
+                    let replacement = client.refresh(token.as_ref()).await;
                     if last.is_some() {
+                        replacement?;
                         return Err(AttemptError::transient(
                             "GCS write authentication expired after checkpoint",
                         )
                         .into());
                     }
+                    token = Some(replacement.map_err(before_send)?);
                     refreshed = true;
                 }
                 Err(RpcError::Status(s))
@@ -357,6 +372,11 @@ impl Write {
                     if window.finish.is_none() && self.confirmed == window.end() {
                         return Ok(Progress::Persisted(self.confirmed));
                     }
+                }
+                Err(RpcError::Status(s))
+                    if last.is_some() && s.code() == Code::ResourceExhausted =>
+                {
+                    return Err(failure(s.code()).into());
                 }
                 Err(e) => return Err(classify(e, self.guarded)),
             }

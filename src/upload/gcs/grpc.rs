@@ -85,12 +85,15 @@ impl Publication {
             let result = client
                 .begin(&self.plan.target.identity().bucket, spec.clone(), resumable)
                 .await;
+            if matches!(result, Err(Error::Attempt(AttemptError::Fatal(_)))) {
+                self.stop_plan();
+            }
             drop(slot);
             match result {
                 Ok(write) => return Ok(Initiation::Open(write)),
                 Err(Error::Conflict) => return Ok(Initiation::Conflict),
                 Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
-                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                Err(Error::Refused(_) | Error::Attempt(AttemptError::Transient { .. })) => {
                     if !self.backoff().await? {
                         return Ok(Initiation::Interrupted);
                     }
@@ -147,6 +150,11 @@ impl Publication {
                 }),
             )
             .await
+            .inspect_err(|e| {
+                if matches!(e, Error::Attempt(AttemptError::Fatal(_))) {
+                    self.stop_plan();
+                }
+            })
             .map(Some)
     }
 
@@ -206,6 +214,11 @@ impl Publication {
                     return Ok(PushStep::Done(UploadOutcome::Conflict));
                 }
                 Err(Error::Conflict) => break,
+                Err(Error::Refused(reason)) => {
+                    if !ambiguous && failures >= self.uploader.config().retry.max_retries {
+                        return Err(eyre!("{reason} (GCS write retry limit reached)"));
+                    }
+                }
                 Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
                 Err(Error::Attempt(AttemptError::Transient { .. })) => {
                     ambiguous = window.finish.is_some();
@@ -332,27 +345,39 @@ impl Uploader {
             }),
             delete_source_objects: Some(false),
         };
-        let result = {
-            let _slot = self.transport().request_permit().await?;
-            client.compose(bucket, req).await
-        };
-        match result {
-            Ok(obj) => publication.grpc_receipt(obj, size, crc),
-            Err(Error::Attempt(AttemptError::Transient { .. })) => {
-                publication.settle(size, crc).await
-            }
-            Err(Error::Attempt(AttemptError::Fatal(e))) => Err(e),
-            Err(Error::Conflict) => {
-                for s in sources {
-                    let src = GcsBucketTarget::new(bucket.clone(), target.auth().clone())
-                        .object(s.identity().object.clone());
-                    super::head(self, &src, Some(s.generation()))
-                        .await?
-                        .into_found()?
-                        .receipt()?
-                        .verify(s.stored_size(), s.crc32c())?;
+        let retry = &self.config().retry;
+        let mut failures = 0;
+        loop {
+            let result = {
+                let _slot = self.transport().request_permit().await?;
+                client.compose(bucket, req.clone()).await
+            };
+            match result {
+                Ok(obj) => return publication.grpc_receipt(obj, size, crc),
+                Err(Error::Refused(reason)) => {
+                    ensure!(
+                        failures < retry.max_retries,
+                        "{reason} (GCS compose retry limit reached)"
+                    );
+                    failures += 1;
+                    tokio::time::sleep(retry.delay(failures, None)).await;
                 }
-                Ok(UploadOutcome::Conflict)
+                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                    return publication.settle(size, crc).await;
+                }
+                Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
+                Err(Error::Conflict) => {
+                    for s in sources {
+                        let src = GcsBucketTarget::new(bucket.clone(), target.auth().clone())
+                            .object(s.identity().object.clone());
+                        super::head(self, &src, Some(s.generation()))
+                            .await?
+                            .into_found()?
+                            .receipt()?
+                            .verify(s.stored_size(), s.crc32c())?;
+                    }
+                    return Ok(UploadOutcome::Conflict);
+                }
             }
         }
     }
@@ -369,9 +394,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::{Duration, timeout};
 
-    #[tokio::test]
-    async fn queued_policy_and_start_respect_request_slots_and_stop() -> Result<()> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+    async fn publication(listener: &TcpListener) -> Result<(Publication, GcsBucketTarget)> {
         let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
         let cfg = TransportConfig {
             connections: 1.try_into()?,
@@ -383,7 +406,6 @@ mod tests {
             "bucket".parse()?,
             GcsAuth::Bearer(BearerAuth::Provider(provider)),
         );
-        let _slot = transport.request_permit().await?;
         let dir = tempfile::tempdir()?;
         let uploader = Uploader::with_transport(
             transport,
@@ -395,15 +417,95 @@ mod tests {
             GcsWritePolicy::Write(WritePrecondition::IfAbsent),
         );
         let stop = Arc::new(super::super::FailureSignal::new());
-        let mut p = Publication::new(
+        let p = Publication::new(
             uploader.clone(),
             Plan::new(&uploader, &target)?,
             ObjectMetadata::new(),
             None,
             None,
-            Some(stop.clone()),
+            Some(stop),
         )
         .await?;
+        Ok((p, bucket))
+    }
+
+    #[tokio::test]
+    async fn fatal_rpc_stops_siblings_before_session_cleanup() -> Result<()> {
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use tonic::{Status, body::Body};
+
+        for resumable in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (mut p, _) = publication(&listener).await?;
+            let client = p.endpoint.grpc.clone().unwrap();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_| async {
+                    Ok::<_, Infallible>(Status::permission_denied("denied").into_http::<Body>())
+                });
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+            let start = p.begin_grpc(&client, Some(0), resumable).await;
+            let error = match start {
+                Err(e) if resumable => e,
+                Ok(Initiation::Open(mut w)) if !resumable => {
+                    let window = Window {
+                        data: Default::default(),
+                        first: 0,
+                        finish: Some(Crc32c::default()),
+                    };
+                    p.push_grpc(&mut w, window)
+                        .await
+                        .err()
+                        .expect("write denied")
+                }
+                _ => panic!("unexpected initiation result"),
+            };
+            assert!(error.to_string().contains("PermissionDenied"));
+            assert!(p.is_stopped(), "resumable={resumable}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_a_write_waiting_for_a_data_slot() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, _) = publication(&listener).await?;
+        let client = p.endpoint.grpc.clone().unwrap();
+        let Initiation::Open(mut write) = p.begin_grpc(&client, Some(0), false).await? else {
+            panic!("expected a single write");
+        };
+        let _slot = p.uploader.transport().request_permit().await?;
+        let stop = p.stop.clone().unwrap();
+        let window = Window {
+            data: Default::default(),
+            first: 0,
+            finish: Some(Crc32c::default()),
+        };
+        let push = p.push_grpc(&mut write, window);
+        tokio::pin!(push);
+        assert!(futures::poll!(&mut push).is_pending());
+        stop.stop_only();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), push).await??,
+            PushStep::Interrupted
+        ));
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_policy_and_start_respect_request_slots_and_stop() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, bucket) = publication(&listener).await?;
+        let uploader = p.uploader.clone();
+        let _slot = uploader.transport().request_permit().await?;
+        let stop = p.stop.clone().unwrap();
         let client = p.endpoint.grpc.clone().unwrap();
         let policy = uploader.gcs_staging_compatible(&bucket);
         let start = p.begin_grpc(&client, None, true);

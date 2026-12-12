@@ -95,6 +95,7 @@ fn rich(code: Code, name: &str, details: impl Message) -> Status {
 #[derive(Default)]
 struct State {
     calls: Vec<String>,
+    composed: Option<Object>,
     spec: Option<storage::WriteObjectSpec>,
     offsets: Vec<i64>,
     persisted: Vec<u8>,
@@ -175,7 +176,20 @@ async fn serve(
                         obj.checksums = Some(checksums(&[]));
                     }
                     "pinned" => assert_eq!((r.generation, r.if_generation_match), (17, None)),
+                    "source" if r.generation == 17 => {
+                        assert_eq!(r.if_generation_match, None);
+                        if state
+                            .lock()
+                            .unwrap()
+                            .composed
+                            .as_ref()
+                            .is_some_and(|d| d.name == "missing-source")
+                        {
+                            return vec![Err(Status::not_found("gone"))];
+                        }
+                    }
                     "source" => assert_eq!((r.generation, r.if_generation_match), (0, Some(17))),
+                    "committed" => obj = state.lock().unwrap().composed.clone().unwrap(),
                     _ => {}
                 }
                 if r.object == "whole-crc" {
@@ -241,8 +255,16 @@ async fn serve(
                 if key == "refresh-read" && state.lock().unwrap().calls.len() == 2 {
                     return vec![Err(Status::unauthenticated("SECRET"))];
                 }
-                if key == "mixed" {
-                    let read_range_errors = [Code::Unavailable, Code::OutOfRange]
+                let resumed = r.read_ranges[0].read_offset > 0;
+                let errors = match key {
+                    "mixed" => Some([Code::Unavailable, Code::OutOfRange]),
+                    "stale-denied" if resumed => Some([Code::OutOfRange, Code::PermissionDenied]),
+                    "stale-auth" if resumed => Some([Code::OutOfRange, Code::Unauthenticated]),
+                    "aborted" if resumed => return vec![Err(Status::aborted("SECRET"))],
+                    _ => None,
+                };
+                if let Some(errors) = errors {
+                    let read_range_errors = errors
                         .into_iter()
                         .enumerate()
                         .map(|(i, c)| status::ReadRangeError {
@@ -271,9 +293,23 @@ async fn serve(
                         },
                     ))];
                 }
-                if key == "redirect" {
+                if matches!(key, "redirect" | "partial") {
                     if spec.routing_token.is_none() {
-                        return vec![Err(rich(
+                        let mut prefix = Vec::new();
+                        if key == "partial" {
+                            let first = r.read_ranges[0];
+                            let bytes = body().slice(..first.read_length as usize);
+                            prefix.push(Ok(BidiReadObjectResponse {
+                                metadata: Some(object(key)),
+                                object_data_ranges: vec![ObjectRangeData {
+                                    read_range: Some(first),
+                                    checksummed_data: Some(data(bytes)),
+                                    range_end: true,
+                                }],
+                                ..Default::default()
+                            }));
+                        }
+                        prefix.push(Err(rich(
                             Code::Aborted,
                             "google.storage.v2.BidiReadObjectRedirectedError",
                             status::BidiReadObjectRedirectedError {
@@ -282,7 +318,12 @@ async fn serve(
                                     handle: Bytes::from_static(b"handle"),
                                 }),
                             },
-                        ))];
+                        )));
+                        return prefix;
+                    }
+                    if key == "partial" {
+                        assert_eq!(r.read_ranges[0].read_id, 2);
+                        assert_eq!(r.read_ranges.len(), 7);
                     }
                     assert_eq!(spec.read_handle.unwrap().handle.as_ref(), b"handle");
                     assert!(route.ends_with("&routing_token=SECRET%2B%2F"));
@@ -359,7 +400,7 @@ async fn serve(
             .await
         }
         "ComposeObject" => {
-            rpc(req, |mut v: Vec<ComposeObjectRequest>| {
+            rpc(req, move |mut v: Vec<ComposeObjectRequest>| {
                 let r = v.pop().unwrap();
                 assert_eq!(r.if_generation_match, Some(0));
                 assert_eq!(
@@ -374,7 +415,15 @@ async fn serve(
                 dest.generation = 18;
                 dest.size = SIZE as i64;
                 dest.checksums = r.object_checksums;
-                vec![Ok(dest)]
+                let previous = state.lock().unwrap().composed.replace(dest.clone());
+                match dest.name.as_str() {
+                    "throttled" if previous.is_none() => {
+                        vec![Err(Status::resource_exhausted("SECRET"))]
+                    }
+                    "conflict" | "missing-source" => vec![Err(Status::already_exists("conflict"))],
+                    "committed" | "lost" => vec![Err(Status::unavailable("reset"))],
+                    _ => vec![Ok(dest)],
+                }
             })
             .await
         }
@@ -455,6 +504,9 @@ async fn serve(
                 let spec = s.spec.clone().unwrap();
                 let mut obj = spec.resource.unwrap();
                 match obj.name.as_str() {
+                    "throttled" if s.calls.len() == 1 => {
+                        return vec![Err(Status::resource_exhausted("SECRET"))];
+                    }
                     "retry-conflict" if !s.calls.iter().any(|c| c == "QueryWriteStatus") => {
                         return vec![Err(Status::unavailable("reset"))];
                     }
@@ -1151,5 +1203,184 @@ async fn stalled_upload_releases_data_slot_and_queries_status() -> eyre::Result<
             "BidiWriteObject",
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_bidi_ranges_override_access_and_auth_errors() -> eyre::Result<()> {
+    for key in ["stale-denied", "stale-auth"] {
+        let f = Fixture::with_mode(
+            support::transport_config().stall_timeout,
+            GcsTransportMode::GrpcBidi,
+        )
+        .await;
+        let mut cfg = support::config();
+        cfg.concurrency = 1.try_into()?;
+        let fetch = Fetcher::with_transport(
+            f.uploader.transport().clone(),
+            cfg,
+            blob_beam::engine::silent(),
+        );
+        let dir = tempfile::tempdir()?;
+        let mut job = mock_gcs::job(key, &dir.path().join(key), None);
+        job.object = SourceResolver {
+            gcs_auth: f.bucket.auth().clone(),
+            ..Default::default()
+        }
+        .resolve_gcs(
+            f.bucket.object(key.parse()?).identity(),
+            GcsSelection::Current,
+        )?;
+        let err = fetch.download(&job).await.unwrap_err();
+        let state = blob_beam::state::ResumeState::load(&support::part_paths(&job.dest).1).unwrap();
+        assert!(state.chunk_crc32c.is_empty(), "{key}");
+        assert!(format!("{err:#}").contains("OutOfRange"));
+        assert_eq!(f.auth.issued().len(), 1);
+        assert_eq!(
+            f.state.lock().unwrap().calls,
+            ["GetObject", "BidiReadObject", "BidiReadObject"]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_abort_keeps_verified_bidi_ranges() -> eyre::Result<()> {
+    let (addr, _) = server().await;
+    let mut cfg = support::transport_config();
+    cfg.gcs_transport = GcsTransportMode::GrpcBidi;
+    let mut config = support::config();
+    config.concurrency = 1.try_into()?;
+    let fetch = Fetcher::with_transport(
+        Transport::with_gcs_emulator(cfg, addr)?,
+        config,
+        blob_beam::engine::silent(),
+    );
+    let dir = tempfile::tempdir()?;
+    let job = mock_gcs::job("aborted", &dir.path().join("file"), None);
+    let err = fetch.download(&job).await.unwrap_err();
+    let state = blob_beam::state::ResumeState::load(&support::part_paths(&job.dest).1).unwrap();
+    assert_eq!(state.chunk_crc32c.len(), 1);
+    assert!(format!("{err:#}").contains("Aborted"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn token_outage_before_send_is_retryable_and_never_ambiguous() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    f.auth
+        .set(|g| g.token_failures.push((503, "SECRET".into())));
+    assert!(matches!(
+        f.put("small", b"abc", WritePrecondition::IfAbsent).await?,
+        UploadOutcome::GcsUploaded { .. }
+    ));
+    assert_eq!(f.state.lock().unwrap().calls, ["BidiWriteObject"]);
+    let f = Fixture::new().await;
+    f.auth.set(|g| g.metadata_status = 503);
+    let err = f
+        .put("small", b"abc", WritePrecondition::IfAbsent)
+        .await
+        .unwrap_err();
+    assert!(!format!("{err:?}").contains("SECRET"));
+    assert!(f.state.lock().unwrap().calls.is_empty());
+    assert_eq!(f.auth.state.lock().unwrap().requests.len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn throttled_single_write_retries_without_a_lookup() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.put("throttled", b"abc", WritePrecondition::IfAbsent)
+            .await?,
+        UploadOutcome::GcsUploaded { .. }
+    ));
+    assert_eq!(
+        f.state.lock().unwrap().calls,
+        ["BidiWriteObject", "BidiWriteObject"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn throttled_compose_retries_without_a_lookup() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    let entries = f.uploader.list_objects(&f.bucket, "", None).await?;
+    let dest = f.bucket.object("throttled".parse()?);
+    let outcome = f
+        .uploader
+        .compose_gcs(
+            &dest,
+            &entries,
+            WritePrecondition::IfAbsent,
+            ObjectMetadata::new(),
+        )
+        .await?;
+    assert!(matches!(outcome, UploadOutcome::GcsUploaded { .. }));
+    assert_eq!(
+        f.state.lock().unwrap().calls,
+        [
+            "ListObjects",
+            "ListObjects",
+            "ComposeObject",
+            "ComposeObject"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn redirect_only_reissues_unfinished_ranges() -> eyre::Result<()> {
+    let f = Fixture::with_mode(
+        support::transport_config().stall_timeout,
+        GcsTransportMode::GrpcBidi,
+    )
+    .await;
+    assert_eq!(f.read("partial", GcsSelection::Current).await?, body());
+    assert_eq!(
+        f.state.lock().unwrap().calls,
+        ["GetObject", "BidiReadObject", "BidiReadObject"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compose_checks_pinned_sources_on_conflict_and_settles_lost_replies() -> eyre::Result<()> {
+    let source = Fixture::new().await;
+    let entries = source
+        .uploader
+        .list_objects(&source.bucket, "", None)
+        .await?;
+    for key in ["conflict", "missing-source", "committed", "lost"] {
+        let f = Fixture::new().await;
+        f.auth
+            .set(|g| g.token_failures.push((503, "SECRET".into())));
+        let dest = f.bucket.object(key.parse()?);
+        let result = f
+            .uploader
+            .compose_gcs(
+                &dest,
+                &entries,
+                WritePrecondition::IfAbsent,
+                ObjectMetadata::new(),
+            )
+            .await;
+        match key {
+            "conflict" => assert_eq!(result?, UploadOutcome::Conflict),
+            "missing-source" => assert!(result.is_err()),
+            "committed" => assert!(matches!(
+                result?,
+                UploadOutcome::GcsUploaded {
+                    confirmed_by: upload::Confirmation::Head,
+                    ..
+                }
+            )),
+            _ => assert!(matches!(result?, UploadOutcome::Unknown { .. })),
+        }
+        assert_eq!(
+            f.state.lock().unwrap().calls,
+            ["ComposeObject", "GetObject"]
+        );
+    }
     Ok(())
 }

@@ -19,10 +19,14 @@ The uploader keeps each replay window until the service confirms the stored offs
 After a reset, `QueryWriteStatus` determines which bytes to resend. Status checks
 and cancellation share four reserved control slots with metadata calls. They can
 run when all data slots are busy. A redirect keeps the same session and resumes
-at the last confirmed offset. The uploader
-rejects an offset outside the unconfirmed window. A lost final reply requires
-confirmation from the service or a matching object. Otherwise the result is
-`unknown`. A producer failure cancels the session. A new process starts over.
+at the last confirmed offset. The uploader rejects an offset outside the
+unconfirmed window. A producer failure cancels the session. A new process
+starts over.
+
+For a single write or compose, the client retries temporary failures before
+dispatch and explicit rate limits. If the final reply is lost, the client
+checks the destination for the write marker, size and CRC32C. It reports
+`unknown` if it cannot confirm publication.
 
 Both standard and resumable writes enforce `--if-absent` or `--if-generation-match`
 at publication. They require no temporary objects or bucket policy reads.

@@ -11,12 +11,32 @@ use super::wire::storage::{
     BidiReadObjectRequest, BidiReadObjectResponse, BidiReadObjectSpec, ChecksummedData,
     ContentRange, Object, ReadObjectRequest, ReadObjectResponse, ReadRange,
 };
-use super::{Client, bucket_name, detail, failure, params, path, request};
+use super::{Client, bucket_name, detail, failure, params, path, request, transient};
 use crate::checksum::Crc32c;
 use crate::gcs::{GcsSelection, GcsSnapshot, GcsTransportMode};
 use crate::retry::AttemptError;
 use crate::source::BearerToken;
 use crate::types::ByteRange;
+
+// a single invalid range invalidates the snapshot, regardless of reply order
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ReadAction {
+    Retry,
+    Refresh,
+    Fail,
+    Invalidate,
+}
+
+fn action(code: Code) -> ReadAction {
+    match code {
+        Code::NotFound | Code::FailedPrecondition | Code::OutOfRange | Code::DataLoss => {
+            ReadAction::Invalidate
+        }
+        Code::Unauthenticated => ReadAction::Refresh,
+        c if transient(c) => ReadAction::Retry,
+        _ => ReadAction::Fail,
+    }
+}
 
 pub(crate) enum ReadError {
     Invalid(eyre::Report),
@@ -28,10 +48,7 @@ impl ReadError {
     pub(crate) fn invalidates_snapshot(&self) -> bool {
         match self {
             Self::Invalid(_) => true,
-            Self::Status(status) => matches!(
-                status.code(),
-                Code::NotFound | Code::FailedPrecondition | Code::OutOfRange | Code::DataLoss
-            ),
+            Self::Status(status) => action(status.code()) == ReadAction::Invalidate,
             Self::Local(_) => false,
         }
     }
@@ -199,18 +216,13 @@ impl Client {
         };
         let (mut grpc, _permit) = self.pool.acquire(Lane::Data).await;
         let req = request(req, &params(&s.identity.bucket, false, None), token);
+        self.ready(&mut grpc).await?;
         let mut stream = self
-            .timed(async {
-                grpc.ready()
-                    .await
-                    .map_err(|_| Status::unavailable("channel closed"))?;
-                grpc.server_streaming(
-                    req,
-                    path("ReadObject"),
-                    ProstCodec::<_, ReadObjectResponse>::default(),
-                )
-                .await
-            })
+            .timed(grpc.server_streaming(
+                req,
+                path("ReadObject"),
+                ProstCodec::<_, ReadObjectResponse>::default(),
+            ))
             .await
             .map_err(ReadError::Status)?
             .into_inner();
@@ -275,18 +287,13 @@ impl Client {
             };
             let need_metadata = spec.read_handle.is_none();
             let result = async {
+                self.ready(&mut grpc).await?;
                 let mut stream = self
-                    .timed(async {
-                        grpc.ready()
-                            .await
-                            .map_err(|_| Status::unavailable("channel closed"))?;
-                        grpc.streaming(
-                            request(tokio_stream::once(req), &routes, token),
-                            path("BidiReadObject"),
-                            ProstCodec::<_, BidiReadObjectResponse>::default(),
-                        )
-                        .await
-                    })
+                    .timed(grpc.streaming(
+                        request(tokio_stream::once(req), &routes, token),
+                        path("BidiReadObject"),
+                        ProstCodec::<_, BidiReadObjectResponse>::default(),
+                    ))
                     .await
                     .map_err(ReadError::Status)?
                     .into_inner();
@@ -332,7 +339,7 @@ impl Client {
                             if next == Code::Ok {
                                 return Err(invalid("invalid GCS read error status"));
                             }
-                            if code.is_none() || matches!(failure(next), AttemptError::Fatal(_)) {
+                            if code.is_none_or(|current| action(next) > action(current)) {
                                 code = Some(next);
                             }
                         }
@@ -343,11 +350,12 @@ impl Client {
                     if s.code() != Code::Aborted || redirect == 3 || batch.pending().is_empty() {
                         return Err(ReadError::Status(s));
                     }
-                    let redirect = detail::<BidiReadObjectRedirectedError>(
+                    let Some(redirect) = detail::<BidiReadObjectRedirectedError>(
                         &s,
                         "google.storage.v2.BidiReadObjectRedirectedError",
-                    )
-                    .ok_or_else(|| invalid("missing GCS read redirect"))?;
+                    ) else {
+                        return Err(ReadError::Status(s));
+                    };
                     spec.routing_token = Some(
                         redirect
                             .routing_token
