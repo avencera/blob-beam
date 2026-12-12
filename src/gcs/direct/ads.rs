@@ -1,6 +1,6 @@
 //! The captured google-c2p SotW resource graph, scoped to one storage authority
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -363,7 +363,34 @@ impl Subscription {
 
 type Names = BTreeMap<&'static str, BTreeSet<String>>;
 
-fn subscriptions(snapshot: &Snapshot, dynamic: &BTreeSet<ClusterName>) -> Names {
+const MAX_DYNAMIC_TARGETS: usize = 128;
+
+#[derive(Default)]
+struct DynamicTargets {
+    order: VecDeque<ClusterName>,
+}
+
+impl DynamicTargets {
+    fn touch(&mut self, target: ClusterName) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == &target) {
+            self.order.remove(pos);
+        } else if self.order.len() >= MAX_DYNAMIC_TARGETS {
+            // evict the least-recently-used dynamic cluster so new routes keep discovering
+            self.order.pop_front();
+        }
+        self.order.push_back(target);
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ClusterName> {
+        self.order.iter()
+    }
+}
+
+fn subscriptions(snapshot: &Snapshot, dynamic: &DynamicTargets) -> Names {
     let mut names = Names::from([(LDS, BTreeSet::from([listener()]))]);
     let mut route = snapshot.records.get(&listener());
     if let Some(Record {
@@ -381,7 +408,7 @@ fn subscriptions(snapshot: &Snapshot, dynamic: &BTreeSet<ClusterName>) -> Names 
         ..
     }) = route
     {
-        for cluster in [initial, default].into_iter().chain(dynamic) {
+        for cluster in [initial, default].into_iter().chain(dynamic.iter()) {
             names.entry(CDS).or_default().insert(cluster.0.clone());
             if let Some(Record {
                 value: Resource::Backend { assignment, .. },
@@ -399,7 +426,7 @@ struct Stream {
     control: Control,
     node: wire::Node,
     subscriptions: BTreeMap<&'static str, Subscription>,
-    dynamic: BTreeSet<ClusterName>,
+    dynamic: DynamicTargets,
     snapshot: watch::Sender<Snapshot>,
     targets: mpsc::Receiver<ClusterName>,
 }
@@ -493,7 +520,7 @@ impl Stream {
             tokio::select! {
                 target=self.targets.recv()=>{
                     let target=target?;
-                    if self.dynamic.len()<128 {self.dynamic.insert(target);}
+                    self.dynamic.touch(target);
                 }
                 result=replies.message()=>{
                     let reply=result.inspect_err(|s| diagnostic!("ads {}",s.code() as i32)).ok()??;
@@ -657,7 +684,7 @@ impl Discovery {
 
 #[cfg(test)]
 mod tests {
-    use super::{CDS, ClusterName, ROOT};
+    use super::{CDS, ClusterName, DynamicTargets, MAX_DYNAMIC_TARGETS, ROOT};
 
     #[test]
     fn cluster_resource_ids_can_span_path_segments() {
@@ -665,5 +692,25 @@ mod tests {
         assert_eq!(ClusterName::parse(name.clone()).unwrap().as_str(), name);
         assert!(ClusterName::parse(format!("{name}#fragment")).is_none());
         assert!(ClusterName::parse(format!("{ROOT}{CDS}/google_cfe_other")).is_none());
+    }
+
+    #[test]
+    fn dynamic_targets_evicts_least_recently_used_at_capacity() {
+        let cluster = |i: usize| ClusterName::parse(format!("{ROOT}{CDS}/backend-{i}")).unwrap();
+        let mut dynamic = DynamicTargets::default();
+        for i in 0..MAX_DYNAMIC_TARGETS {
+            dynamic.touch(cluster(i));
+        }
+        // promote cluster 0 so cluster 1 becomes the least-recently-used entry
+        dynamic.touch(cluster(0));
+        dynamic.touch(cluster(MAX_DYNAMIC_TARGETS));
+        let retained: Vec<&str> = dynamic.iter().map(ClusterName::as_str).collect();
+        assert_eq!(retained.len(), MAX_DYNAMIC_TARGETS);
+        assert!(retained.contains(&cluster(0).as_str()));
+        assert!(!retained.contains(&cluster(1).as_str()));
+        assert_eq!(
+            retained.last().copied(),
+            Some(cluster(MAX_DYNAMIC_TARGETS).as_str())
+        );
     }
 }

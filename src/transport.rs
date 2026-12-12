@@ -214,6 +214,8 @@ struct Inner {
     grpc: std::sync::OnceLock<Arc<crate::gcs::grpc::Pool>>,
     #[cfg(feature = "gcs-grpc")]
     allow_direct: Result<bool, &'static str>,
+    #[cfg(feature = "gcs-grpc")]
+    custom_lookup: bool,
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
     emulator_writer: Option<GcsCredentialKey>,
@@ -245,7 +247,7 @@ impl Transport {
 
     /// Builds the client looking hosts up with `lookup` instead of the system resolver, for
     /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike; fails if a
-    /// gRPC Cloud Storage transport is selected
+    /// gRPC Cloud Storage transport is selected, and keeps automatic Cloud Storage requests on HTTP
     pub fn with_lookup(config: TransportConfig, lookup: Arc<dyn HostLookup>) -> Result<Self> {
         Self::build(config, Some(lookup), None)
     }
@@ -304,6 +306,8 @@ impl Transport {
                 } else {
                     Ok(false)
                 },
+                #[cfg(feature = "gcs-grpc")]
+                custom_lookup: lookup.is_some(),
                 gcs: Mutex::default(),
                 emulator,
                 emulator_writer: None,
@@ -378,25 +382,23 @@ impl Transport {
             client,
             auth,
             #[cfg(feature = "gcs-grpc")]
-            grpc: self
-                .config()
-                .gcs_transport
-                .uses_grpc(provider.as_ref())
-                .then(|| crate::gcs::grpc::Client {
-                    direct,
-                    auth: grpc_auth,
-                    pool: self
-                        .inner
-                        .grpc
-                        .get_or_init(|| {
-                            Arc::new(crate::gcs::grpc::Pool::with_metrics(
-                                self.client().routes.clone(),
-                                self.config(),
-                                self.inner.emulator,
-                            ))
-                        })
-                        .clone(),
-                }),
+            grpc: (!self.inner.custom_lookup
+                && self.config().gcs_transport.uses_grpc(provider.as_ref()))
+            .then(|| crate::gcs::grpc::Client {
+                direct,
+                auth: grpc_auth,
+                pool: self
+                    .inner
+                    .grpc
+                    .get_or_init(|| {
+                        Arc::new(crate::gcs::grpc::Pool::with_metrics(
+                            self.client().routes.clone(),
+                            self.config(),
+                            self.inner.emulator,
+                        ))
+                    })
+                    .clone(),
+            }),
         })
     }
 
@@ -1212,5 +1214,54 @@ mod tests {
             .await
             .expect("a release wakes a waiter")
             .unwrap();
+    }
+
+    #[cfg(feature = "gcs-grpc")]
+    #[tokio::test]
+    async fn auto_with_custom_lookup_stays_on_http_for_default_gce() -> Result<()> {
+        use crate::dns::{Answer, HostLookup};
+        use crate::gcs_auth::{BearerAuth, alts::test_support::attached};
+        use futures::future::BoxFuture;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct NoopLookup;
+        impl HostLookup for NoopLookup {
+            fn lookup(&self, _host: &str) -> BoxFuture<'static, std::io::Result<Answer>> {
+                Box::pin(async { Err(std::io::Error::other("unused")) })
+            }
+        }
+
+        let meta = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = meta.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = meta.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"access_token":"tok","token_type":"Bearer","expires_in":3600}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+
+        let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(attached(addr)));
+        let custom = Transport::with_lookup(TransportConfig::default(), Arc::new(NoopLookup))?;
+        assert!(!custom.uses_gcs_grpc(&auth).await?);
+        assert!(
+            custom
+                .gcs(&auth)
+                .await
+                .map_err(|e| e.into_report(1))?
+                .grpc
+                .is_none()
+        );
+
+        let plain = Transport::new(TransportConfig::default())?;
+        assert_eq!(plain.uses_gcs_grpc(&auth).await?, cfg!(target_os = "linux"));
+
+        server.await?;
+        Ok(())
     }
 }
