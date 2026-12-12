@@ -24,9 +24,12 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
-use tonic::Status;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::server::{Grpc, StreamingService};
+use tonic::{Request, Response, Status, Streaming};
+use tonic_prost::ProstCodec;
 
 use super::storage::{
     BidiWriteObjectRequest, Bucket, ComposeObjectRequest, DeleteObjectRequest, FirstMessage,
@@ -70,7 +73,114 @@ struct State {
     probes: usize,
     peak: usize,
     faulted: bool,
+    early_drops: usize,
     resume: Arc<Notify>,
+}
+
+/// Live-streaming `BidiWriteObject` handler that aborts shard `/1` after 2 frames (4 MiB)
+/// with response headers already sent and without draining the rest of the client request stream
+struct LiveMidShardDrop(Arc<Mutex<State>>);
+
+impl StreamingService<BidiWriteObjectRequest> for LiveMidShardDrop {
+    type Response = WriteResponse;
+    type ResponseStream = ReceiverStream<Result<WriteResponse, Status>>;
+    type Future =
+        futures::future::BoxFuture<'static, Result<Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, request: Request<Streaming<BidiWriteObjectRequest>>) -> Self::Future {
+        let state = self.0.clone();
+        Box::pin(async move {
+            let mut input = request.into_inner();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let first = match input.message().await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => return,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                };
+                let (mut obj, mut data, id) = {
+                    let mut s = state.lock().unwrap();
+                    s.bidi_writes += 1;
+                    let Some(FirstMessage::UploadId(id)) = &first.first_message else {
+                        panic!("expected resumable upload id");
+                    };
+                    let (obj, data) = s.sessions.remove(id).unwrap();
+                    (obj, data, id.clone())
+                };
+                let should_drop = {
+                    let mut s = state.lock().unwrap();
+                    if obj.name.ends_with("/1") && !s.faulted {
+                        s.faulted = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let mut frames = 0usize;
+                let mut current = Some(first);
+                while let Some(m) = current.take() {
+                    assert_eq!(m.write_offset, data.len() as i64);
+                    let d = m.checksummed_data.as_ref().unwrap();
+                    assert_eq!(d.crc32c, checksums(&d.content).crc32c);
+                    data.extend_from_slice(&d.content);
+                    frames += 1;
+                    if should_drop && frames == 1 {
+                        // send a progress reply first so HTTP/2 response headers are committed live
+                        let _ = tx.send(Ok(offset(data.len() as i64))).await;
+                    }
+                    if should_drop && frames == 2 {
+                        assert!(
+                            !m.finish_write,
+                            "live drop must trigger before client sends finish_write"
+                        );
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.early_drops += 1;
+                            s.sessions.insert(id, (obj, data));
+                        }
+                        let _ = tx
+                            .send(Err(Status::unavailable("mid-shard live drop")))
+                            .await;
+                        return;
+                    }
+                    if m.finish_write {
+                        {
+                            let mut s = state.lock().unwrap();
+                            let pos = s.starts.iter().position(|n| *n == obj.name).unwrap();
+                            obj.generation = 101 + pos as i64;
+                            obj.size = data.len() as i64;
+                            obj.checksums = Some(checksums(&data));
+                            assert_eq!(
+                                obj.checksums.unwrap().crc32c,
+                                m.object_checksums.unwrap().crc32c
+                            );
+                            s.objects.insert(obj.name.clone(), obj.clone());
+                        }
+                        let _ = tx
+                            .send(Ok(WriteResponse {
+                                write_status: Some(WriteStatus::Resource(Box::new(obj))),
+                            }))
+                            .await;
+                        return;
+                    }
+                    current = match input.message().await {
+                        Ok(msg) => msg,
+                        Err(status) => {
+                            let _ = tx.send(Err(status)).await;
+                            return;
+                        }
+                    };
+                }
+                let end = data.len();
+                state.lock().unwrap().sessions.insert(id, (obj, data));
+                let _ = tx.send(Ok(offset(end as i64))).await;
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
+        })
+    }
 }
 
 async fn serve(
@@ -137,6 +247,11 @@ async fn serve(
             })
             .await
         }
+        "BidiWriteObject" if state.lock().unwrap().mode == Mode::MidShardFault => {
+            Grpc::new(ProstCodec::<WriteResponse, BidiWriteObjectRequest>::default())
+                .streaming(LiveMidShardDrop(state.clone()), req)
+                .await
+        }
         "BidiWriteObject" => {
             let hold = Arc::new(Mutex::new(None));
             let gate = hold.clone();
@@ -160,13 +275,6 @@ async fn serve(
                     data.extend_from_slice(&d.content);
                 }
                 let last = v.last().unwrap();
-                if s.mode == Mode::MidShardFault && obj.name.ends_with("/1") && !s.faulted {
-                    s.faulted = true;
-                    // persist only the first 4 MiB and drop the stream so QueryWriteStatus must resume
-                    data.truncate(4 << 20);
-                    s.sessions.insert(id.unwrap(), (obj, data));
-                    return vec![Err(Status::unavailable("mid-shard drop"))];
-                }
                 if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
                     *gate.lock().unwrap() = Some(s.resume.clone());
                     s.sessions.insert(id.unwrap(), (obj, data));
@@ -719,7 +827,7 @@ async fn streaming_shard_resumes_from_query_write_status_after_mid_stream_drop()
     fs::write(dir.path().join("file"), &bytes)?;
     let (addr, state) = server(Mode::MidShardFault).await;
     let (u, j) = setup(addr, dir.path(), Mode::MidShardFault)?;
-    let report = u.upload(&j).await?;
+    let report = timeout(Duration::from_secs(15), u.upload(&j)).await??;
     let UploadOutcome::GcsUploaded { receipt, .. } = report.outcome else {
         panic!("expected uploaded receipt, got {:?}", report.outcome);
     };
@@ -728,6 +836,7 @@ async fn streaming_shard_resumes_from_query_write_status_after_mid_stream_drop()
     assert_eq!(report.retries, 1);
     assert!(report.cleanup_pending.is_none());
     let s = state.lock().unwrap();
+    assert_eq!(s.early_drops, 1);
     assert_eq!(s.bidi_writes, 3);
     assert_eq!(s.queries, 1);
     assert_eq!(s.deletes, 2);
