@@ -1,5 +1,6 @@
 //! Checked-in, private wire types, independent of protoc
 
+pub(crate) mod handshaker;
 pub(crate) mod status;
 pub(crate) mod storage;
 

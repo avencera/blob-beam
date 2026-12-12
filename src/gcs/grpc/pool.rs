@@ -10,6 +10,8 @@ use tonic::client::Grpc;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::TransportConfig;
+use crate::gcs::direct::{AltsChannel, Payload};
+use crate::gcs_auth::alts::ReacquireTls;
 
 pub(super) const PAYLOAD: usize = 2 << 20;
 const ENVELOPE: usize = PAYLOAD + (128 << 10);
@@ -47,6 +49,26 @@ pub(super) enum Lane {
 }
 
 impl Pool {
+    #[cfg_attr(not(test), expect(dead_code, reason = "awaiting DirectPath discovery"))]
+    pub(crate) async fn acquire_alts(
+        &self,
+        channel: &AltsChannel<'_>,
+    ) -> Result<(Grpc<Payload>, OwnedSemaphorePermit), ReacquireTls> {
+        let permit = self.data_permit().await;
+        let grpc = Grpc::new(channel.prepare().await?)
+            .max_decoding_message_size(ENVELOPE)
+            .max_encoding_message_size(ENVELOPE);
+        Ok((grpc, permit))
+    }
+
+    async fn data_permit(&self) -> OwnedSemaphorePermit {
+        self.bytes
+            .clone()
+            .acquire_many_owned((ENVELOPE + PAYLOAD) as u32)
+            .await
+            .expect("pool never closes")
+    }
+
     pub(crate) fn new(config: &TransportConfig, emulator: Option<SocketAddr>) -> Self {
         let timeout = config.stall_timeout;
         let endpoint = match emulator {
@@ -97,24 +119,24 @@ impl Pool {
     pub(super) async fn acquire(&self, lane: Lane) -> (Grpc<Channel>, OwnedSemaphorePermit) {
         let (channel, permit) = match lane {
             Lane::Data => {
-                let permit = self
-                    .bytes
-                    .clone()
-                    .acquire_many_owned((ENVELOPE + PAYLOAD) as u32)
-                    .await;
+                let permit = self.data_permit().await;
                 let i = self.next.fetch_add(1, Ordering::Relaxed) % self.data.len();
                 (self.checkout(&self.data[i]), permit)
             }
             // status and cancellation cannot queue behind stalled data streams
             Lane::Control => (
                 self.checkout(&self.control),
-                self.controls.clone().acquire_owned().await,
+                self.controls
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("pool never closes"),
             ),
         };
         let grpc = Grpc::new(channel)
             .max_decoding_message_size(ENVELOPE)
             .max_encoding_message_size(ENVELOPE);
-        (grpc, permit.expect("pool never closes"))
+        (grpc, permit)
     }
 }
 

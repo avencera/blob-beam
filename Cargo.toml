@@ -24,7 +24,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 default = ["cli", "gcs-grpc"]
-gcs-grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tokio-stream"]
+gcs-grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tokio-stream", "dep:hyper-util", "dep:tower-service", "dep:zeroize"]
 # the `blob_beam::cli` module and the `blob-beam` binary; library users can turn it off with
 # `default-features = false` to leave out clap and color-eyre
 cli = ["dep:clap", "dep:color-eyre"]
@@ -64,6 +64,7 @@ futures = "0.3"
 hex = "0.4"
 http = "1"
 http-body = "1"
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 libc = "0.2"
 percent-encoding = "2"
 prost = { version = "0.14.6", optional = true }
@@ -79,12 +80,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-stream = { version = "0.1.19", optional = true }
 tonic = { version = "0.14.10", default-features = false, features = ["channel", "tls-ring", "tls-webpki-roots"], optional = true }
 tonic-prost = { version = "0.14.10", optional = true }
+tower-service = { version = "0.3", optional = true }
 url = "2"
+zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
 # loopback HTTP/2 service for the tonic fixtures
 hyper = { version = "1", features = ["http2", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 # saturates blake3's rayon pool in the BLAKE3 file-hash deadlock test
 rayon-core = "1.13"
 tempfile = "3"

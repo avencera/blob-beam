@@ -7,6 +7,8 @@ mod cli;
 mod crc64;
 mod dns_pool;
 mod download;
+#[cfg(feature = "gcs-grpc")]
+mod gcs_alts;
 mod gcs_auth;
 #[cfg(feature = "gcs-grpc")]
 mod gcs_grpc;
