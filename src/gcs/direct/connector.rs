@@ -50,9 +50,17 @@ impl Service<Uri> for AltsConnector {
             if uri != Uri::from_static(DIAL) {
                 return Err(io::Error::other("unexpected ALTS endpoint"));
             }
-            let peer = TcpStream::connect(addr).await?;
+            let peer = TcpStream::connect(addr)
+                .await
+                .inspect_err(|_| log::debug!(target: "blob_beam::directpath", "tcp refused"))?;
+            log::debug!(target: "blob_beam::directpath", "tcp ready");
             peer.set_nodelay(true)?;
-            Ok(TokioIo::new(handshake.handshake(peer).await?))
+            let stream = handshake
+                .handshake(peer)
+                .await
+                .inspect_err(|e| log::debug!(target: "blob_beam::directpath", "handshake {e:?}"))?;
+            log::debug!(target: "blob_beam::directpath", "authenticated");
+            Ok(TokioIo::new(stream))
         })
     }
 }

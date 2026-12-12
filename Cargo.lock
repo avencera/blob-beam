@@ -157,6 +157,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "log",
  "percent-encoding",
  "prost",
  "prost-types",

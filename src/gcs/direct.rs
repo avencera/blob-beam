@@ -1,5 +1,10 @@
 //! Private DirectPath admission and authenticated transport
 
+// only static labels, protocol enums and status codes belong in discovery diagnostics
+macro_rules! diagnostic {
+    ($($arg:tt)*) => { log::debug!(target: "blob_beam::directpath", $($arg)*) };
+}
+
 mod ads;
 mod alts;
 mod connector;
@@ -84,6 +89,7 @@ impl Control {
                 tonic_prost::ProstCodec::default(),
             )
             .await
+            .inspect_err(|s| diagnostic!("region {}", s.code() as i32))
             .ok()?
             .into_inner();
         (reply.name == name && !reply.location.is_empty()).then_some(reply.location)
@@ -156,6 +162,7 @@ impl Router {
                 region.clone()?
             } else {
                 let region = self.control.region(bucket).await;
+                diagnostic!("location {}", region.is_some());
                 let ttl = if region.is_some() { 300 } else { 30 };
                 regions.insert(
                     bucket.clone(),
@@ -169,7 +176,9 @@ impl Router {
             .get_or_try_init(|| async {
                 let eligible =
                     DirectPathEligibility::check(Some(self.control.provider.clone()), &region)
-                        .await?;
+                        .await
+                        .inspect_err(|e| diagnostic!("admission {e:?}"))?;
+                diagnostic!("eligible");
                 let mut control = self.control.clone();
                 control.ipv6 = eligible.ipv6;
                 let discovery = ads::Discovery::start(control, eligible.zone.clone());
@@ -244,6 +253,7 @@ impl Router {
                 }
                 .prepare(pick.header.clone(), self.control.metrics.clone())
                 .await
+                .inspect_err(|_| diagnostic!("bound refused"))
                 .ok()?;
                 if !pick.current() {
                     continue;
@@ -256,6 +266,7 @@ impl Router {
             None
         })
         .await
+        .inspect_err(|_| diagnostic!("timeout"))
         .ok()
         .flatten()
     }
@@ -318,7 +329,7 @@ impl DirectPathEligibility {
             source.metadata(Field::Ipv6)
         )
         .map_err(|_| Ineligible::Metadata)?;
-        if universe.trim() != "googleapis.com" {
+        if !matches!(universe.trim(), "" | "googleapis.com") {
             return Err(Ineligible::Universe);
         }
         let ["projects", project, "zones", name] =
@@ -442,6 +453,7 @@ impl Service<http::Request<Body>> for Payload {
                 .headers_mut()
                 .insert(http::header::AUTHORIZATION, value);
             metrics.update().bound_calls += 1;
+            diagnostic!("bound sent");
             if let Some(data) = header.take() {
                 request.headers_mut().insert("x-google-rls-data", data);
             }
@@ -477,6 +489,14 @@ mod tests {
     const TOKEN: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
 
     async fn identity(bound_ok: bool, flavor: &str) -> (GcsTokenProvider, Arc<Mutex<Vec<String>>>) {
+        instance(bound_ok, flavor, false).await
+    }
+
+    async fn instance(
+        bound_ok: bool,
+        flavor: &str,
+        defaults: bool,
+    ) -> (GcsTokenProvider, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let probe = attached(listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -496,6 +516,10 @@ mod tests {
                 );
                 let path = request.split_whitespace().nth(1).unwrap();
                 log.lock().unwrap().push(path.to_string());
+                if defaults && (path.ends_with("/universe-domain") || path.ends_with("/ipv6s")) {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nMetadata-Flavor: Google\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
                 let body = match path {
                     TOKEN => {
                         r#"{"access_token":"ordinary","expires_in":3600,"token_type":"Bearer"}"#
@@ -522,6 +546,21 @@ mod tests {
             }
         });
         (probe.provider().await.unwrap().unwrap(), requests)
+    }
+
+    #[tokio::test]
+    async fn missing_universe_and_ipv6_use_gce_defaults() {
+        let (provider, _) = instance(true, "Google", true).await;
+        let eligible = DirectPathEligibility::admit(
+            DefaultGce::selected(&provider),
+            "us-central1",
+            "Google",
+            |_| None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(eligible.zone, "us-central1-a");
+        assert!(!eligible.ipv6);
     }
 
     #[tokio::test]

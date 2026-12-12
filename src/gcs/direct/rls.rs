@@ -306,11 +306,15 @@ impl Lookup {
         let mut grpc = Grpc::new(self.control.rls.clone()).max_decoding_message_size(64 << 10);
         grpc.ready().await.ok()?;
         self.control.metrics.lookup();
+        diagnostic!("lookup {reason:?}");
         let reply = grpc
             .unary(req, PathAndQuery::from_static(PATH), ProstCodec::default())
             .await
+            .inspect_err(|s| diagnostic!("rls {}", s.code() as i32))
             .ok()?;
-        Answer::parse(reply.into_inner())
+        let answer = Answer::parse(reply.into_inner());
+        diagnostic!("answer {}", answer.is_some());
+        answer
     }
 }
 

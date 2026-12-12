@@ -167,6 +167,8 @@ pub(crate) mod alts {
                 return Err(());
             }
             match (response.status(), field) {
+                // the Google auth provider treats an undefined universe as the default
+                (StatusCode::NOT_FOUND, Field::Universe) => Ok("googleapis.com".into()),
                 (StatusCode::NOT_FOUND, Field::Ipv6) => Ok(String::new()),
                 (StatusCode::OK, _) => {
                     let bytes = read_token_body(response, "instance metadata")

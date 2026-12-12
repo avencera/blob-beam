@@ -212,10 +212,12 @@ impl Client {
             if let Some(backend) = &call.backend {
                 match &result {
                     Ok(reply) => backend.report(reply.metadata()),
-                    Err(s) if transient(s.code()) || s.code() == Code::Unauthenticated => {
-                        backend.failed()
+                    Err(s) => {
+                        log::debug!(target:"blob_beam::directpath","unary {}",s.code() as i32);
+                        if transient(s.code()) || s.code() == Code::Unauthenticated {
+                            backend.failed()
+                        }
                     }
-                    _ => {}
                 }
             }
             match result {

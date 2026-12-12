@@ -231,6 +231,9 @@ impl Client {
         self.ready(&mut call.grpc).await?;
         call.start(false);
         let failed = |status: Status| {
+            if call.backend.is_some() {
+                log::debug!(target:"blob_beam::directpath","read {}",status.code() as i32);
+            }
             if let Some(backend) = &call.backend
                 && (transient(status.code()) || status.code() == Code::Unauthenticated)
             {

@@ -57,6 +57,9 @@ route selection. The ignored `gce_data` test requires an isolated GCE run with
 a temporary bucket and attached account. Run it first with strict DirectPath
 and then with `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` on the same VM. Compare
 `Transport::gcs_routes()` with the independently downloaded bytes and CRC32C.
+The `blob_beam::directpath` debug log reports discovery stages and numeric
+RPC status codes. If the proof fails, its JSON file includes the last test
+stage, route counters and up to 48 of these events.
 
 ## Storage v2 over TLS
 

@@ -38,8 +38,11 @@ fn suffix<'a>(name: &'a str, kind: &str) -> Option<&'a str> {
         .strip_prefix(ROOT)?
         .strip_prefix(kind)?
         .strip_prefix('/')?;
-    (!id.is_empty() && id.len() <= 2048 && !id.contains(['?', '#', '/']) && id.is_ascii())
-        .then_some(id)
+    (!id.is_empty()
+        && id.len() <= 2048
+        && !id.contains(['?', '#'])
+        && id.bytes().all(|b| b.is_ascii_graphic()))
+    .then_some(id)
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,7 +57,7 @@ impl ClusterName {
         Some(Self(raw))
     }
     pub fn is_cfe(&self) -> bool {
-        self.0.ends_with("/google_cfe_storage.googleapis.com")
+        suffix(&self.0, CDS) == Some(CFE)
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -67,7 +70,17 @@ pub(super) fn unpack<M: Message + Default>(any: &Any, kind: &str) -> Option<M> {
     }
     let decoded = M::decode(any.value.as_slice()).ok()?;
     // fail closed on policy fields that this narrow decoder would silently discard
-    (decoded.encoded_len() == any.value.len()).then_some(decoded)
+    if decoded.encoded_len() != any.value.len() {
+        diagnostic!(
+            "unsupported fields {}",
+            std::any::type_name::<M>()
+                .rsplit("::")
+                .next()
+                .unwrap_or_default()
+        );
+        return None;
+    }
+    Some(decoded)
 }
 
 fn ads(source: wire::ConfigSource) -> Option<()> {
@@ -428,6 +441,13 @@ impl Stream {
                 .borrow()
                 .update(kind, &reply.resources, &sub.names, &self.control);
         let reject = update.is_none();
+        let resource = match kind {
+            LDS => "LDS",
+            RDS => "RDS",
+            CDS => "CDS",
+            _ => "EDS",
+        };
+        diagnostic!("{} {resource}", if reject { "nack" } else { "ack" });
         if let Some(snapshot) = update {
             if matches!(kind, LDS | RDS) && !reply.resources.is_empty() {
                 self.dynamic.clear()
@@ -466,6 +486,7 @@ impl Stream {
         )
         .await
         .ok()?
+        .inspect_err(|s| diagnostic!("ads {}", s.code() as i32))
         .ok()?
         .into_inner();
         loop {
@@ -475,7 +496,7 @@ impl Stream {
                     if self.dynamic.len()<128 {self.dynamic.insert(target);}
                 }
                 result=replies.message()=>{
-                    let reply=result.ok()??;
+                    let reply=result.inspect_err(|s| diagnostic!("ads {}",s.code() as i32)).ok()??;
                     let ack=self.accept(reply)?;
                     tx.send(ack).await.ok()?;
                 }
@@ -588,6 +609,7 @@ impl Discovery {
         let answer = lookup.resolve(method, params).await;
         for cluster in answer.targets {
             if cluster.is_cfe() {
+                diagnostic!("cfe");
                 return None;
             }
             self.targets.send(cluster.clone()).await.ok()?;
@@ -630,5 +652,18 @@ impl Discovery {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CDS, ClusterName, ROOT};
+
+    #[test]
+    fn cluster_resource_ids_can_span_path_segments() {
+        let name = format!("{ROOT}{CDS}/storage/backend/region");
+        assert_eq!(ClusterName::parse(name.clone()).unwrap().as_str(), name);
+        assert!(ClusterName::parse(format!("{name}#fragment")).is_none());
+        assert!(ClusterName::parse(format!("{ROOT}{CDS}/google_cfe_other")).is_none());
     }
 }

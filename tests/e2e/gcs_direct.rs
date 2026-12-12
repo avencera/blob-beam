@@ -78,9 +78,57 @@ async fn put(
     report.method
 }
 
+struct Events(std::sync::Mutex<Vec<String>>);
+static EVENTS: Events = Events(std::sync::Mutex::new(Vec::new()));
+
+impl log::Log for Events {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "blob_beam::directpath"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let mut events = self.0.lock().unwrap();
+            if events.len() < 48 {
+                events.push(record.args().to_string());
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+struct Proof<'a> {
+    transport: &'a Transport,
+    name: &'static str,
+    stage: &'static str,
+}
+
+impl Drop for Proof<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let stats = self.transport.gcs_routes();
+        let summary = serde_json::json!({
+            "mode":self.name, "verified":false, "stage":self.stage,
+            "events":*EVENTS.0.lock().unwrap(),
+            "ads":stats.ads_streams, "rls":stats.rls_requests, "dials":stats.alts_dials,
+            "bound_calls":stats.bound_calls,
+            "direct_read":stats.direct_path_alts.read_bytes,
+            "direct_write":stats.direct_path_alts.write_bytes,
+            "read_calls":stats.direct_path_alts.read_rpcs,
+            "write_calls":stats.direct_path_alts.write_rpcs,
+        });
+        let _ = fs::write(format!("{}.json", self.name), summary.to_string());
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the disposable GCE controller, attached account and gcloud"]
 async fn gce_data() {
+    log::set_logger(&EVENTS).unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
     let run = std::env::var("BB_GCS_GCE_RUN").unwrap();
     let id = run.strip_prefix("bbgcs-").unwrap();
     assert!(id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -105,6 +153,11 @@ async fn gce_data() {
     let dir = tempfile::tempdir().unwrap();
     let uploader = writer(shared.clone(), &dir.path().join("state"));
     let name = if disabled { "disabled" } else { "direct" };
+    let mut proof = Proof {
+        transport: &shared,
+        name,
+        stage: "write",
+    };
     let data = crate::support::data(65536, 42);
     let target = bucket.object(name.parse().unwrap());
     let input = dir.path().join("input");
@@ -112,6 +165,7 @@ async fn gce_data() {
         put(&uploader, &target, &input, &data).await,
         UploadMethod::Single
     ));
+    proof.stage = "read";
     let source = SourceResolver {
         gcs_auth: auth,
         ..Default::default()
@@ -132,6 +186,7 @@ async fn gce_data() {
     };
     fetch.download(&job).await.unwrap();
     assert!(fs::read(job.dest).unwrap() == data);
+    proof.stage = "reference";
     let url = format!("gs://{bucket_name}/{name}");
     assert!(cloud(&["storage", "cat", &url]).await == data);
     let crc = cloud(&[
@@ -146,6 +201,7 @@ async fn gce_data() {
         std::str::from_utf8(&crc).unwrap().trim(),
         Crc32c::of(&data).to_string()
     );
+    proof.stage = "routes";
     let stats = shared.gcs_routes();
     let (active, inactive) = if disabled {
         (stats.grpc_tls, stats.direct_path_alts)
@@ -171,6 +227,7 @@ async fn gce_data() {
         assert_ne!(peer, "none");
         assert!(stats.ads_streams > 0 && stats.rls_requests >= 2 && stats.alts_dials > 0);
     }
+    proof.stage = "policy";
     let mut staging = false;
     if disabled {
         assert!(uploader.gcs_staging_compatible(&bucket).await.unwrap());

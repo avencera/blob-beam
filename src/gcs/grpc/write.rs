@@ -391,6 +391,11 @@ impl Write {
                 }
             };
             drop(call.permit);
+            if call.backend.is_some()
+                && let Err(RpcError::Status(s)) = &result
+            {
+                log::debug!(target:"blob_beam::directpath","write {}",s.code() as i32);
+            }
             if let Some(backend) = &call.backend
                 && let Err(RpcError::Status(s)) = &result
                 && (super::transient(s.code()) || s.code() == Code::Unauthenticated)
