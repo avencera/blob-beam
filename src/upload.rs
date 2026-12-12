@@ -179,7 +179,7 @@ pub use digest::{ContentDigest, RangeChecksum, UploadChecksum};
 pub use file::{FileIdentity, LocalRange, ReadMode, UploadSource};
 pub use gcs::{
     ConditionalWriteUnavailable, GcsInfo, GcsReceipt, GcsUploadInfo, GcsUploadKind, GcsWritePolicy,
-    WritePrecondition,
+    ShardPlan, WritePrecondition,
 };
 pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
@@ -223,6 +223,8 @@ pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 pub struct UploadConfig {
     /// Memory for part buffers and the part size aimed for
     pub budget: UploadBudget,
+    /// Target bytes per temporary object for explicitly selected gRPC writes (default 256 MiB)
+    pub gcs_shard_size: PartSize,
     /// Objects up to this size go as one `PutObject`
     pub single_put_max: SinglePutMax,
     /// S3 checksum override. Leave unset for GCS, which always uses CRC32C
@@ -253,6 +255,7 @@ impl UploadConfig {
     pub fn new(state_dir: StateDir) -> Self {
         Self {
             budget: UploadBudget::default(),
+            gcs_shard_size: PartSize::new(256 << 20).expect("valid shard size"),
             single_put_max: SinglePutMax::default(),
             checksum: None,
             payload: PayloadSigning::Unsigned,
@@ -378,6 +381,12 @@ pub enum UploadMethod {
     Resumable {
         /// Maximum payload of a chunk
         chunk_size: u64,
+    },
+    /// Independent gRPC streams published in one Cloud Storage compose
+    Sharded {
+        /// Ordered layout of the temporary objects
+        #[serde(flatten)]
+        plan: ShardPlan,
     },
     /// XML multipart upload to a temporary object followed by guarded GCS compose
     Composed {
@@ -958,7 +967,9 @@ impl Uploader {
             (UploadMethod::Multipart { plan }, plan.part_size())
         };
         let parts = match method {
-            UploadMethod::Resumable { .. } | UploadMethod::Composed { .. } => unreachable!(),
+            UploadMethod::Sharded { .. }
+            | UploadMethod::Resumable { .. }
+            | UploadMethod::Composed { .. } => unreachable!(),
             UploadMethod::Single => 1,
             UploadMethod::Multipart { plan } => usize::from(plan.count()),
         };

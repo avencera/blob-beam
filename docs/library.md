@@ -225,7 +225,7 @@ For `UploadJob`, `WriterJob` and `GrowingJob`, replace the old `target` and
 `overwrite` fields with one `UploadTarget::s3(target, overwrite)` or
 `UploadTarget::gcs(target, policy)`. The prepared and reported checksum is
 `UploadChecksum`. S3 keeps the JSON spellings `crc64nvme` and `none`.
-GCS uses `crc32c`. Handle `UploadMethod::Resumable`, `UploadMethod::Composed` and both GCS outcomes
+GCS uses `crc32c`. Handle `UploadMethod::Resumable`, `UploadMethod::Composed`, `UploadMethod::Sharded` and both GCS outcomes
 in exhaustive matches. `holds_source()` covers both providers.
 
 ```rust
@@ -252,9 +252,18 @@ includes these failures.
 
 `UploadMethod::Multipart` on GCS writes XML parts directly to the destination.
 `UploadMethod::Composed` uses the same part layout for one temporary source.
-Preparation selects a candidate. The uploader checks bucket policy before
-starting a guarded multipart upload. The report gives the method actually used.
+With an explicit gRPC mode, `UploadMethod::Sharded { plan }` describes the
+temporary objects. `plan.count()` gives the stream count and `plan.range(i)`
+returns a zero-based byte range relative to the input. Set
+`UploadConfig::gcs_shard_size` with `PartSize::new` to change the 256 MiB
+target. Preparation selects a candidate. Before staging, the uploader checks
+the bucket settings and object permissions. The report gives the method used.
+`parts_resumed` counts verified shards reused after restart.
 `CleanupRef::GcsJournal` identifies pending cleanup separately from the receipt.
+
+A forced gRPC mode returns `gcs::HttpOnlyAdministration` for XML administration.
+Use an HTTP transport with the same state directory to list and clean up
+inactive XML and shard journals.
 
 Use `uploader.list_gcs_uploads(&bucket, "data/", 100).await?` to scan up to
 100 remote listing pages and merge local obligations. `100` limits the remote

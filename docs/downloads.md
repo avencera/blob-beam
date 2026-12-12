@@ -6,11 +6,11 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
 On a Linux VM with the default Compute Engine account, `auto` and `grpc` prefer
 DirectPath for a bucket in the same region. A failed read can continue over TLS
-at the next byte of the selected generation. Use `grpc-directpath` to prohibit
+at the next byte of the selected generation. Use `grpc-direct` (alias `grpc-directpath`) to prohibit
 TLS data transfers. Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` to skip discovery.
 `Transport::gcs_routes()` counts the bytes received on each route.
 
-With `grpc-directpath`, `grpc-tls`, `grpc` or automatic gRPC, the reader uses `GetObject` to select a
+With `grpc-direct`, `grpc-tls`, `grpc` or automatic gRPC, the reader uses `GetObject` to select a
 generation and checksum, then runs parallel `ReadObject` requests. It checks the
 returned generation, absolute range, byte count and each supplied chunk CRC32C.
 It waits for successful trailers before it marks a range complete. An empty object
@@ -21,7 +21,9 @@ them. The file writer checks the full object CRC32C before rename.
 `grpc-bidi` requests up to eight ranges at once in a 2 MiB buffer. Replies can arrive
 in any order across ranges. A redirect can change the read handle and routing token
 up to three times. The endpoint stays fixed. If the server denies this RPC, use
-`grpc-tls` for ordinary range reads.
+`grpc-tls` or `grpc-direct` for ordinary range reads. Both use the stored
+generation and full CRC32C for multipart and composed objects, even when the
+object has no MD5. A new generation invalidates saved ranges even at the same size.
 
 With `http` or automatic HTTP, a `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
 CRC32C. If the size or checksum is missing, the reader asks the JSON API for that exact

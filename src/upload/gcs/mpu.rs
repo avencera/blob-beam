@@ -14,7 +14,9 @@ use http::{HeaderMap, StatusCode};
 use serde::Serialize;
 
 use super::compose::{self, StagingAllowed};
-use super::journal::{Binding, Commit, Decision, Fingerprint, Owned, Part, Phase, Record};
+use super::journal::{
+    Binding, Commit, Decision, Fingerprint, Owned, Part, Phase, Record, Saved, ShardPhase,
+};
 use super::{
     Confirmation, Crc32c, Endpoint, FailureSignal, GcsBucketTarget, GcsObjectTarget, GcsReceipt,
     GcsWritePolicy, LargeLane, ObjectReply, Origin, PartPlan, Post, PreparedKind, Publication,
@@ -824,8 +826,14 @@ pub(super) async fn file(
                 if let ObjectReply::Found(info) = head(&p.uploader, &plan.target, None).await?
                     && let Some(receipt) = info.candidate(source.len(), &p.metadata)
                 {
-                    return super::stream::compare_multipart(&init, &mut p, &file, layout, receipt)
-                        .await;
+                    return super::stream::compare_multipart(
+                        &init,
+                        &mut p,
+                        &file,
+                        layout.part_size(),
+                        receipt,
+                    )
+                    .await;
                 }
                 Ok(None)
             };
@@ -952,6 +960,7 @@ pub struct GcsUploadInfo {
 #[derive(Debug)]
 enum Action {
     Local(String, super::WriteMarker),
+    Shards(String, super::WriteMarker),
     Remote(UploadId, Vec<String>),
 }
 
@@ -965,11 +974,32 @@ impl Uploader {
     ) -> Result<Vec<GcsUploadInfo>> {
         self.transport().config().gcs_transport.require_http()?;
         let remote = list(self, bucket, prefix, max_pages).await?;
-        let records = Record::list(&self.config().state_dir, bucket.bucket())?;
+        let records = Saved::list(&self.config().state_dir, bucket.bucket())?;
         let mut rows = Vec::new();
         let mut known = HashSet::new();
         let mut initiating: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for r in records {
+        for saved in records {
+            let r = match saved {
+                Saved::Xml(r) => r,
+                Saved::Shards(r) => {
+                    if r.key().starts_with(prefix) {
+                        rows.push(GcsUploadInfo {
+                            key: r.key().to_owned(),
+                            upload: r.name(),
+                            initiated: r.initiated,
+                            kind: if matches!(r.phase, ShardPhase::Publishing | ShardPhase::Unknown)
+                            {
+                                GcsUploadKind::Unknown
+                            } else {
+                                GcsUploadKind::LocalStaged
+                            },
+                            journaled: true,
+                            action: Action::Shards(r.name(), r.marker),
+                        });
+                    }
+                    continue;
+                }
+            };
             let target = r.xml(bucket)?;
             let xml_key = target.identity().object.as_str();
             if r.phase == Phase::Initiating {
@@ -1062,6 +1092,26 @@ impl Uploader {
                     held.push(lock);
                 }
                 abort(self, &target, id).await?;
+            }
+            Action::Shards(name, marker) => {
+                if !include_journaled {
+                    return Ok(false);
+                }
+                let lock = Journal::named(dir, name, "GCS shards")?;
+                let Some(Saved::Shards(mut r)) = Saved::read(lock.path())? else {
+                    return Ok(false);
+                };
+                ensure!(
+                    r.marker == *marker && r.key() == row.key,
+                    "GCS upload changed since listing"
+                );
+                if matches!(r.phase, ShardPhase::Publishing | ShardPhase::Unknown) {
+                    return Ok(false);
+                }
+                r.phase = ShardPhase::Cleanup(Decision::Failed);
+                lock.save(&r).await?;
+                r.cleanup(self, bucket).await?;
+                lock.remove()?;
             }
             Action::Local(name, marker) => {
                 if !include_journaled {

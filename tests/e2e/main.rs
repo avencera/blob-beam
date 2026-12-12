@@ -14,6 +14,8 @@ mod gcs_auth;
 mod gcs_direct;
 #[cfg(feature = "gcs-grpc")]
 mod gcs_grpc;
+#[cfg(all(feature = "cli", feature = "gcs-grpc", target_os = "linux"))]
+mod gcs_live;
 mod gcs_mpu;
 mod gcs_read;
 mod gcs_write;

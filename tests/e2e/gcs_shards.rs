@@ -1,0 +1,512 @@
+//! Concurrent Storage sessions on the real gRPC client and a loopback service
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use blob_beam::gcs::{GcsBucketTarget, GcsTransportMode};
+use blob_beam::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider};
+use blob_beam::source::BearerToken;
+use blob_beam::upload::{
+    self, Confirmation, ContentDigest, GcsWritePolicy, ObjectMetadata, PartSize, PreparedUpload,
+    StateDir, UploadJob, UploadMethod, UploadOutcome, UploadSource, UploadTarget, Uploader,
+    WritePrecondition,
+};
+use blob_beam::{Blake3Hex, Transport, checksum::Crc32c};
+use eyre::Result;
+use hyper::body::Incoming;
+use hyper::server::conn::http2;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tonic::Status;
+
+use super::storage::{
+    BidiWriteObjectRequest, Bucket, ComposeObjectRequest, DeleteObjectRequest, FirstMessage,
+    GetBucketRequest, GetObjectRequest, Object, SoftDeletePolicy, StartResumableWriteRequest,
+    TestIamPermissionsRequest, TestIamPermissionsResponse, UploadId, WriteResponse, WriteStatus,
+};
+use super::{BUCKET, checksums, offset, rpc};
+use crate::support;
+
+const LEN: usize = (16 << 20) + 13;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Normal,
+    Lost,
+    Unknown,
+    Conflict,
+    Hold,
+    Unsafe,
+}
+#[derive(Default)]
+struct State {
+    mode: Mode,
+    sessions: BTreeMap<String, (Object, Vec<u8>)>,
+    objects: BTreeMap<String, Object>,
+    starts: Vec<String>,
+    deletes: usize,
+    cancels: usize,
+    compose: usize,
+    probes: usize,
+    peak: usize,
+    resume: Arc<Notify>,
+}
+
+async fn serve(
+    req: http::Request<Incoming>,
+    state: Arc<Mutex<State>>,
+) -> Result<http::Response<tonic::body::Body>, Infallible> {
+    let method = req.uri().path().rsplit('/').next().unwrap().to_owned();
+    let mut pause = None;
+    let response = match method.as_str() {
+        "GetBucket" => {
+            rpc(req, move |v: Vec<GetBucketRequest>| {
+                let mut s = state.lock().unwrap();
+                s.probes += 1;
+                vec![Ok(Bucket {
+                    name: v[0].name.clone(),
+                    storage_class: "STANDARD".into(),
+                    soft_delete_policy: Some(SoftDeletePolicy {
+                        retention_duration: Some(prost_types::Duration {
+                            seconds: if s.mode == Mode::Unsafe { 604800 } else { 0 },
+                            nanos: 0,
+                        }),
+                    }),
+                    ..Default::default()
+                })]
+            })
+            .await
+        }
+        "TestIamPermissions" => {
+            rpc(req, |v: Vec<TestIamPermissionsRequest>| {
+                assert_eq!(v[0].resource, BUCKET);
+                assert_eq!(v[0].permissions.len(), 3);
+                vec![Ok(TestIamPermissionsResponse {
+                    permissions: v[0].permissions.clone(),
+                })]
+            })
+            .await
+        }
+        "StartResumableWrite" => {
+            rpc(req, move |mut v: Vec<StartResumableWriteRequest>| {
+                let mut s = state.lock().unwrap();
+                let spec = v.pop().unwrap().write_object_spec.unwrap();
+                let obj = spec.resource.unwrap();
+                assert!(obj.metadata.contains_key("blob-beam-write"));
+                assert_eq!(spec.if_generation_match, Some(0));
+                if s.mode == Mode::Unsafe {
+                    assert_eq!(obj.name, "dest");
+                } else {
+                    assert!(obj.name.starts_with(".blob-beam-tmp/"));
+                }
+                s.starts.push(obj.name.clone());
+                let id = format!("session-{}", s.starts.len());
+                s.sessions.insert(id.clone(), (obj, Vec::new()));
+                s.peak = s.peak.max(s.sessions.len());
+                vec![Ok(UploadId { upload_id: id })]
+            })
+            .await
+        }
+        "BidiWriteObject" => {
+            let hold = Arc::new(Mutex::new(None));
+            let gate = hold.clone();
+            let response = rpc(req, move |v: Vec<BidiWriteObjectRequest>| {
+                let mut s = state.lock().unwrap();
+                let Some(FirstMessage::UploadId(id)) = &v[0].first_message else {
+                    panic!()
+                };
+                let (mut obj, mut data) = s.sessions.remove(id).unwrap();
+                for m in &v {
+                    assert_eq!(m.write_offset, data.len() as i64);
+                    let d = m.checksummed_data.as_ref().unwrap();
+                    assert_eq!(d.crc32c, checksums(&d.content).crc32c);
+                    data.extend_from_slice(&d.content);
+                }
+                let last = v.last().unwrap();
+                if !last.finish_write {
+                    if s.mode == Mode::Hold && obj.name.ends_with("/1") {
+                        *gate.lock().unwrap() = Some(s.resume.clone());
+                    }
+                    let end = data.len();
+                    s.sessions.insert(id.clone(), (obj, data));
+                    return vec![Ok(offset(end as i64))];
+                }
+                obj.generation = 101 + s.starts.iter().position(|n| *n == obj.name).unwrap() as i64;
+                obj.size = data.len() as i64;
+                obj.checksums = Some(checksums(&data));
+                assert_eq!(
+                    obj.checksums.unwrap().crc32c,
+                    last.object_checksums.unwrap().crc32c
+                );
+                s.objects.insert(obj.name.clone(), obj.clone());
+                vec![Ok(WriteResponse {
+                    write_status: Some(WriteStatus::Resource(Box::new(obj))),
+                })]
+            })
+            .await;
+            pause = hold.lock().unwrap().take();
+            response
+        }
+        "GetObject" => {
+            rpc(req, move |v: Vec<GetObjectRequest>| {
+                let s = state.lock().unwrap();
+                let r = &v[0];
+                let obj = s
+                    .objects
+                    .get(&r.object)
+                    .filter(|obj| r.generation == 0 || r.generation == obj.generation);
+                vec![obj.cloned().ok_or_else(|| Status::not_found("missing"))]
+            })
+            .await
+        }
+        "CancelResumableWrite" => {
+            rpc(req, move |v: Vec<UploadId>| {
+                let mut s = state.lock().unwrap();
+                s.sessions.remove(&v[0].upload_id);
+                s.cancels += 1;
+                vec![Ok(())]
+            })
+            .await
+        }
+        "DeleteObject" => {
+            rpc(req, move |v: Vec<DeleteObjectRequest>| {
+                let mut s = state.lock().unwrap();
+                let r = &v[0];
+                assert!(r.object.starts_with(".blob-beam-tmp/"));
+                assert_eq!(r.generation, s.objects[&r.object].generation);
+                assert_eq!(r.if_generation_match, Some(r.generation));
+                s.objects.remove(&r.object);
+                s.deletes += 1;
+                vec![Ok(())]
+            })
+            .await
+        }
+        "ComposeObject" => {
+            rpc(req, move |mut v: Vec<ComposeObjectRequest>| {
+                let mut s = state.lock().unwrap();
+                s.compose += 1;
+                let r = v.pop().unwrap();
+                assert_eq!(r.delete_source_objects, Some(true));
+                assert_eq!(r.source_objects.len(), 2);
+                let mut obj = r.destination.unwrap();
+                assert_eq!(obj.metadata["tag"], "yes");
+                let marker = &obj.metadata["blob-beam-write"];
+                let mut crc = Crc32c::default();
+                for (i, source) in r.source_objects.iter().enumerate() {
+                    assert_eq!(source.name, format!(".blob-beam-tmp/{marker}/{i}"));
+                    let stage = &s.objects[&source.name];
+                    assert_ne!(&stage.metadata["blob-beam-write"], marker);
+                    assert_eq!(source.generation, stage.generation);
+                    assert_eq!(
+                        source.object_preconditions.unwrap().if_generation_match,
+                        Some(stage.generation)
+                    );
+                    crc = crc.combine(
+                        Crc32c::from_u32(stage.checksums.unwrap().crc32c.unwrap()),
+                        stage.size as u64,
+                    );
+                    obj.size += stage.size;
+                }
+                assert_eq!(r.object_checksums.unwrap().crc32c, Some(crc.value()));
+                if s.mode == Mode::Conflict {
+                    assert_eq!(r.if_generation_match, Some(23));
+                    return vec![Err(Status::failed_precondition(
+                        "At least one of the pre-conditions you specified did not hold.",
+                    ))];
+                }
+                assert_eq!(
+                    r.if_generation_match,
+                    if s.mode == Mode::Normal {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                );
+                obj.generation = 88;
+                obj.checksums = r.object_checksums;
+                s.objects.insert(obj.name.clone(), obj.clone());
+                if s.mode == Mode::Unknown {
+                    s.objects.remove(&obj.name);
+                }
+                if matches!(s.mode, Mode::Lost | Mode::Unknown) {
+                    return vec![Err(Status::unavailable("lost"))];
+                }
+                vec![Ok(obj)]
+            })
+            .await
+        }
+        _ => panic!("unexpected {method}"),
+    };
+    if let Some(gate) = pause {
+        gate.notified().await;
+    }
+    Ok(response)
+}
+
+async fn server(mode: Mode) -> (SocketAddr, Arc<Mutex<State>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(State {
+        mode,
+        ..Default::default()
+    }));
+    let shared = state.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let state = shared.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| serve(req, state.clone()));
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+    (addr, state)
+}
+
+fn setup(addr: SocketAddr, dir: &Path, mode: Mode) -> Result<(Uploader, PreparedUpload)> {
+    let mut cfg = support::transport_config();
+    cfg.connections = 6.try_into()?;
+    cfg.gcs_transport = GcsTransportMode::GrpcTls;
+    let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+    let transport = Transport::with_gcs_write_emulator(cfg, addr, &provider)?;
+    let bucket = GcsBucketTarget::new(
+        "bucket".parse()?,
+        GcsAuth::Bearer(BearerAuth::Provider(provider)),
+    );
+    let mut config = crate::upload::config_in(StateDir::new(dir.join("state"))?, 16 << 20, 1 << 20);
+    config.gcs_shard_size = PartSize::new(5 << 20)?;
+    config.gcs_sidecars = Some(dir.join("receipts"));
+    let u = Uploader::with_transport(transport, config, upload::silent());
+    let mut metadata = ObjectMetadata::new();
+    metadata.insert("tag", "yes")?;
+    let condition = match mode {
+        Mode::Conflict => WritePrecondition::IfGenerationMatch("23".parse()?),
+        Mode::Normal => WritePrecondition::Unconditional,
+        _ => WritePrecondition::IfAbsent,
+    };
+    let j = u.prepare(UploadJob {
+        source: UploadSource::open(dir.join("file"))?,
+        target: UploadTarget::gcs(
+            bucket.object("dest".parse()?),
+            GcsWritePolicy::Write(condition),
+        ),
+        metadata,
+        digest: ContentDigest::Report,
+    })?;
+    assert!(matches!(j.method(),UploadMethod::Sharded{plan} if plan.count()==2));
+    Ok((u, j))
+}
+
+#[tokio::test]
+async fn publish_settle_conflict_and_policy_fallback() -> Result<()> {
+    let bytes = support::data(LEN, 42);
+    for mode in [
+        Mode::Normal,
+        Mode::Lost,
+        Mode::Conflict,
+        Mode::Unsafe,
+        Mode::Unknown,
+    ] {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("file"), &bytes)?;
+        let (addr, state) = server(mode).await;
+        let (u, j) = setup(addr, dir.path(), mode)?;
+        let report = u.upload(&j).await?;
+        assert_eq!(report.sent_bytes, LEN as u64);
+        assert_eq!(u.counters().bytes_confirmed, LEN as u64);
+        assert!(u.counters().peak_buffered_bytes <= 16 << 20);
+        assert_eq!(u.counters().buffered_bytes, 0);
+        if mode == Mode::Unknown {
+            assert!(matches!(report.outcome, UploadOutcome::Unknown { .. }));
+            assert!(matches!(
+                u.upload(&j).await?.outcome,
+                UploadOutcome::Unknown { .. }
+            ));
+            assert_eq!(state.lock().unwrap().compose, 1);
+            continue;
+        }
+        let s = state.lock().unwrap();
+        assert_eq!(s.probes, 1);
+        assert!(report.cleanup_pending.is_none());
+        if mode == Mode::Unsafe {
+            assert_eq!(s.starts, ["dest"]);
+            assert!(matches!(report.method, UploadMethod::Resumable { .. }));
+            assert_eq!(s.compose, 0);
+        } else {
+            assert_eq!((s.peak, s.deletes, s.compose), (2, 2, 1));
+            assert!(!s.objects.keys().any(|k| k.starts_with(".blob-beam-tmp/")));
+        }
+        if mode == Mode::Conflict {
+            assert!(matches!(report.outcome, UploadOutcome::Conflict));
+            assert!(!s.objects.contains_key("dest"));
+        } else {
+            let UploadOutcome::GcsUploaded {
+                receipt,
+                confirmed_by,
+            } = report.outcome
+            else {
+                panic!()
+            };
+            assert_eq!(receipt.crc32c(), Crc32c::of(&bytes));
+            assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
+            assert_eq!(
+                confirmed_by,
+                if mode == Mode::Lost {
+                    Confirmation::Head
+                } else {
+                    Confirmation::Reply
+                }
+            );
+            let sidecar = fs::read_dir(dir.path().join("receipts"))?.next().unwrap()?;
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(sidecar.path())?)?;
+            assert_eq!(json["blake3"], report.blake3.unwrap().to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn checkpoint(dir: &Path) {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(files) = fs::read_dir(dir.join("state")) {
+                for entry in files.flatten() {
+                    let Ok(data) = fs::read(entry.path()) else {
+                        continue;
+                    };
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data)
+                        && value["shards"][0]["proof"].is_object()
+                    {
+                        assert!(!String::from_utf8_lossy(&data).contains("session-"));
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restart_at_verified_shard() -> Result<()> {
+    if let Ok(addr) = std::env::var("BB_SHARD_CHILD") {
+        let (u, j) = setup(
+            addr.parse()?,
+            Path::new(&std::env::var("BB_SHARD_DIR")?),
+            Mode::Hold,
+        )?;
+        panic!("interruption expected, got {:?}", u.upload(&j).await);
+    }
+    let dir = tempfile::tempdir()?;
+    let bytes = support::data(LEN, 42);
+    fs::write(dir.path().join("file"), &bytes)?;
+    let (addr, state) = server(Mode::Hold).await;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "gcs_grpc::shards::restart_at_verified_shard"])
+        .env("BB_SHARD_CHILD", addr.to_string())
+        .env("BB_SHARD_DIR", dir.path())
+        .spawn()?;
+    checkpoint(dir.path()).await;
+    child.kill()?;
+    child.wait()?;
+    {
+        let mut s = state.lock().unwrap();
+        s.mode = Mode::Lost;
+        s.resume.notify_one();
+    }
+    let (u, j) = setup(addr, dir.path(), Mode::Lost)?;
+    let report = u.upload(&j).await?;
+    assert_eq!(report.parts_resumed, 1);
+    assert_eq!(report.sent_bytes, (LEN - (8 << 20)) as u64);
+    assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
+    let s = state.lock().unwrap();
+    assert_eq!((s.starts.len(), s.compose, s.deletes), (3, 1, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_drains_sessions_and_removes_shards() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("file"), support::data(LEN, 13))?;
+    let (addr, state) = server(Mode::Hold).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Hold)?;
+    let task = tokio::spawn(async move { u.upload(&j).await });
+    checkpoint(dir.path()).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    state.lock().unwrap().resume.notify_one();
+    timeout(Duration::from_secs(10), async {
+        while state.lock().unwrap().deletes == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let s = state.lock().unwrap();
+    assert_eq!((s.cancels, s.deletes, s.compose), (1, 1, 0));
+    assert!(s.objects.is_empty() && s.sessions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_ranges_preserve_object_and_file_relative_hashes() -> Result<()> {
+    use blob_beam::upload::{
+        BulkUploadOptions, LocalRange, UploadPlan, WholeFileDigest, WholeFileDigestMode,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("file");
+    let first = 16 << 20;
+    let bytes = support::data(first + LEN, 77);
+    fs::write(&path, &bytes)?;
+    let (addr, state) = server(Mode::Normal).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Normal)?;
+    let UploadTarget::Gcs(target, policy) = &j.job().target else {
+        unreachable!()
+    };
+    let bucket = GcsBucketTarget::new(target.identity().bucket.clone(), target.auth().clone());
+    let mut jobs = Vec::new();
+    for (key, start, end) in [("a", 0, first), ("b", first, bytes.len())] {
+        let source = UploadSource::open_range(
+            &path,
+            LocalRange {
+                offset: start as u64,
+                len: (end - start) as u64,
+            },
+        )?;
+        jobs.push(UploadJob {
+            source,
+            target: UploadTarget::gcs(bucket.object(key.parse()?), *policy),
+            ..j.job().clone()
+        });
+    }
+    let plan = UploadPlan {
+        jobs,
+        whole_files: vec![WholeFileDigest {
+            jobs: vec![0, 1],
+            mode: WholeFileDigestMode::Report,
+        }],
+        ..Default::default()
+    };
+    let r = u.upload_plan(&plan, BulkUploadOptions::default()).await?;
+    assert_eq!(r.whole_files[0].blake3, Some(Blake3Hex::digest(&bytes)));
+    assert_eq!(
+        r.objects[1].blake3,
+        Some(Blake3Hex::digest(&bytes[first..]))
+    );
+    assert_eq!(r.confirmed_bytes(), bytes.len() as u64);
+    assert!(u.counters().peak_buffered_bytes <= 16 << 20);
+    assert_eq!(state.lock().unwrap().probes, 1);
+    Ok(())
+}

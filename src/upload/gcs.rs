@@ -4,6 +4,9 @@ mod compose;
 #[cfg(feature = "gcs-grpc")]
 mod grpc;
 mod journal;
+#[cfg(feature = "gcs-grpc")]
+mod shards;
+pub use journal::ShardPlan;
 mod mpu;
 pub use mpu::{GcsUploadInfo, GcsUploadKind};
 mod stream;
@@ -43,7 +46,7 @@ use crate::types::{Blake3Hex, RedactedUrl, parse_decimal};
 
 pub(super) use stream::{growing, writer};
 
-const CHUNK: u64 = 8 << 20;
+pub(super) const CHUNK: u64 = 8 << 20;
 const SINGLE: u64 = 16 << 20;
 // both conditions were checked at finalization by live_resumable_finalization_barriers
 const GUARDED_RESUMABLE: bool = true;
@@ -439,7 +442,30 @@ pub(super) fn prepare(
         } else {
             job.source.part_reads(uploader.config().read_mode, CHUNK)
         };
-        (UploadMethod::Resumable { chunk_size: CHUNK }, reads)
+        let method = if plan.mode.grpc() {
+            let cfg = uploader.config();
+            let lanes = uploader
+                .transport()
+                .config()
+                .connections
+                .get()
+                .min(uploader.inner.pool.buffers_of(CHUNK) as usize);
+            let layout = ShardPlan::new(
+                len,
+                cfg.gcs_shard_size.get(),
+                lanes,
+                terms.part_size.unwrap_or(CHUNK),
+            );
+            if layout.count() > 1 {
+                workers = usize::from(layout.count());
+                UploadMethod::Sharded { plan: layout }
+            } else {
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            }
+        } else {
+            UploadMethod::Resumable { chunk_size: CHUNK }
+        };
+        (method, reads)
     };
     Ok(PreparedUpload {
         job,
@@ -485,8 +511,23 @@ pub(super) async fn file(
     let dir = &init.uploader.config().state_dir;
     let name = journal::job_name(&plan.target, source);
     match init.prepared.method {
+        #[cfg(feature = "gcs-grpc")]
+        UploadMethod::Sharded { plan: layout } => {
+            let resume = journal::Saved::has_obligation(dir, &name)?;
+            let permit = tokio::select! {
+                biased;
+                () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
+                allowed = compose::eligible(&init.uploader, &plan.target, resume) => allowed,
+            };
+            if permit.is_some() || resume {
+                // the owner drains active writes and performs cleanup even if the caller drops its future
+                return tokio::spawn(shards::file(init, lane, signal, layout, permit, name))
+                    .await?;
+            }
+            init.prepared.method = UploadMethod::Resumable { chunk_size: CHUNK };
+        }
         UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
-            let has_obligation = journal::Record::has_obligation(dir, &name)?;
+            let has_obligation = journal::Saved::has_obligation(dir, &name)?;
             let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
                 tokio::select! {
                     biased;
@@ -515,7 +556,7 @@ pub(super) async fn file(
             };
         }
         _ => ensure!(
-            !journal::Record::has_obligation(dir, &name)?,
+            !journal::Saved::has_obligation(dir, &name)?,
             "unresolved GCS multipart journal, retry with the original upload settings"
         ),
     }
@@ -619,6 +660,15 @@ pub(super) async fn delete(
     target: &GcsObjectTarget,
     generation: Generation,
 ) -> Result<()> {
+    delete_generation(uploader, target, generation, false).await
+}
+
+async fn delete_generation(
+    uploader: &Uploader,
+    target: &GcsObjectTarget,
+    generation: Generation,
+    owned: bool,
+) -> Result<()> {
     let endpoint = Endpoint::new(uploader, target).await?;
     ensure!(
         matches!(endpoint.auth, Auth::Bearer(_)),
@@ -635,16 +685,27 @@ pub(super) async fn delete(
                     .request_permit()
                     .await
                     .map_err(AttemptError::Fatal)?;
-                grpc.delete(target.identity(), generation).await
+                grpc.delete(target.identity(), generation, owned.then_some(generation))
+                    .await
             },
         )
         .await
         .map_err(GaveUp::into_report);
     }
-    let url = RedactedUrl::parse(&format!(
-        "{}?generation={generation}",
-        endpoint.object(target)?.expose()
-    ))?;
+    let url = if owned {
+        let id = target.identity();
+        RedactedUrl::parse(&format!(
+            "{}/storage/v1/b/{}/o/{}?generation={generation}&ifGenerationMatch={generation}",
+            endpoint.origin,
+            id.bucket,
+            encode_query_component(id.object.as_str())
+        ))?
+    } else {
+        RedactedUrl::parse(&format!(
+            "{}?generation={generation}",
+            endpoint.object(target)?.expose()
+        ))?
+    };
     retry(
         &uploader.config().retry,
         |_| {},
@@ -695,6 +756,12 @@ enum Post {
     Ambiguous,
 }
 
+enum Credit {
+    Destination,
+    #[cfg(feature = "gcs-grpc")]
+    Shard,
+}
+
 struct Publication {
     uploader: Uploader,
     plan: Plan,
@@ -706,6 +773,7 @@ struct Publication {
     stop: Option<Arc<FailureSignal>>,
     sent: Arc<AtomicU64>,
     confirmed: AtomicU64,
+    credit: Credit,
     retries: u32,
     started: Instant,
 }
@@ -732,6 +800,7 @@ impl Publication {
             marker: WriteMarker::new(),
             sent: Arc::default(),
             confirmed: AtomicU64::new(0),
+            credit: Credit::Destination,
             retries: 0,
             started: Instant::now(),
         })
@@ -743,7 +812,7 @@ impl Publication {
 
     fn confirm_up_to(&self, offset: u64) {
         let delta = offset.saturating_sub(self.confirmed.fetch_max(offset, Ordering::Relaxed));
-        if delta > 0 {
+        if delta > 0 && matches!(self.credit, Credit::Destination) {
             self.uploader
                 .inner
                 .bytes_confirmed

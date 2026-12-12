@@ -360,7 +360,9 @@ async fn single_put_and_multipart_follow_the_thresholds_and_the_budget() {
     let (uploader, _) = uploader_on(transport_config(), config(4 * PART, limit));
     let method = |prepared: &PreparedUpload| match prepared.method() {
         UploadMethod::Single => 1,
-        UploadMethod::Resumable { .. } | UploadMethod::Composed { .. } => {
+        UploadMethod::Sharded { .. }
+        | UploadMethod::Resumable { .. }
+        | UploadMethod::Composed { .. } => {
             panic!("unexpected GCS job")
         }
         UploadMethod::Multipart { plan } => u32::from(plan.count()),

@@ -13,8 +13,9 @@ use super::pool::{Lane, PAYLOAD};
 use super::wire::status::{BidiWriteObjectRedirectedError, ErrorInfo};
 use super::wire::storage::{
     BidiWriteObjectRequest, Bucket, ChecksummedData, ComposeObjectRequest, DeleteObjectRequest,
-    FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest, UploadId,
-    WriteObjectSpec, WriteResponse, WriteStatus,
+    FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest,
+    TestIamPermissionsRequest, TestIamPermissionsResponse, UploadId, WriteObjectSpec,
+    WriteResponse, WriteStatus,
 };
 use super::{Client, Replay, RpcError, bucket_name, detail, failure, params, path, request};
 use crate::checksum::Crc32c;
@@ -176,14 +177,14 @@ impl Client {
         &self,
         id: &GcsObject,
         generation: Generation,
+        guard: Option<Generation>,
     ) -> Result<(), AttemptError> {
         let generation = generation.get() as i64;
         let req = DeleteObjectRequest {
             bucket: bucket_name(&id.bucket),
             object: id.object.to_string(),
             generation,
-            // select the revision even if another generation is now live
-            if_generation_match: None,
+            if_generation_match: guard.map(|g| g.get() as i64),
         };
         match self
             .unary(&id.bucket, "DeleteObject", Replay::Rejected, req)
@@ -193,6 +194,24 @@ impl Client {
             Err(RpcError::Status(e)) if e.code() == Code::NotFound => Ok(()),
             Err(e) => Err(e.attempt()),
         }
+    }
+
+    pub(crate) async fn permits(
+        &self,
+        bucket: &GcsBucketName,
+        required: &[&str],
+    ) -> Result<bool, AttemptError> {
+        let request = TestIamPermissionsRequest {
+            resource: bucket_name(bucket),
+            permissions: required.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let reply: TestIamPermissionsResponse = self
+            .unary(bucket, "TestIamPermissions", Replay::Read, request)
+            .await
+            .map_err(RpcError::attempt)?;
+        Ok(required
+            .iter()
+            .all(|name| reply.permissions.iter().any(|p| p == name)))
     }
 
     pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {

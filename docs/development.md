@@ -11,6 +11,32 @@ just package       # the crate as crates.io receives it, built as a dependency w
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
 
+## Cloud Storage acceptance tests
+
+Run `cargo test --locked --test e2e gcs_grpc::shards` for the loopback
+tests of publication, restart, cleanup and policy fallback. No credentials
+are required. The three `gcs_live` tests are ignored by default. Keep
+cloud credentials out of CI.
+
+The live tests require a disposable Linux Compute Engine VM and a same-region
+STANDARD bucket with soft delete disabled. The tests check the project, VM
+name, bucket and attached account against `BB_GCS_GCE_RUN` and the metadata
+service. Set `BB_GCS_CLI` to the absolute path of the release CLI on the VM.
+Run the prebuilt test executable once per route in a writable directory
+with gcloud installed. The controller owns the bucket, account, VM and disk
+and must remove them after the tests.
+
+```sh
+./acceptance --ignored --exact gcs_live::http
+GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true ./acceptance --ignored --exact gcs_live::tls
+env -u GOOGLE_CLOUD_DISABLE_DIRECT_PATH ./acceptance --ignored --exact gcs_live::direct
+```
+
+Each test checks boundary sizes, CLI and library transfers, restart, checksum
+skip and concurrent conditions. It uses gcloud to check stored data and
+metadata. The HTTP test also checks XML administration. The gRPC tests use
+`ReadObject` for range reads.
+
 ## Storage v2 transport tests
 
 `cargo test --locked --lib gcs::direct` checks ALTS admission, token isolation,

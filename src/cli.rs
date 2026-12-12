@@ -93,7 +93,7 @@ struct EngineArgs {
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
     #[arg(long, global = true)]
     http2: bool,
-    /// Cloud Storage transport (auto, http, grpc, grpc-directpath, grpc-tls or grpc-bidi)
+    /// Cloud Storage transport (auto, http, grpc, grpc-direct, grpc-tls or grpc-bidi)
     #[arg(long, global = true, default_value = "auto")]
     gcs_transport: crate::gcs::GcsTransportMode,
     /// Spread new connections round-robin across a pool of each host's resolved addresses,
@@ -387,6 +387,9 @@ struct UploadSharedArgs {
     /// Part size for multipart uploads, 5MiB to 5GiB (grown if 10,000 parts would not cover the file)
     #[arg(long, default_value = "64MiB")]
     part_size: ByteSize,
+    /// Target shard size for large files over explicit GCS gRPC transports
+    #[arg(long, default_value = "256MiB")]
+    gcs_shard_size: ByteSize,
     /// Memory for part buffers; parts in flight are min(connections, memory / part size)
     #[arg(long, default_value = "4GiB")]
     memory: ByteSize,
@@ -433,6 +436,7 @@ impl UploadSharedArgs {
     }
     fn config(&self, max_retries: u32, drop_page_cache: bool) -> Result<UploadConfig> {
         Ok(UploadConfig {
+            gcs_shard_size: PartSize::new(self.gcs_shard_size.0)?,
             budget: UploadBudget::new(self.memory.0, PartSize::new(self.part_size.0)?)?,
             single_put_max: SinglePutMax::new(self.single_put_max.0)?,
             checksum: self.checksum,
@@ -974,6 +978,7 @@ fn print_upload(report: &UploadReport) {
             let parts = match report.method {
                 UploadMethod::Single => "one PUT".to_string(),
                 UploadMethod::Resumable { .. } => "resumable".to_string(),
+                UploadMethod::Sharded { plan } => format!("{} gRPC shards", plan.count()),
                 UploadMethod::Composed { plan } => {
                     format!("{} parts and guarded compose", plan.count())
                 }

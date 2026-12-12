@@ -1,0 +1,427 @@
+//! One owner per shard, one journal writer and a single destination publication
+
+use std::sync::Arc;
+
+use eyre::{Result, bail, ensure, eyre};
+use futures::{StreamExt, stream};
+
+use super::compose::StagingAllowed;
+use super::grpc::Sources;
+use super::journal::{Binding, Decision, Proof, Saved, Shard, ShardPhase, ShardRecord};
+use super::stream::{Initiation, PushStep, Whole, compare_multipart, read};
+use super::{
+    CHUNK, Confirmation, Crc32c, Credit, FailureSignal, GcsObjectTarget, GcsReceipt,
+    GcsWritePolicy, LargeLane, ObjectMetadata, ObjectReply, Origin, PreparedKind, Publication,
+    SessionInit, SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head,
+};
+use crate::gcs::grpc::write::Window;
+use crate::upload::CleanupRef;
+use crate::upload::digest::PartTree;
+use crate::upload::file::ActiveFile;
+use crate::upload::journal::Journal;
+use crate::upload::scheduler::SessionOutput;
+
+struct Transfer<'a> {
+    parent: &'a Publication,
+    file: &'a ActiveFile,
+    init: &'a SessionInit,
+    object_tree: Option<PartTree>,
+    layout: ShardPlan,
+}
+
+impl Transfer<'_> {
+    async fn send(
+        &self,
+        index: usize,
+        target: GcsObjectTarget,
+        shard: Shard,
+        resume: bool,
+        _permit: &StagingAllowed,
+    ) -> Result<(Proof, u32, bool)> {
+        let range = self.layout.range(index as u8).expect("planned shard");
+        let size = range.end - range.start;
+        let mut plan = self.parent.plan.clone();
+        plan.target = target;
+        plan.policy = GcsWritePolicy::Write(WritePrecondition::IfAbsent);
+        let mut p = Publication::new(
+            self.parent.uploader.clone(),
+            plan,
+            ObjectMetadata::new(),
+            self.parent.lane.clone(),
+            self.parent.activity.clone(),
+            self.parent.stop.clone(),
+        )
+        .await?;
+        p.marker = shard.marker;
+        p.sent = self.parent.sent.clone();
+        p.credit = Credit::Shard;
+        let mut recovered = None;
+        if resume {
+            match head(&p.uploader, &p.plan.target, None).await? {
+                ObjectReply::Missing(_) => {}
+                reply => {
+                    let info = reply.into_found()?;
+                    ensure!(
+                        info.metadata.get(WRITE_MARKER_NAME).map(String::as_str)
+                            == Some(p.marker.as_str()),
+                        "GCS shard owner changed"
+                    );
+                    let receipt = info.receipt()?;
+                    if let Some(proof) = shard.proof {
+                        ensure!(
+                            receipt.generation() == proof.generation,
+                            "GCS shard generation changed"
+                        );
+                        receipt.verify(size, proof.crc)?;
+                        if let Some(a) = &self.init.hash_alloc {
+                            a.release_part(size);
+                        }
+                        return Ok((proof, 0, true));
+                    }
+                    // a crash between finish and fsync leaves no local proof, so hash the original bytes
+                    recovered = Some(receipt);
+                }
+            }
+        }
+        let mut write = if recovered.is_none() {
+            let client = p
+                .endpoint
+                .grpc
+                .clone()
+                .ok_or_else(|| eyre!("missing GCS gRPC transport"))?;
+            match p.begin_grpc(&client, Some(size), true).await? {
+                Initiation::Open(write) => Some(write),
+                Initiation::Conflict => bail!("GCS temporary object already exists"),
+                Initiation::Interrupted => bail!("GCS shard interrupted"),
+            }
+        } else {
+            None
+        };
+        let result = async {
+            let mut object = self.object_tree.map(|t| Whole::new(t, range.start));
+            let mut file = self
+                .init
+                .whole_tree
+                .map(|t| Whole::new(t, self.file.source().offset() + range.start));
+            let mut crc = Crc32c::default();
+            let mut first = 0;
+            let mut receipt = recovered;
+            while first < size {
+                ensure!(!p.is_stopped(), "GCS shard interrupted");
+                let len = CHUNK.min(size - first);
+                let last = first + len == size;
+                let bytes = read(&p, self.file, range.start + first, len).await?;
+                if let Some(a) = &self.init.hash_alloc {
+                    a.release_part(len);
+                }
+                let (data, next_object, next_file, chunk_crc) =
+                    tokio::task::spawn_blocking(move || {
+                        if let Some(tree) = &mut object {
+                            tree.append(&bytes, last);
+                        }
+                        if let Some(tree) = &mut file {
+                            tree.append(&bytes, last);
+                        }
+                        let chunk_crc = Crc32c::of(&bytes);
+                        (bytes, object, file, chunk_crc)
+                    })
+                    .await?;
+                object = next_object;
+                file = next_file;
+                crc = crc.combine(chunk_crc, len);
+                if let Some(write) = &mut write {
+                    let window = Window {
+                        data,
+                        first,
+                        finish: last.then_some(crc),
+                    };
+                    match p.push_grpc(write, window).await? {
+                        PushStep::Continue if !last => {}
+                        PushStep::Done(UploadOutcome::GcsUploaded { receipt: r, .. }) if last => {
+                            receipt = Some(r)
+                        }
+                        PushStep::Interrupted => bail!("GCS shard interrupted"),
+                        _ => bail!("GCS shard completion could not be verified"),
+                    }
+                }
+                first += len;
+            }
+            let receipt = receipt
+                .ok_or_else(|| eyre!("missing GCS shard receipt"))?
+                .verify(size, crc)?;
+            let hashes = |tree: Option<Whole>| {
+                tree.into_iter()
+                    .flat_map(|w| w.hashes)
+                    .map(|(_, h)| h)
+                    .collect()
+            };
+            Ok((
+                Proof {
+                    generation: receipt.generation(),
+                    crc,
+                    object: hashes(object),
+                    file: hashes(file),
+                },
+                p.retries,
+                recovered.is_some(),
+            ))
+        }
+        .await;
+        if result.is_err() {
+            p.stop_plan();
+            if let Some(write) = &write {
+                let _ = p.cancel_grpc(write).await;
+            }
+        }
+        result
+    }
+}
+
+struct Run<'a> {
+    init: &'a SessionInit,
+    p: Publication,
+    r: ShardRecord,
+    lock: Journal,
+    file: ActiveFile,
+    tree: Option<PartTree>,
+    resumed: u32,
+}
+
+impl Run<'_> {
+    async fn transfer(&mut self, permit: &StagingAllowed, resume: bool) -> Result<()> {
+        let bucket = self.p.plan.bucket();
+        let layout = self.r.layout();
+        let transfer = Transfer {
+            parent: &self.p,
+            file: &self.file,
+            init: self.init,
+            object_tree: self.tree,
+            layout,
+        };
+        let work = self
+            .r
+            .shards
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, s)| Ok((i, s, self.r.stage(&bucket, i)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut pending = stream::iter(work)
+            .map(|(i, s, target)| {
+                let send = transfer.send(i, target, s, resume, permit);
+                async move { (i, send.await) }
+            })
+            .buffer_unordered(self.init.prepared.workers);
+        let mut failure = None;
+        let mut confirmed = 0;
+        let mut retries = 0;
+        while let Some((i, result)) = pending.next().await {
+            let saved = async {
+                let (proof, count, resumed) = result?;
+                retries += count;
+                self.resumed += u32::from(resumed);
+                let range = layout.range(i as u8).expect("planned shard");
+                confirmed += range.end - range.start;
+                self.p.confirm_up_to(confirmed);
+                self.r.shards[i].proof = Some(proof);
+                self.lock.save(&self.r).await
+            }
+            .await;
+            if let Err(e) = saved {
+                self.p.stop_plan();
+                failure.get_or_insert(e);
+            }
+        }
+        drop(pending);
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        self.p.retries += retries;
+        self.file.source().check_unchanged()?;
+        ensure!(
+            !self.p.is_stopped(),
+            "GCS upload interrupted before compose"
+        );
+        Ok(())
+    }
+
+    async fn run(&mut self, permit: Option<StagingAllowed>, resume: bool) -> Result<UploadOutcome> {
+        let bucket = self.p.plan.bucket();
+        if self.r.phase == ShardPhase::Sending {
+            let permit = permit.ok_or_else(|| eyre!("GCS staging is no longer available"))?;
+            self.transfer(&permit, resume).await?;
+            self.r.phase = ShardPhase::Publishing;
+            self.lock.save(&self.r).await?;
+            self.file.source().check_unchanged()?;
+            return self.p.compose_sources(Sources::Staged(&self.r)).await;
+        }
+        if self.r.phase == ShardPhase::Cleanup(Decision::Failed) {
+            bail!("previous GCS shard upload failed");
+        }
+        let sources = self.r.sources(&bucket)?;
+        self.resumed = sources.len() as u32;
+        let len = self.file.source().len();
+        if let Some(a) = &self.init.hash_alloc {
+            a.release_part(len);
+        }
+        let crc = sources.iter().fold(Crc32c::default(), |crc, (_, s)| {
+            crc.combine(s.crc32c(), s.size())
+        });
+        match self.r.phase {
+            ShardPhase::Publishing | ShardPhase::Unknown => {
+                Ok(self.p.settle_compose(len, crc).await)
+            }
+            ShardPhase::Cleanup(Decision::Confirmed(g)) => Ok(UploadOutcome::GcsUploaded {
+                receipt: GcsReceipt::new(g, len, crc)?,
+                confirmed_by: Confirmation::Head,
+            }),
+            ShardPhase::Cleanup(Decision::Conflict) => Ok(UploadOutcome::Conflict),
+            _ => unreachable!("sending and failed handled above"),
+        }
+    }
+
+    async fn finish(&mut self, decision: Decision) -> Result<()> {
+        self.r.phase = ShardPhase::Cleanup(decision);
+        self.lock.save(&self.r).await?;
+        self.r
+            .cleanup(&self.p.uploader, &self.p.plan.bucket())
+            .await?;
+        self.lock.remove()
+    }
+}
+
+pub(super) async fn file(
+    init: SessionInit,
+    lane: Option<Arc<LargeLane>>,
+    signal: Arc<FailureSignal>,
+    layout: ShardPlan,
+    permit: Option<StagingAllowed>,
+    name: String,
+) -> Result<SessionRun> {
+    let PreparedKind::Gcs(plan) = &init.prepared.kind else {
+        unreachable!()
+    };
+    let file = init
+        .prepared
+        .job
+        .source
+        .activate_reads(init.prepared.reads)?;
+    let len = file.source().len();
+    let mut p = Publication::new(
+        init.uploader.clone(),
+        plan.clone(),
+        init.metadata.clone(),
+        lane,
+        init.activity.clone(),
+        Some(signal.clone()),
+    )
+    .await?;
+    let lock = Journal::named(&init.uploader.config().state_dir, &name, "GCS shards")?;
+    let binding = Binding::for_layout(&init, plan, layout.alignment(), layout.count().into());
+    let tree = (init.prepared.job.digest.is_report()
+        || init.uploader.config().gcs_sidecars.is_some())
+    .then(|| PartTree::new(len, layout.alignment()))
+    .transpose()?;
+    let (r, resume) = match Saved::read(lock.path())? {
+        Some(Saved::Xml(_)) => {
+            bail!("unresolved GCS XML journal, retry with the original settings")
+        }
+        Some(Saved::Shards(r)) => {
+            ensure!(r.binding == binding, "GCS shard journal binding mismatch");
+            (r, true)
+        }
+        None => {
+            ensure!(permit.is_some(), "GCS staging unavailable");
+            if plan.policy == GcsWritePolicy::SkipIfChecksumMatches
+                && let ObjectReply::Found(info) = head(&p.uploader, &plan.target, None).await?
+                && let Some(receipt) = info.candidate(len, &p.metadata)
+                && let Some(output) =
+                    compare_multipart(&init, &mut p, &file, CHUNK, receipt).await?
+            {
+                lock.remove()?;
+                return Ok(SessionRun::Finished(Box::new(output)));
+            }
+            let r = ShardRecord::new(binding);
+            lock.save(&r).await?;
+            (r, false)
+        }
+    };
+    p.marker = r.marker.clone();
+    let mut run = Run {
+        init: &init,
+        p,
+        r,
+        lock,
+        file,
+        tree,
+        resumed: 0,
+    };
+    let result = run.run(permit, resume).await;
+    if init.uploader.config().drop_page_cache {
+        run.file.drop_cache();
+    }
+    let outcome = match result {
+        Ok(o) => o,
+        Err(e) => {
+            run.p.stop_plan();
+            run.finish(Decision::Failed).await.map_err(|cleanup| {
+                eyre!("{e:#}, GCS shard cleanup pending in {name}: {cleanup:#}")
+            })?;
+            return Err(e);
+        }
+    };
+    let pending = match outcome {
+        UploadOutcome::GcsUploaded { receipt, .. } => run
+            .finish(Decision::Confirmed(receipt.generation()))
+            .await
+            .is_err(),
+        UploadOutcome::Conflict => run.finish(Decision::Conflict).await.is_err(),
+        UploadOutcome::Unknown { .. } => {
+            run.r.phase = ShardPhase::Unknown;
+            run.lock.save(&run.r).await?;
+            true
+        }
+        _ => unreachable!("only a compose result"),
+    };
+    let proofs = || run.r.shards.iter().filter_map(|s| s.proof.as_ref());
+    let digest = if let Some(tree) = tree {
+        Some(
+            tree.finish(
+                &proofs()
+                    .flat_map(|p| p.object.iter().copied())
+                    .collect::<Vec<_>>(),
+            )?,
+        )
+    } else {
+        init.hashed_ahead.map(|h| h.blake3)
+    };
+    let file_hashes = init.whole_tree.map(|t| {
+        let start = run.file.source().offset() / t.part_size();
+        proofs()
+            .flat_map(|p| p.file.iter().copied())
+            .enumerate()
+            .map(|(i, h)| (start + i as u64, h))
+            .collect()
+    });
+    let mut report = run.p.report(
+        outcome,
+        init.prepared.method,
+        len,
+        digest,
+        Origin::File(&run.file),
+    )?;
+    report.parts_resumed = run.resumed;
+    if pending {
+        report.cleanup_pending = Some(match report.cleanup_pending.take() {
+            Some(CleanupRef::Sidecar(sidecar)) => CleanupRef::GcsJournalAndSidecar {
+                journal: name,
+                sidecar,
+            },
+            _ => CleanupRef::GcsJournal(name),
+        });
+    }
+    Ok(SessionRun::Finished(Box::new(SessionOutput {
+        report,
+        file_hashes,
+    })))
+}
