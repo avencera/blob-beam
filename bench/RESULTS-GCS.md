@@ -8,7 +8,7 @@ Each figure is the median of two complete transfers in that direction.
 
 The default `auto` mode now uses HTTP on Compute Engine. On the 50 Gbps VM
 the change raised the large upload rate from 0.517 to 2.387 GiB/s, a factor
-of **4.62**. Neither VM produced a verified full-tree pair in `auto` mode.
+of **4.62**. Neither host B nor C produced a verified full-tree pair in `auto` mode.
 The separate forced HTTP run passed on the 100 Gbps VM.
 
 ## End-to-end results
@@ -75,9 +75,9 @@ The download bottleneck remains unknown. On B the Auto download rate of
 1.297 GiB/s was close to the direct write baseline of 1.299 GiB/s. On C
 both Auto (2.295 GiB/s) and gcloud (2.448 GiB/s) exceeded the short direct
 write test (1.581 GiB/s). That test cannot establish a throughput limit.
-The RAID device had I/O in progress for about 99% of the Auto download.
-This measures time with work outstanding. The faster gcloud download shows
-that the same disks could sustain a higher rate.
+The RAID device had I/O in progress for 99.2% of the Auto download on B
+and 98.5% on C. This measures time with work outstanding. On C the faster
+gcloud download shows that the same disks could sustain a higher rate.
 
 ## Machines and input
 

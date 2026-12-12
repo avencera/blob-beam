@@ -8,6 +8,8 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Added
 
+- Cloud Storage uses HTTP in `auto` mode, including on Compute Engine.
+  Use `--gcs-transport grpc` to select DirectPath with TLS fallback.
 - Parallel Cloud Storage uploads over gRPC TLS and DirectPath. Eligible
   buckets support up to 32 temporary objects and one guarded compose.
   Set the target size with `--gcs-shard-size` or `UploadConfig::gcs_shard_size`.
@@ -30,8 +32,6 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Changed
 
-- Cloud Storage now uses HTTP in `auto` mode on Compute Engine. Use
-  `--gcs-transport grpc` to select DirectPath with TLS fallback.
 - Include `gcs_shard_size` in `UploadConfig` literals and handle
   `UploadMethod::Sharded` in exhaustive matches. XML upload administration
   requires HTTP. Explicit gRPC modes return `gcs::HttpOnlyAdministration`.

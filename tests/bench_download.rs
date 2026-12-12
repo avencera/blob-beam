@@ -870,7 +870,7 @@ fn gcs_download_excludes_incomplete_or_mixed_payloads() {
         .is_err()
     );
     assert_eq!(serde_json::to_value(&result).unwrap()["route"], "GrpcTls");
-    assert!(!result.has_retransmits());
+    assert_eq!((result.payload_bytes(), result.retry_bytes()), (8192, 0));
     assert!(sample(routes, 8193).is_err());
     assert!(
         sample(

@@ -320,7 +320,7 @@ async fn xml_put_lookahead_condition_refresh_and_pinned_readback() {
 }
 
 #[tokio::test]
-async fn auto_retries_transient_settlement_reads_without_replaying_put() {
+async fn transient_settlement_reads_retry_without_replaying_put() {
     let mock = Mock::with_connections(CHUNK, 96).await;
     let mut writer = mock.writer(WRITE);
     writer.write_all(b"abc").await.unwrap();

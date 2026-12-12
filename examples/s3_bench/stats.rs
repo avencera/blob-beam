@@ -502,7 +502,7 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
             };
             transfer.gcs.check(flow, bytes)?;
             ensure!(
-                transfer.gcs.generations == listing.generations
+                transfer.gcs.generations() == listing.generations
                     && transfer.prefix == listing.prefix
                     && transfer.label == net.label
                     && transfer.objects == count
@@ -633,19 +633,19 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Measurement> {
         }
         Input::Download { download, net } => {
             let run: DownloadTimeline = read_json(download)?;
-            ensure!(
-                run.gcs.is_some() == useful.is_some(),
-                "GCS requires --verify and --net"
-            );
-            if let Some(gcs) = &run.gcs {
-                complete(&run.timeline, gcs.payload_bytes)?;
-                if gcs.has_retransmits() {
-                    return Ok(Measurement::RepeatedRanges {
-                        label: run.label,
-                        useful: useful.ok_or_else(|| eyre::eyre!("missing verified rate"))?,
-                        retry_bytes: gcs.retry_bytes,
-                    });
+            match (&run.gcs, useful) {
+                (Some(gcs), Some(rate)) => {
+                    complete(&run.timeline, gcs.payload_bytes())?;
+                    if gcs.retry_bytes() > 0 {
+                        return Ok(Measurement::RepeatedRanges {
+                            label: run.label,
+                            useful: rate,
+                            retry_bytes: gcs.retry_bytes(),
+                        });
+                    }
                 }
+                (None, None) => {}
+                _ => bail!("GCS requires --verify and --net"),
             }
             let net: NetTimeline = read_json(net)?;
             ensure!(

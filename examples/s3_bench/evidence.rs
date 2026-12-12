@@ -34,15 +34,12 @@ impl From<GcsRoute> for Route {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
-    /// Digest of the exact object versions
-    pub generations: String,
+    generations: String,
     flow: Flow,
     route: Route,
     rpcs: u64,
-    /// All bytes the transport handled, including repeated ranges
-    pub payload_bytes: u64,
-    /// Bytes in excess of the verified object lengths
-    pub retry_bytes: u64,
+    payload_bytes: u64,
+    retry_bytes: u64,
     peer: Option<String>,
     alts_record: Option<String>,
     ads_streams: u64,
@@ -143,14 +140,24 @@ impl Evidence {
         Ok(())
     }
 
-    /// Whether a receive timeline includes duplicated data
-    pub fn has_retransmits(&self) -> bool {
-        self.retry_bytes > 0
+    /// Digest of the exact object versions
+    pub fn generations(&self) -> &str {
+        &self.generations
+    }
+
+    /// All bytes the transport handled, including repeated ranges
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+
+    /// Bytes in excess of the verified object lengths
+    pub fn retry_bytes(&self) -> u64 {
+        self.retry_bytes
     }
 }
 
 /// End-to-end rate after all requested bytes pass verification
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct Rate {
     /// Useful GiB per second
     pub gib_per_sec: f64,
