@@ -34,9 +34,13 @@ objects, 154.0 GiB), linked into a directory of their own.
 
 ## Google Cloud Storage
 
-The [GCS results](RESULTS-GCS.md) cover 50 and 100 Gbps VMs. At 100 Gbps
-the large-set medians were 4.47 GiB/s up and 2.30 GiB/s down with Auto,
-and 3.10 up and 2.45 down with stock gcloud. Auto selects HTTP.
+The [GCS results](RESULTS-GCS.md) cover 50 and 100 Gbps VMs on both local
+NVMe SSDs and `tmpfs` (RAM). On a 100 Gbps VM with eight local SSDs, the
+154 GiB large-set medians reached 4.81 GiB/s up (15.85 GiB peak RSS) and
+2.58 GiB/s down with Auto (HTTP), compared with 2.28 GiB/s down for stock
+`gcloud storage` on the same VM (and 3.10 / 2.45 GiB/s on an earlier VM).
+In `tmpfs`, upload reached 8.19 GiB/s (97.43 Gbps 10–90% steady). Auto
+selects HTTP.
 
 Use `--gcs-transport` to select GCS. Without it the driver uses S3. GCS
 uses Application Default Credentials. Leave `BENCH_S3_ENDPOINT` unset.
@@ -85,9 +89,9 @@ s3-bench netsample "${net[@]}" --direction receive --label "$id-download" \
   --log "$id-down.log" --out "$id-down.net" --sync-dir "$dest" -- \
   /usr/bin/time -o "$id-down.time" -f '%U %S %M' \
   s3-bench download "${remote[@]}" "${selection[@]}" --label "$id-download" \
-  --out "$id-down.json" --dest "$dest" --connections "$n" --chunk-size 16MiB \
-  --file-concurrency 32 --small-streams 64 --write-mode direct \
-  --gcs-transport "$mode" --mode get --sample-ms 100
+  --out "$id-down.json" --dest "$dest" --connections 96 --chunk-size 32MiB \
+  --write-buffer 4MiB --file-concurrency 32 --small-streams 64 \
+  --write-mode direct --gcs-transport "$mode" --mode get --sample-ms 100
 s3-bench check-download "${selection[@]}" --layout objects --blake3 all \
   --dir "$dest" --out "$id-check"
 s3-bench verify "${verify[@]}" --out "$id-after"
