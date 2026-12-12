@@ -10,8 +10,8 @@ pub use journal::ShardPlan;
 mod mpu;
 pub use mpu::{GcsUploadInfo, GcsUploadKind};
 mod stream;
-use super::PartPlan;
 use super::session::{SessionInit, SessionRun};
+use super::{MAX_PARTS, PartPlan};
 use crate::gcs::GcsBucketTarget;
 use serde_json::json;
 
@@ -333,7 +333,12 @@ fn resumable_allowed(uploader: &Uploader, policy: GcsWritePolicy) -> bool {
             ))
 }
 
-fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
+// bound the number of saved hashes without enlarging the replay buffer
+pub(super) fn shard_grid(len: u64) -> u64 {
+    CHUNK.max(len.div_ceil(u64::from(MAX_PARTS)).next_power_of_two())
+}
+
+pub(super) fn uses_grpc(uploader: &Uploader, target: &GcsObjectTarget) -> bool {
     let provider = match target.auth() {
         GcsAuth::Bearer(BearerAuth::Provider(p)) => Some(p),
         _ => None,
@@ -454,7 +459,7 @@ pub(super) fn prepare(
                 len,
                 cfg.gcs_shard_size.get(),
                 lanes,
-                terms.part_size.unwrap_or(CHUNK),
+                terms.part_size.unwrap_or_else(|| shard_grid(len)),
             );
             if layout.count() > 1 {
                 workers = usize::from(layout.count());
@@ -519,7 +524,7 @@ pub(super) async fn file(
                 () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
                 allowed = compose::eligible(&init.uploader, &plan.target, resume) => allowed,
             };
-            if permit.is_some() || resume {
+            if resume || matches!(permit, Ok(Some(_))) {
                 // the owner drains active writes and performs cleanup even if the caller drops its future
                 return tokio::spawn(shards::file(init, lane, signal, layout, permit, name))
                     .await?;
@@ -532,7 +537,7 @@ pub(super) async fn file(
                 tokio::select! {
                     biased;
                     () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
-                    eligible = compose::eligible(&init.uploader, &plan.target, has_obligation) => eligible,
+                    eligible = compose::eligible(&init.uploader, &plan.target, has_obligation) => eligible.unwrap_or(None),
                 }
             } else {
                 None
@@ -557,7 +562,7 @@ pub(super) async fn file(
         }
         _ => ensure!(
             !journal::Saved::has_obligation(dir, &name)?,
-            "unresolved GCS multipart journal, retry with the original upload settings"
+            "unresolved GCS upload journal, retry with the original upload settings"
         ),
     }
     stream::file(init, lane, signal).await
@@ -756,6 +761,24 @@ enum Post {
     Ambiguous,
 }
 
+#[derive(Debug)]
+enum Deferred {
+    Retry(&'static str),
+    #[cfg(feature = "gcs-grpc")]
+    Interrupted,
+}
+
+impl fmt::Display for Deferred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Retry(reason) => f.write_str(reason),
+            #[cfg(feature = "gcs-grpc")]
+            Self::Interrupted => f.write_str("GCS upload interrupted"),
+        }
+    }
+}
+impl std::error::Error for Deferred {}
+
 enum Credit {
     Destination,
     #[cfg(feature = "gcs-grpc")]
@@ -821,7 +844,10 @@ impl Publication {
     }
 
     fn stop_plan(&self) {
-        if let Some(stop) = &self.stop {
+        // the shard owner records the failing result before stopping its siblings
+        if matches!(self.credit, Credit::Destination)
+            && let Some(stop) = &self.stop
+        {
             stop.stop_only();
         }
     }
@@ -1078,7 +1104,7 @@ impl Publication {
         let retry = &self.uploader.config().retry;
         if self.retries >= retry.max_retries {
             self.stop_plan();
-            bail!("GCS upload retry limit reached");
+            return Err(Deferred::Retry("GCS upload retry limit reached").into());
         }
         self.retries += 1;
         Ok(self.wait_for_retry(self.retries).await)

@@ -47,6 +47,10 @@ enum Mode {
     Conflict,
     Hold,
     Unsafe,
+    Offline,
+    Throttle,
+    Busy,
+    Cleanup,
 }
 #[derive(Default)]
 struct State {
@@ -73,6 +77,9 @@ async fn serve(
             rpc(req, move |v: Vec<GetBucketRequest>| {
                 let mut s = state.lock().unwrap();
                 s.probes += 1;
+                if s.mode == Mode::Offline {
+                    return vec![Err(Status::unavailable("offline"))];
+                }
                 vec![Ok(Bucket {
                     name: v[0].name.clone(),
                     storage_class: "STANDARD".into(),
@@ -134,11 +141,14 @@ async fn serve(
                 }
                 let last = v.last().unwrap();
                 if !last.finish_write {
-                    if s.mode == Mode::Hold && obj.name.ends_with("/1") {
+                    if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
                         *gate.lock().unwrap() = Some(s.resume.clone());
                     }
                     let end = data.len();
                     s.sessions.insert(id.clone(), (obj, data));
+                    if s.mode == Mode::Throttle {
+                        return vec![Err(Status::resource_exhausted("busy"))];
+                    }
                     return vec![Ok(offset(end as i64))];
                 }
                 obj.generation = 101 + s.starts.iter().position(|n| *n == obj.name).unwrap() as i64;
@@ -185,6 +195,9 @@ async fn serve(
                 assert!(r.object.starts_with(".blob-beam-tmp/"));
                 assert_eq!(r.generation, s.objects[&r.object].generation);
                 assert_eq!(r.if_generation_match, Some(r.generation));
+                if s.mode == Mode::Cleanup {
+                    return vec![Err(Status::permission_denied("permission"))];
+                }
                 s.objects.remove(&r.object);
                 s.deletes += 1;
                 vec![Ok(())]
@@ -218,6 +231,9 @@ async fn serve(
                     obj.size += stage.size;
                 }
                 assert_eq!(r.object_checksums.unwrap().crc32c, Some(crc.value()));
+                if s.mode == Mode::Busy {
+                    return vec![Err(Status::resource_exhausted("busy"))];
+                }
                 if s.mode == Mode::Conflict {
                     assert_eq!(r.if_generation_match, Some(23));
                     return vec![Err(Status::failed_precondition(
@@ -286,6 +302,9 @@ fn setup(addr: SocketAddr, dir: &Path, mode: Mode) -> Result<(Uploader, Prepared
         GcsAuth::Bearer(BearerAuth::Provider(provider)),
     );
     let mut config = crate::upload::config_in(StateDir::new(dir.join("state"))?, 16 << 20, 1 << 20);
+    if matches!(mode, Mode::Throttle | Mode::Busy) {
+        config.retry.max_retries = 0;
+    }
     config.gcs_shard_size = PartSize::new(5 << 20)?;
     config.gcs_sidecars = Some(dir.join("receipts"));
     let u = Uploader::with_transport(transport, config, upload::silent());
@@ -424,16 +443,99 @@ async fn restart_at_verified_shard() -> Result<()> {
     child.wait()?;
     {
         let mut s = state.lock().unwrap();
-        s.mode = Mode::Lost;
+        s.mode = Mode::Offline;
         s.resume.notify_one();
     }
     let (u, j) = setup(addr, dir.path(), Mode::Lost)?;
+    assert!(u.upload(&j).await.is_err());
+    {
+        let mut s = state.lock().unwrap();
+        assert_eq!((s.deletes, s.objects.len()), (0, 1));
+        s.mode = Mode::Lost;
+    }
     let report = u.upload(&j).await?;
     assert_eq!(report.parts_resumed, 1);
     assert_eq!(report.sent_bytes, (LEN - (8 << 20)) as u64);
     assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
     let s = state.lock().unwrap();
     assert_eq!((s.starts.len(), s.compose, s.deletes), (3, 1, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_shard_or_compose_keeps_verified_progress() -> Result<()> {
+    for mode in [Mode::Throttle, Mode::Busy] {
+        let dir = tempfile::tempdir()?;
+        let bytes = support::data(LEN, 77);
+        fs::write(dir.path().join("file"), &bytes)?;
+        let (addr, state) = server(mode).await;
+        let (u, j) = setup(addr, dir.path(), mode)?;
+        let release = async {
+            if mode == Mode::Throttle {
+                checkpoint(dir.path()).await;
+                state.lock().unwrap().resume.notify_one();
+            }
+        };
+        let (result, ()) = tokio::join!(u.upload(&j), release);
+        assert!(result.is_err());
+        let saved = if mode == Mode::Throttle { 1 } else { 2 };
+        {
+            let mut s = state.lock().unwrap();
+            assert_eq!((s.deletes, s.objects.len()), (0, saved));
+            assert!(s.sessions.is_empty());
+            s.mode = Mode::Lost;
+        }
+        let r = u.upload(&j).await?;
+        assert_eq!(r.parts_resumed, saved as u32);
+        assert_eq!(
+            r.sent_bytes,
+            if saved == 1 {
+                (LEN - (8 << 20)) as u64
+            } else {
+                0
+            }
+        );
+        assert_eq!(r.blake3, Some(Blake3Hex::digest(&bytes)));
+        assert_eq!(state.lock().unwrap().deletes, 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_cleanup_preserves_original_confirmation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("file"), support::data(LEN, 13))?;
+    let (addr, state) = server(Mode::Cleanup).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Cleanup)?;
+    let original = u.upload(&j).await?;
+    assert!(original.cleanup_pending.is_some());
+    state.lock().unwrap().mode = Mode::Lost;
+    let recovered = u.upload(&j).await?;
+    assert!(recovered.cleanup_pending.is_none());
+    assert!(matches!(
+        recovered.outcome,
+        UploadOutcome::GcsUploaded {
+            confirmed_by: Confirmation::Reply,
+            ..
+        }
+    ));
+    assert_eq!(recovered.sent_bytes, 0);
+    let s = state.lock().unwrap();
+    assert_eq!((s.compose, s.deletes), (1, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_file_hash_grid_is_bounded_independently_of_replay_memory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::File::create(dir.path().join("file"))?.set_len(5 << 40)?;
+    let (addr, _) = server(Mode::Normal).await;
+    let (_, j) = setup(addr, dir.path(), Mode::Normal)?;
+    let UploadMethod::Sharded { plan } = j.method() else {
+        panic!()
+    };
+    let geometry = serde_json::to_value(plan)?;
+    assert_eq!(geometry["alignment"], 1u64 << 30);
     Ok(())
 }
 

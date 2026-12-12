@@ -144,6 +144,7 @@ impl PlanActivity {
 /// Coordinates stop-on-first-fatal-error across every lane, session, worker and hash-ahead task
 pub(crate) struct FailureSignal {
     stopped: AtomicBool,
+    cancelled: AtomicBool,
     notify: Notify,
     first_error: Mutex<Option<eyre::Report>>,
 }
@@ -152,6 +153,7 @@ impl FailureSignal {
     pub(super) fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             notify: Notify::new(),
             first_error: Mutex::new(None),
         }
@@ -159,6 +161,11 @@ impl FailureSignal {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_flag(&self) -> &AtomicBool {
@@ -695,6 +702,7 @@ struct StopOnDrop(Arc<FailureSignal>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
         self.0.stop_only();
     }
 }

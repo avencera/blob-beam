@@ -496,6 +496,25 @@ fn group_report_part_size(
             }
         }
     }
+    // a gRPC stream hashes larger subtrees incrementally when every range can use that grid
+    let grpc_only = job_indices.iter().all(|&i| {
+        matches!(&plan.jobs[i].target, super::UploadTarget::Gcs(t, _) if super::gcs::uses_grpc(uploader, t))
+    });
+    if grpc_only {
+        let mut grid = job_indices
+            .iter()
+            .map(|&i| super::gcs::shard_grid(plan.jobs[i].source.len()))
+            .max()
+            .unwrap_or(part_size);
+        while grid > part_size
+            && job_indices
+                .iter()
+                .any(|&i| !plan.jobs[i].source.offset().is_multiple_of(grid))
+        {
+            grid /= 2;
+        }
+        part_size = part_size.max(grid);
+    }
     if any_multipart && !uploader.pool_fits(part_size) {
         bail!(
             "whole-file BLAKE3 report group {group_index} needs {} power-of-two parts, which is more than the {} memory budget; raise the memory budget",

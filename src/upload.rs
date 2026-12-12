@@ -148,7 +148,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use eyre::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::checksum::Crc64Nvme;
 use crate::retry::{GaveUp, RetryNotice, RetryPolicy, retry};
@@ -443,7 +443,7 @@ impl PreparedUpload {
 }
 
 /// How an upload was shown to have landed
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confirmation {
     /// The store's own success reply

@@ -7,9 +7,9 @@ use eyre::{Result, ensure, eyre};
 
 use super::stream::{Initiation, PushStep};
 use super::{
-    Confirmation, ContentHeader, Crc32c, GcsBucketTarget, GcsObjectTarget, GcsWritePolicy,
-    ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader, WRITE_MARKER_NAME,
-    WritePrecondition, check_size,
+    Confirmation, ContentHeader, Crc32c, Deferred, GcsBucketTarget, GcsObjectTarget,
+    GcsWritePolicy, ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader,
+    WRITE_MARKER_NAME, WritePrecondition, check_size,
 };
 use crate::gcs::grpc::Client;
 use crate::gcs::grpc::wire::storage::{
@@ -250,7 +250,8 @@ impl Publication {
                 }
                 Err(Error::Refused(reason)) => {
                     if !ambiguous && failures >= self.uploader.config().retry.max_retries {
-                        return Err(eyre!("{reason} (GCS write retry limit reached)"));
+                        return Err(eyre!(reason)
+                            .wrap_err(Deferred::Retry("GCS write retry limit reached")));
                     }
                 }
                 Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
@@ -278,7 +279,7 @@ impl Publication {
         if let Some(crc) = window.finish {
             return self.settle(window.end(), crc).await.map(PushStep::Done);
         }
-        Err(eyre!("GCS write checkpoint could not be confirmed"))
+        Err(Deferred::Retry("GCS write checkpoint could not be confirmed").into())
     }
 }
 
@@ -429,7 +430,9 @@ impl Publication {
         loop {
             let result = {
                 let _slot = self.uploader.transport().request_permit().await?;
-                ensure!(!self.is_stopped(), "GCS compose cancelled");
+                if self.is_stopped() {
+                    return Err(Deferred::Interrupted.into());
+                }
                 client.compose(bucket, req.clone()).await
             };
             match result {
@@ -439,10 +442,10 @@ impl Publication {
                     Err(_) => return Ok(self.settle_compose(size, crc).await),
                 },
                 Err(Error::Refused(reason)) => {
-                    ensure!(
-                        failures < retry.max_retries,
-                        "{reason} (GCS compose retry limit reached)"
-                    );
+                    if failures >= retry.max_retries {
+                        return Err(eyre!(reason)
+                            .wrap_err(Deferred::Retry("GCS compose retry limit reached")));
+                    }
                     failures += 1;
                     self.retries += 1;
                     tokio::time::sleep(retry.delay(failures, None)).await;

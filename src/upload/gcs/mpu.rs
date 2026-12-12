@@ -15,7 +15,8 @@ use serde::Serialize;
 
 use super::compose::{self, StagingAllowed};
 use super::journal::{
-    Binding, Commit, Decision, Fingerprint, Owned, Part, Phase, Record, Saved, ShardPhase,
+    Binding, Commit, Decision, Fingerprint, Owned, Part, Phase, Record, Saved, ShardDecision,
+    ShardPhase,
 };
 use super::{
     Confirmation, Crc32c, Endpoint, FailureSignal, GcsBucketTarget, GcsObjectTarget, GcsReceipt,
@@ -1116,7 +1117,7 @@ impl Uploader {
                 if matches!(r.phase, ShardPhase::Publishing | ShardPhase::Unknown) {
                     return Ok(false);
                 }
-                r.phase = ShardPhase::Cleanup(Decision::Failed);
+                r.phase = ShardPhase::Cleanup(ShardDecision::Failed);
                 lock.save(&r).await?;
                 r.cleanup(self, bucket).await?;
                 lock.remove()?;

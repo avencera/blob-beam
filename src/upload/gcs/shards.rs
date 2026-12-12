@@ -7,12 +7,12 @@ use futures::{StreamExt, stream};
 
 use super::compose::StagingAllowed;
 use super::grpc::Sources;
-use super::journal::{Binding, Decision, Proof, Saved, Shard, ShardPhase, ShardRecord};
+use super::journal::{Binding, Proof, Saved, Shard, ShardDecision, ShardPhase, ShardRecord};
 use super::stream::{Initiation, PushStep, Whole, compare_multipart, read};
 use super::{
-    CHUNK, Confirmation, Crc32c, Credit, FailureSignal, GcsObjectTarget, GcsReceipt,
-    GcsWritePolicy, LargeLane, ObjectMetadata, ObjectReply, Origin, PreparedKind, Publication,
-    SessionInit, SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head,
+    CHUNK, Crc32c, Credit, Deferred, FailureSignal, GcsObjectTarget, GcsReceipt, GcsWritePolicy,
+    LargeLane, ObjectMetadata, ObjectReply, Origin, PreparedKind, Publication, SessionInit,
+    SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head,
 };
 use crate::gcs::grpc::write::Window;
 use crate::upload::CleanupRef;
@@ -57,7 +57,10 @@ impl Transfer<'_> {
         p.credit = Credit::Shard;
         let mut recovered = None;
         if resume {
-            match head(&p.uploader, &p.plan.target, None).await? {
+            match head(&p.uploader, &p.plan.target, None)
+                .await
+                .map_err(|e| e.wrap_err(Deferred::Retry("GCS shard inspection failed")))?
+            {
                 ObjectReply::Missing(_) => {}
                 reply => {
                     let info = reply.into_found()?;
@@ -141,6 +144,12 @@ impl Transfer<'_> {
                             receipt = Some(r)
                         }
                         PushStep::Interrupted => bail!("GCS shard interrupted"),
+                        PushStep::Done(UploadOutcome::Unknown { .. }) => {
+                            return Err(Deferred::Retry(
+                                "GCS shard completion could not be confirmed",
+                            )
+                            .into());
+                        }
                         _ => bail!("GCS shard completion could not be verified"),
                     }
                 }
@@ -167,11 +176,10 @@ impl Transfer<'_> {
             ))
         }
         .await;
-        if result.is_err() {
-            p.stop_plan();
-            if let Some(write) = &write {
-                let _ = p.cancel_grpc(write).await;
-            }
+        if result.is_err()
+            && let Some(write) = &write
+        {
+            let _ = p.cancel_grpc(write).await;
         }
         result
     }
@@ -227,9 +235,11 @@ impl Run<'_> {
                 self.lock.save(&self.r).await
             }
             .await;
-            if let Err(e) = saved {
+            if let Err(e) = saved
+                && !self.p.is_stopped()
+            {
+                failure = Some(e);
                 self.p.stop_plan();
-                failure.get_or_insert(e);
             }
         }
         drop(pending);
@@ -238,24 +248,29 @@ impl Run<'_> {
         }
         self.p.retries += retries;
         self.file.source().check_unchanged()?;
-        ensure!(
-            !self.p.is_stopped(),
-            "GCS upload interrupted before compose"
-        );
+        if self.p.is_stopped() {
+            return Err(Deferred::Interrupted.into());
+        }
         Ok(())
     }
 
-    async fn run(&mut self, permit: Option<StagingAllowed>, resume: bool) -> Result<UploadOutcome> {
+    async fn run(
+        &mut self,
+        permit: Result<Option<StagingAllowed>>,
+        resume: bool,
+    ) -> Result<UploadOutcome> {
         let bucket = self.p.plan.bucket();
         if self.r.phase == ShardPhase::Sending {
-            let permit = permit.ok_or_else(|| eyre!("GCS staging is no longer available"))?;
+            let permit = permit
+                .map_err(|e| e.wrap_err(Deferred::Retry("GCS staging check failed")))?
+                .ok_or_else(|| eyre!("GCS staging is no longer available"))?;
             self.transfer(&permit, resume).await?;
             self.r.phase = ShardPhase::Publishing;
             self.lock.save(&self.r).await?;
             self.file.source().check_unchanged()?;
             return self.p.compose_sources(Sources::Staged(&self.r)).await;
         }
-        if self.r.phase == ShardPhase::Cleanup(Decision::Failed) {
+        if self.r.phase == ShardPhase::Cleanup(ShardDecision::Failed) {
             bail!("previous GCS shard upload failed");
         }
         let sources = self.r.sources(&bucket)?;
@@ -271,16 +286,18 @@ impl Run<'_> {
             ShardPhase::Publishing | ShardPhase::Unknown => {
                 Ok(self.p.settle_compose(len, crc).await)
             }
-            ShardPhase::Cleanup(Decision::Confirmed(g)) => Ok(UploadOutcome::GcsUploaded {
-                receipt: GcsReceipt::new(g, len, crc)?,
-                confirmed_by: Confirmation::Head,
-            }),
-            ShardPhase::Cleanup(Decision::Conflict) => Ok(UploadOutcome::Conflict),
+            ShardPhase::Cleanup(ShardDecision::Confirmed(g, confirmed_by)) => {
+                Ok(UploadOutcome::GcsUploaded {
+                    receipt: GcsReceipt::new(g, len, crc)?,
+                    confirmed_by,
+                })
+            }
+            ShardPhase::Cleanup(ShardDecision::Conflict) => Ok(UploadOutcome::Conflict),
             _ => unreachable!("sending and failed handled above"),
         }
     }
 
-    async fn finish(&mut self, decision: Decision) -> Result<()> {
+    async fn finish(&mut self, decision: ShardDecision) -> Result<()> {
         self.r.phase = ShardPhase::Cleanup(decision);
         self.lock.save(&self.r).await?;
         self.r
@@ -295,7 +312,7 @@ pub(super) async fn file(
     lane: Option<Arc<LargeLane>>,
     signal: Arc<FailureSignal>,
     layout: ShardPlan,
-    permit: Option<StagingAllowed>,
+    permit: Result<Option<StagingAllowed>>,
     name: String,
 ) -> Result<SessionRun> {
     let PreparedKind::Gcs(plan) = &init.prepared.kind else {
@@ -327,11 +344,14 @@ pub(super) async fn file(
             bail!("unresolved GCS XML journal, retry with the original settings")
         }
         Some(Saved::Shards(r)) => {
-            ensure!(r.binding == binding, "GCS shard journal binding mismatch");
+            ensure!(
+                r.binding == binding,
+                "GCS shard journal binding mismatch, retry with the original file and upload settings"
+            );
             (r, true)
         }
         None => {
-            ensure!(permit.is_some(), "GCS staging unavailable");
+            ensure!(matches!(permit, Ok(Some(_))), "GCS staging unavailable");
             if plan.policy == GcsWritePolicy::SkipIfChecksumMatches
                 && let ObjectReply::Found(info) = head(&p.uploader, &plan.target, None).await?
                 && let Some(receipt) = info.candidate(len, &p.metadata)
@@ -362,20 +382,34 @@ pub(super) async fn file(
     }
     let outcome = match result {
         Ok(o) => o,
+        Err(e) if !signal.is_cancelled() && e.is::<Deferred>() => {
+            // only a definite pre-dispatch refusal can move publication back to sending
+            if run.r.phase == ShardPhase::Publishing {
+                run.r.phase = ShardPhase::Sending;
+                run.lock.save(&run.r).await?;
+            }
+            if matches!(e.downcast_ref::<Deferred>(), Some(Deferred::Interrupted)) {
+                return Ok(SessionRun::Interrupted);
+            }
+            return Err(e.wrap_err("GCS upload retained for resume"));
+        }
         Err(e) => {
             run.p.stop_plan();
-            run.finish(Decision::Failed).await.map_err(|cleanup| {
+            run.finish(ShardDecision::Failed).await.map_err(|cleanup| {
                 eyre!("{e:#}, GCS shard cleanup pending in {name}: {cleanup:#}")
             })?;
             return Err(e);
         }
     };
     let pending = match outcome {
-        UploadOutcome::GcsUploaded { receipt, .. } => run
-            .finish(Decision::Confirmed(receipt.generation()))
+        UploadOutcome::GcsUploaded {
+            receipt,
+            confirmed_by,
+        } => run
+            .finish(ShardDecision::Confirmed(receipt.generation(), confirmed_by))
             .await
             .is_err(),
-        UploadOutcome::Conflict => run.finish(Decision::Conflict).await.is_err(),
+        UploadOutcome::Conflict => run.finish(ShardDecision::Conflict).await.is_err(),
         UploadOutcome::Unknown { .. } => {
             run.r.phase = ShardPhase::Unknown;
             run.lock.save(&run.r).await?;

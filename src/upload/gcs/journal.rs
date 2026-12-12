@@ -9,7 +9,10 @@ use std::path::Path;
 use eyre::{Result, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
-use super::{Crc32c, GcsObjectTarget, GcsWritePolicy, Generation, WriteMarker, WritePrecondition};
+use super::{
+    Confirmation, Crc32c, GcsObjectTarget, GcsWritePolicy, Generation, WriteMarker,
+    WritePrecondition,
+};
 use crate::gcs::{GcsBucketName, GcsBucketTarget, GcsKey};
 use crate::s3proto::{ETag, PartNumber, S3Timestamp, UploadId};
 use crate::types::Blake3Hex;
@@ -527,7 +530,14 @@ pub(super) enum ShardPhase {
     Sending,
     Publishing,
     Unknown,
-    Cleanup(Decision),
+    Cleanup(ShardDecision),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum ShardDecision {
+    Confirmed(Generation, Confirmation),
+    Conflict,
+    Failed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -637,7 +647,7 @@ impl ShardRecord {
                 ensure!(
                     matches!(
                         r.phase,
-                        ShardPhase::Sending | ShardPhase::Cleanup(Decision::Failed)
+                        ShardPhase::Sending | ShardPhase::Cleanup(ShardDecision::Failed)
                     ),
                     "incomplete GCS publication"
                 );

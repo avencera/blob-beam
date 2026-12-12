@@ -65,12 +65,25 @@ generation and applies the requested destination condition and metadata.
 
 Run the same command with the same file, state directory and settings after
 a process stops. The uploader checks saved shards and restarts incomplete
-streams. If compose could have succeeded, it checks the destination marker,
+streams. It keeps verified shards if the bucket check fails temporarily,
+a stream runs out of retries, another job stops the plan, or the service
+refuses compose before publication. If compose could have succeeded, it
+checks the destination marker,
 size and CRC32C before it reports success. If the result is unknown, it
 retains the journal and does not repeat the publication. After a confirmed
 write, cancellation or a lost race, cleanup only deletes owned generations.
 Use `uploads list` and `uploads abort --include-journaled` over HTTP to
 remove inactive stages. An unresolved publication stays protected.
+
+If a retry still reports `unknown`, stop all writers for that destination.
+Check the destination generation history and any available audit logs for
+the operation's `blob-beam-write` marker. A missing destination does not
+prove that compose failed. Another writer could have replaced or deleted it.
+If you can establish the outcome independently, check the name, marker,
+generation, size and CRC32C of each remaining shard against the journal.
+Delete only verified temporary generations with a generation precondition.
+After cleanup, move that journal out of the state directory and keep it
+with the evidence. Start a new write only if you intend to publish again.
 
 ### HTTP
 

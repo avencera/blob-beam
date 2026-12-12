@@ -48,12 +48,12 @@ pub(super) async fn eligible(
     uploader: &Uploader,
     target: &GcsObjectTarget,
     reprobe_denied: bool,
-) -> Option<StagingAllowed> {
+) -> Result<Option<StagingAllowed>> {
     let read = uploader
         .transport()
         .gcs(&Auth::from(target.auth()))
         .await
-        .ok()?;
+        .map_err(|e| e.into_report(1))?;
     let bucket = target.identity().bucket.as_str();
     let cell = read.client.staging_policy(bucket);
     let mut cached = cell.lock().await;
@@ -61,13 +61,13 @@ pub(super) async fn eligible(
         && checked_at.elapsed() < STAGING_POLICY_TTL
         && (allowed || !reprobe_denied)
     {
-        return allowed.then_some(StagingAllowed(()));
+        return Ok(allowed.then_some(StagingAllowed(())));
     }
     #[cfg(feature = "gcs-grpc")]
     if let Some(grpc) = &read.grpc {
         let bucket =
             super::GcsBucketTarget::new(target.identity().bucket.clone(), target.auth().clone());
-        let allowed = uploader.gcs_staging_compatible(&bucket).await.ok()?
+        let allowed = uploader.gcs_staging_compatible(&bucket).await?
             && retry(
                 &uploader.config().retry,
                 |_| {},
@@ -80,10 +80,9 @@ pub(super) async fn eligible(
                     grpc.permits(bucket.bucket(), &REQUIRED).await
                 },
             )
-            .await
-            .ok()?;
+            .await?;
         *cached = Some((allowed, Instant::now()));
-        return allowed.then_some(StagingAllowed(()));
+        return Ok(allowed.then_some(StagingAllowed(())));
     }
     let read = &read;
     let get = |path: String| async move {
@@ -115,9 +114,9 @@ pub(super) async fn eligible(
                 .all(|wanted| grants.iter().any(|p| p == wanted))
         }))
     };
-    let allowed = probe.await.ok()?;
+    let allowed = probe.await?;
     *cached = Some((allowed, Instant::now()));
-    allowed.then_some(StagingAllowed(()))
+    Ok(allowed.then_some(StagingAllowed(())))
 }
 
 fn owned(info: &GcsInfo, record: &Record) -> Result<GcsReceipt> {
