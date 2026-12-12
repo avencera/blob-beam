@@ -23,6 +23,7 @@ use eyre::{Result, ensure, eyre};
 use serde_json::{Value, json};
 
 use crate::gcs_grpc::live::cloud;
+use crate::support::gcs_checkpoints;
 
 const MIB: usize = 1 << 20;
 const LARGE: usize = 24 * MIB + 17;
@@ -426,18 +427,9 @@ impl Live {
                 child.wait()?;
                 return Err(eyre!("upload checkpoint timeout"));
             }
-            if fs::read_dir(self.dir.path().join("state"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| {
-                    json_file(&entry.path()).is_some_and(|j| {
-                        j["parts"].as_object().is_some_and(|p| !p.is_empty())
-                            || j["shards"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|s| s["proof"].is_object()))
-                    })
-                })
+            if gcs_checkpoints(&self.dir.path().join("state"))
+                .next()
+                .is_some()
             {
                 break;
             }
@@ -445,6 +437,7 @@ impl Live {
         }
         child.kill()?;
         child.wait()?;
+        assert_eq!(gcs_checkpoints(&self.dir.path().join("state")).count(), 1);
         Ok(args.to_vec())
     }
     async fn writes(&self) -> Result<()> {

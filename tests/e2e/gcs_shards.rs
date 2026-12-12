@@ -399,17 +399,10 @@ async fn publish_settle_conflict_and_policy_fallback() -> Result<()> {
 async fn checkpoint(dir: &Path) {
     timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(files) = fs::read_dir(dir.join("state")) {
-                for entry in files.flatten() {
-                    let Ok(data) = fs::read(entry.path()) else {
-                        continue;
-                    };
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data)
-                        && value["shards"][0]["proof"].is_object()
-                    {
-                        assert!(!String::from_utf8_lossy(&data).contains("session-"));
-                        return;
-                    }
+            for value in support::gcs_checkpoints(&dir.join("state")) {
+                if value["shards"][0]["proof"].is_object() {
+                    assert!(!value.to_string().contains("session-"));
+                    return;
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

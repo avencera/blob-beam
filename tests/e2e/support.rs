@@ -1,5 +1,6 @@
 //! Shared test helpers
 
+use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,29 @@ use blob_beam::retry::RetryPolicy;
 use blob_beam::source::RemoteObject;
 use blob_beam::transport::{Transport, TransportConfig};
 use blob_beam::types::RedactedUrl;
+use serde_json::Value;
+
+/// Saved upload checkpoints with at least one part or shard available for restart
+pub fn gcs_checkpoints(dir: &Path) -> impl Iterator<Item = Value> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            // a complete temporary file can still be waiting for fsync and rename
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("gcs-") || !name.ends_with(".json") {
+                return None;
+            }
+            let j: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+            (j["parts"].as_object().is_some_and(|p| !p.is_empty())
+                || j["shards"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s["proof"].is_object())))
+            .then_some(j)
+        })
+}
 
 pub const CHUNK: u64 = 64 * 1024;
 

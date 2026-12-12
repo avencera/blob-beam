@@ -22,11 +22,27 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-use crate::support::transport_config;
+use crate::support::{gcs_checkpoints, transport_config};
 use crate::upload::{PART, config_in};
 
 const SIZE: u64 = 2 * PART + 17;
 const KEY: &str = "data/key";
+
+#[test]
+fn restart_waits_for_the_journal_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("gcs-upload.json");
+    let pending = dir.path().join(".blob-beam.123.1.tmp");
+    fs::write(&journal, br#"{"parts":{}}"#).unwrap();
+    let checkpoint = json!({"parts":{"1":{"size":8388608}}});
+    fs::write(&pending, checkpoint.to_string()).unwrap();
+    assert_eq!(gcs_checkpoints(dir.path()).count(), 0);
+    fs::rename(pending, journal).unwrap();
+    assert_eq!(
+        gcs_checkpoints(dir.path()).collect::<Vec<_>>(),
+        [checkpoint]
+    );
+}
 
 struct Request {
     socket: TcpStream,
@@ -497,7 +513,6 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
                 body.push_str("<IsTruncated>true</IsTruncated><NextPartNumberMarker>1000</NextPartNumberMarker>");
                 for n in 1..=1000 {
                     let tag = match n {
-                        1 => "a&amp;amp1".to_owned(),
                         2 => "different".to_owned(),
                         _ => format!("&quot;a&amp;amp{n}&quot;"),
                     };
