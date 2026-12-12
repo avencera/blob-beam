@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prost::Message;
+use rand::seq::SliceRandom;
 use tokio::time::Instant;
 use tonic::metadata::MetadataMap;
 
@@ -137,16 +138,17 @@ struct Group {
 }
 
 impl Group {
-    fn update(&mut self, algorithm: Algorithm, now: Instant) -> f64 {
+    fn update(&mut self, algorithm: Algorithm, now: Instant, mut capacity: usize) -> f64 {
         let mut total = 0.;
         let mut count = 0;
         let mut available = false;
         for p in &mut self.peers {
             let load = p.value.load.lock().expect("endpoint");
-            if load.failed_until.is_some_and(|t| t > now) {
+            if capacity == 0 || load.failed_until.is_some_and(|t| t > now) {
                 p.weight = 0.;
                 continue;
             }
+            capacity -= 1;
             available = true;
             p.weight = match (algorithm, load.sample) {
                 (Algorithm::Weighted(ttl), Some((t, w))) if now.duration_since(t) < ttl => {
@@ -210,6 +212,8 @@ impl Picker {
                 });
             }
             if !peers.is_empty() {
+                // sample without replacement once per assignment to spread clients across backends
+                peers.shuffle(&mut rand::rng());
                 let weight = f64::from(weight);
                 priorities.entry(group.priority).or_default().push(Member {
                     value: Group { weight, peers },
@@ -224,8 +228,10 @@ impl Picker {
     pub fn pick(&self, algorithm: Algorithm) -> Option<Peer> {
         let now = Instant::now();
         for groups in self.0.lock().expect("picker").values_mut() {
+            // keep the active set within the connection pool while preserving locality weights
+            let capacity = (super::CHANNELS / groups.len()).max(1);
             for group in groups.iter_mut() {
-                group.weight = group.value.update(algorithm, now);
+                group.weight = group.value.update(algorithm, now, capacity);
             }
             if let Some(group) = choose(groups) {
                 return choose(&mut group.peers).cloned();
@@ -271,6 +277,22 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn large_locality_reuses_a_bounded_working_set_and_replaces_failures() {
+        let ports: Vec<_> = (2..82).collect();
+        let p = Picker::parse(vec![group(0, 1, &ports)], false).unwrap();
+        let mut peers = std::collections::BTreeMap::new();
+        for _ in 0..160 {
+            let peer = p.pick(Algorithm::RoundRobin).unwrap();
+            peers.insert(peer.addr, peer);
+        }
+        assert_eq!(peers.len(), 8);
+        for peer in peers.values() {
+            peer.failed()
+        }
+        assert!(!peers.contains_key(&p.pick(Algorithm::RoundRobin).unwrap().addr));
     }
 
     #[test]

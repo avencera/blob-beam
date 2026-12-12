@@ -51,6 +51,12 @@ It accepts v3 self load reporting configuration without starting a reporting str
 Unsupported policy messages cause a negative acknowledgment. TLS fallback always
 uses `storage.googleapis.com:443`. Only ALTS requests receive lookup header data.
 
+The client caches the VM zone per credential and bucket locations for five
+minutes. After a discovery timeout it skips new attempts for that bucket for
+30 seconds. It selects a random subset of healthy peers per locality to reuse
+connections across requests. A failed peer can be replaced from the rest of
+the assignment.
+
 Run `cargo test --lib gcs::direct` for captured discovery, lookup and local
 TLS and ALTS storage tests. `cargo test --test e2e gcs_direct::` checks public
 route selection. The ignored `gce_data` test requires an isolated GCE run with

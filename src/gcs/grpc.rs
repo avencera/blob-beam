@@ -156,31 +156,31 @@ impl Client {
         method: &str,
         params: &str,
     ) -> Result<pool::Call, AttemptError> {
-        let selected = match &self.direct {
-            Some(router) => {
-                router
+        if let Some(router) = &self.direct {
+            for _ in 0..2 {
+                let Some(selected) = router
                     .select(bucket, method, params, self.pool.strict)
                     .await
+                else {
+                    break;
+                };
+                let call = self.pool.acquire(lane, Some(selected)).await;
+                // the route may have rotated while admission waited for a permit
+                if call
+                    .backend
+                    .as_ref()
+                    .is_some_and(super::direct::Backend::current)
+                {
+                    return Ok(call);
+                }
             }
-            None => None,
-        };
-        let mut call = self.pool.acquire(lane, selected).await;
-        // admission can outlast the TTL of an otherwise valid pick
-        if call.backend.as_ref().is_some_and(|b| !b.current()) {
-            drop(call);
-            if self.pool.strict {
-                return Err(AttemptError::fatal(eyre!(
-                    "Cloud Storage DirectPath expired"
-                )));
-            }
-            call = self.pool.acquire(lane, None).await;
         }
-        if call.backend.is_none() && self.pool.strict {
+        if self.pool.strict {
             return Err(AttemptError::fatal(eyre!(
                 "Cloud Storage DirectPath unavailable"
             )));
         }
-        Ok(call)
+        Ok(self.pool.acquire(lane, None).await)
     }
 
     // readiness failures precede dispatch, so a publication can safely be attempted again
@@ -229,12 +229,14 @@ impl Client {
                 Err(e)
                     if call.backend.is_some()
                         && !self.pool.strict
-                        && (transient(e.code()) || e.code() == Code::Unauthenticated)
-                        && matches!(
-                            method,
-                            "GetObject" | "ListObjects" | "GetBucket" | "QueryWriteStatus"
-                        ) =>
+                        && (e.code() == Code::Unauthenticated
+                            || (transient(e.code())
+                                && matches!(
+                                    method,
+                                    "GetObject" | "ListObjects" | "GetBucket" | "QueryWriteStatus"
+                                ))) =>
                 {
+                    token = self.token().await?;
                     tls_only = true;
                 }
                 Err(e)

@@ -20,7 +20,7 @@ use alts::AltsHandshakeConfig;
 use connector::AltsConnector;
 use futures::future::BoxFuture;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
@@ -91,7 +91,7 @@ impl Control {
 }
 
 struct Live {
-    discovery: ads::Discovery,
+    discovery: OnceLock<ads::Discovery>,
     eligible: DirectPathEligibility,
 }
 
@@ -100,10 +100,18 @@ struct Connection {
     channel: OnceCell<Channel>,
 }
 
+const CHANNELS: usize = 8;
+const BACKOFF: Duration = Duration::from_secs(30);
+
+enum BucketRoute {
+    Location(Arc<OnceCell<String>>),
+    TlsOnly,
+}
+
 pub(crate) struct Router {
     control: Control,
     live: OnceCell<Live>,
-    regions: Mutex<std::collections::HashMap<GcsBucketName, (Instant, Option<String>)>>,
+    regions: Mutex<std::collections::HashMap<GcsBucketName, (Instant, BucketRoute)>>,
     connections: Mutex<std::collections::HashMap<SocketAddr, Arc<Connection>>>,
     max_age: Option<Duration>,
 }
@@ -147,44 +155,57 @@ impl Router {
         }
     }
 
-    async fn local(&self, bucket: &GcsBucketName) -> Option<&Live> {
-        let region = {
-            let mut regions = self.regions.lock().await;
-            let now = Instant::now();
-            regions.retain(|_, (deadline, _)| *deadline > now);
-            if let Some((_, region)) = regions.get(bucket) {
-                region.clone()?
-            } else {
+    async fn location(&self, bucket: &GcsBucketName) -> Option<Arc<OnceCell<String>>> {
+        let mut regions = self.regions.lock().await;
+        let now = Instant::now();
+        regions.retain(|_, (deadline, _)| *deadline > now);
+        let (_, route) = regions.entry(bucket.clone()).or_insert_with(|| {
+            (
+                now + Duration::from_secs(300),
+                BucketRoute::Location(Arc::default()),
+            )
+        });
+        match route {
+            BucketRoute::Location(cell) => Some(cell.clone()),
+            BucketRoute::TlsOnly => None,
+        }
+    }
+
+    async fn local(
+        &self,
+        bucket: &GcsBucketName,
+        location: &OnceCell<String>,
+    ) -> Result<Option<(&Live, &ads::Discovery)>, ()> {
+        let region = location
+            .get_or_try_init(|| async {
                 let region = self.control.region(bucket).await;
                 diagnostic!("location {}", region.is_some());
-                let ttl = if region.is_some() { 300 } else { 30 };
-                regions.insert(
-                    bucket.clone(),
-                    (now + Duration::from_secs(ttl), region.clone()),
-                );
-                region?
-            }
-        };
+                region.ok_or(())
+            })
+            .await?;
         let live = self
             .live
             .get_or_try_init(|| async {
-                let eligible =
-                    DirectPathEligibility::check(Some(self.control.provider.clone()), &region)
-                        .await
-                        .inspect_err(|e| diagnostic!("admission {e:?}"))?;
+                let eligible = DirectPathEligibility::check(Some(self.control.provider.clone()))
+                    .await
+                    .inspect_err(|e| diagnostic!("admission {e:?}"))
+                    .map_err(|_| ())?;
                 diagnostic!("eligible");
-                let mut control = self.control.clone();
-                control.ipv6 = eligible.ipv6;
-                let discovery = ads::Discovery::start(control, eligible.zone.clone());
-                Ok::<_, Ineligible>(Live {
-                    discovery,
+                Ok::<_, ()>(Live {
+                    discovery: OnceLock::new(),
                     eligible,
                 })
             })
-            .await
-            .ok()?;
-        let (local, _) = live.eligible.zone.rsplit_once('-')?;
-        local.eq_ignore_ascii_case(&region).then_some(live)
+            .await?;
+        if !live.eligible.serves(region) {
+            return Ok(None);
+        }
+        let discovery = live.discovery.get_or_init(|| {
+            let mut control = self.control.clone();
+            control.ipv6 = live.eligible.ipv6;
+            ads::Discovery::start(control, live.eligible.zone.clone())
+        });
+        Ok(Some((live, discovery)))
     }
 
     async fn connection(&self, live: &Live, peer: &picker::Peer) -> Option<Channel> {
@@ -193,7 +214,7 @@ impl Router {
             if let Some(age) = self.max_age {
                 slots.retain(|_, s| s.opened.elapsed() < age)
             }
-            if slots.len() >= 8
+            if slots.len() >= CHANNELS
                 && !slots.contains_key(&peer.addr)
                 && let Some(old) = slots
                     .iter()
@@ -233,10 +254,15 @@ impl Router {
         strict: bool,
     ) -> Option<Selected> {
         let wait = Duration::from_secs(if strict { 12 } else { 2 });
-        timeout(wait, async {
-            let live = self.local(bucket).await?;
+        let location = self.location(bucket).await?;
+        let result = timeout(wait, async {
+            let Some((live, discovery)) = self.local(bucket, &location).await? else {
+                return Ok(None);
+            };
             for _ in 0..2 {
-                let pick = live.discovery.pick(method, params).await?;
+                let Some(pick) = discovery.pick(method, params).await else {
+                    return Ok(None);
+                };
                 let Some(channel) = self.connection(live, &pick.peer).await else {
                     pick.peer.failed();
                     continue;
@@ -248,21 +274,28 @@ impl Router {
                 .prepare(pick.header.clone(), self.control.metrics.clone())
                 .await
                 .inspect_err(|_| diagnostic!("bound refused"))
-                .ok()?;
+                .map_err(|_| ())?;
                 if !pick.current() {
                     continue;
                 }
-                return Some(Selected {
+                return Ok(Some(Selected {
                     payload,
                     backend: Backend(pick),
-                });
+                }));
             }
-            None
+            Err::<_, ()>(())
         })
-        .await
-        .inspect_err(|_| diagnostic!("timeout"))
-        .ok()
-        .flatten()
+        .await;
+        if let Ok(Ok(route)) = result {
+            return route;
+        }
+        // remember stalled discovery even when the timeout cancelled a dial or a location request
+        let mut regions = self.regions.lock().await;
+        if let Some((deadline, route @ BucketRoute::Location(_))) = regions.get_mut(bucket) {
+            *deadline = Instant::now() + BACKOFF;
+            *route = BucketRoute::TlsOnly;
+        }
+        None
     }
 }
 
@@ -273,7 +306,6 @@ pub(crate) enum Ineligible {
     Bootstrap,
     Metadata,
     Universe,
-    Locality,
 }
 
 pub(crate) struct DirectPathEligibility {
@@ -283,17 +315,20 @@ pub(crate) struct DirectPathEligibility {
 }
 
 impl DirectPathEligibility {
-    pub(crate) async fn check(
-        provider: Option<DefaultGce>,
-        region: &str,
-    ) -> Result<Self, Ineligible> {
+    fn serves(&self, region: &str) -> bool {
+        self.zone
+            .rsplit_once('-')
+            .is_some_and(|(local, _)| local.eq_ignore_ascii_case(region))
+    }
+
+    pub(crate) async fn check(provider: Option<DefaultGce>) -> Result<Self, Ineligible> {
         if !cfg!(target_os = "linux") {
             return Err(Ineligible::Host);
         }
         let product = tokio::fs::read_to_string("/sys/class/dmi/id/product_name")
             .await
             .map_err(|_| Ineligible::Host)?;
-        Self::admit(provider, region, &product, |key| {
+        Self::admit(provider, &product, |key| {
             std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
         })
         .await
@@ -301,7 +336,6 @@ impl DirectPathEligibility {
 
     async fn admit(
         provider: Option<DefaultGce>,
-        region: &str,
         product: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, Ineligible> {
@@ -332,14 +366,11 @@ impl DirectPathEligibility {
             return Err(Ineligible::Metadata);
         };
         if project.is_empty()
-            || region.is_empty()
             || !name.rsplit_once('-').is_some_and(|(prefix, suffix)| {
-                prefix.eq_ignore_ascii_case(region)
-                    && suffix.len() == 1
-                    && suffix.as_bytes()[0].is_ascii_lowercase()
+                !prefix.is_empty() && suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_lowercase()
             })
         {
-            return Err(Ineligible::Locality);
+            return Err(Ineligible::Metadata);
         }
         Ok(Self {
             zone: name.to_owned(),
@@ -545,14 +576,10 @@ mod tests {
     #[tokio::test]
     async fn missing_universe_and_ipv6_use_gce_defaults() {
         let (provider, _) = instance(true, "Google", true).await;
-        let eligible = DirectPathEligibility::admit(
-            DefaultGce::selected(&provider),
-            "us-central1",
-            "Google",
-            |_| None,
-        )
-        .await
-        .unwrap();
+        let eligible =
+            DirectPathEligibility::admit(DefaultGce::selected(&provider), "Google", |_| None)
+                .await
+                .unwrap();
         assert_eq!(eligible.zone, "us-central1-a");
         assert!(!eligible.ipv6);
     }
@@ -579,7 +606,6 @@ mod tests {
             assert_eq!(
                 DirectPathEligibility::admit(
                     provider.as_ref().and_then(DefaultGce::selected),
-                    "us-central1",
                     "Google",
                     |_| None
                 )
@@ -617,39 +643,27 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                DirectPathEligibility::admit(
-                    DefaultGce::selected(&provider),
-                    "us-central1",
-                    product,
-                    |k| (k == key).then(|| value.to_owned())
-                )
+                DirectPathEligibility::admit(DefaultGce::selected(&provider), product, |k| (k
+                    == key)
+                    .then(|| value.to_owned()))
                 .await
                 .err(),
                 Some(expected)
             );
         }
         assert_eq!(requests.lock().unwrap().as_slice(), [TOKEN]);
-        assert_eq!(
-            DirectPathEligibility::admit(
-                DefaultGce::selected(&provider),
-                "us-central2",
-                "Google",
-                |_| None
-            )
-            .await
-            .err(),
-            Some(Ineligible::Locality)
-        );
+        let admitted =
+            DirectPathEligibility::admit(DefaultGce::selected(&provider), "Google", |_| None)
+                .await
+                .unwrap();
+        assert!(!admitted.serves("us-central2"));
+        assert!(!admitted.serves("US"));
+        assert!(admitted.serves("US-CENTRAL1"));
         let (impostor, _) = identity(true, "other").await;
         assert_eq!(
-            DirectPathEligibility::admit(
-                DefaultGce::selected(&impostor),
-                "us-central1",
-                "Google",
-                |_| None
-            )
-            .await
-            .err(),
+            DirectPathEligibility::admit(DefaultGce::selected(&impostor), "Google", |_| None)
+                .await
+                .err(),
             Some(Ineligible::Metadata)
         );
     }
@@ -675,7 +689,6 @@ mod tests {
                 let (provider, log) = identity(allowed, "Google").await;
                 let eligible = DirectPathEligibility::admit(
                     DefaultGce::selected(&provider),
-                    "US-CENTRAL1",
                     "Google Compute Engine\n",
                     |_| None,
                 )

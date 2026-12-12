@@ -118,6 +118,7 @@ mod flow {
         lookups: AtomicUsize,
         writes: AtomicUsize,
         stale: tokio::sync::Notify,
+        reject_bound: AtomicBool,
         fail_read: AtomicBool,
         lost: AtomicBool,
         miss: AtomicBool,
@@ -261,6 +262,9 @@ mod flow {
         if direct {
             assert_eq!(req.headers()["authorization"], "Bearer bound");
             assert_eq!(req.headers()["x-google-rls-data"], method.as_str());
+            if log.reject_bound.load(Ordering::Relaxed) {
+                return Status::unauthenticated("refused").into_http::<Body>();
+            }
             if method == "ReadObject" && log.fail_read.load(Ordering::Relaxed) {
                 return Status::unavailable("read lost").into_http::<Body>();
             }
@@ -386,14 +390,10 @@ mod flow {
     impl Fixture {
         async fn new(strict: bool) -> Self {
             let (provider, _) = identity(true, "Google").await;
-            let eligible = DirectPathEligibility::admit(
-                DefaultGce::selected(&provider),
-                "us-central1",
-                "Google",
-                |_| None,
-            )
-            .await
-            .unwrap();
+            let eligible =
+                DirectPathEligibility::admit(DefaultGce::selected(&provider), "Google", |_| None)
+                    .await
+                    .unwrap();
             let log = Arc::<Log>::default();
             let (tx, requests) = mpsc::unbounded_channel();
             let (replies, rx) = mpsc::channel(16);
@@ -433,12 +433,13 @@ mod flow {
                 router
                     .live
                     .set(Live {
-                        discovery,
+                        discovery: discovery.into(),
                         eligible
                     })
                     .is_ok()
             );
             let cfg = TransportConfig {
+                connections: 1.try_into().unwrap(),
                 gcs_transport: if strict {
                     GcsTransportMode::GrpcDirectPath
                 } else {
@@ -497,12 +498,16 @@ mod flow {
     }
 
     async fn write(client: Client) -> bool {
+        publish(client, Some(0)).await
+    }
+
+    async fn publish(client: Client, guard: Option<i64>) -> bool {
         let Ok(mut write) = client
             .begin(
                 &"bucket".parse().unwrap(),
                 s::WriteObjectSpec {
                     resource: Some(object()),
-                    if_generation_match: Some(0),
+                    if_generation_match: guard,
                     ..Default::default()
                 },
                 false,
@@ -545,6 +550,73 @@ mod flow {
                 .is_ok()
         );
         buf
+    }
+
+    #[tokio::test]
+    async fn stalled_ads_is_cached_then_retried() {
+        let mut f = Fixture::new(false).await;
+        let bucket = "bucket".parse().unwrap();
+        let router = f.client.direct.as_ref().unwrap();
+        let attempt = || {
+            router.select(
+                &bucket,
+                "ReadObject",
+                "bucket=projects%2F_%2Fbuckets%2Fbucket",
+                false,
+            )
+        };
+        assert!(attempt().await.is_none());
+        assert!(
+            timeout(Duration::from_millis(100), attempt())
+                .await
+                .expect("second discovery stalled")
+                .is_none()
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        f.setup().await;
+        let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
+        assert!(ok);
+        assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_bound_credentials_use_tls_only_when_permitted() {
+        for (strict, guard) in [(false, Some(0)), (true, Some(0)), (false, None)] {
+            let mut f = Fixture::new(strict).await;
+            f.setup().await;
+            f.log.reject_bound.store(true, Ordering::Relaxed);
+            let (ok, ()) = tokio::join!(publish(f.client.clone(), guard), f.resolve());
+            let allowed = !strict && guard.is_some();
+            assert_eq!(ok, allowed);
+            assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 1);
+            assert_eq!(f.metrics.snapshot().grpc_tls.write_rpcs, u64::from(allowed));
+            assert_eq!(f.log.writes.load(Ordering::Relaxed), usize::from(allowed));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_queued_write_reselects_after_eds_change() {
+        let mut f = Fixture::new(true).await;
+        f.setup().await;
+        let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
+        assert!(ok);
+        let slot = f.client.pool.data_permit().await;
+        let pending = write(f.client.clone());
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        let mut update = reply(5);
+        update.nonce = "rotation".into();
+        assert!(f.update(update).await.error_detail.is_none());
+        drop(slot);
+        assert!(pending.await);
+        assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 2);
+        assert_eq!(f.metrics.snapshot().grpc_tls.write_rpcs, 0);
     }
 
     #[tokio::test]

@@ -213,7 +213,7 @@ struct Inner {
     #[cfg(feature = "gcs-grpc")]
     grpc: std::sync::OnceLock<Arc<crate::gcs::grpc::Pool>>,
     #[cfg(feature = "gcs-grpc")]
-    allow_direct: bool,
+    allow_direct: Result<bool, &'static str>,
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
     emulator_writer: Option<GcsCredentialKey>,
@@ -287,24 +287,23 @@ impl Transport {
                 #[cfg(feature = "gcs-grpc")]
                 grpc: Default::default(),
                 #[cfg(feature = "gcs-grpc")]
-                allow_direct: emulator.is_none()
+                allow_direct: if emulator.is_none()
                     && lookup.is_none()
                     && matches!(
                         config.gcs_transport,
                         GcsTransportMode::Auto
                             | GcsTransportMode::Grpc
                             | GcsTransportMode::GrpcDirectPath
-                    )
-                    && match std::env::var_os("GOOGLE_CLOUD_DISABLE_DIRECT_PATH") {
-                        None => true,
-                        Some(value) if value.eq_ignore_ascii_case("false") => true,
-                        Some(value) if value.eq_ignore_ascii_case("true") => false,
-                        _ => {
-                            return Err(eyre!(
-                                "GOOGLE_CLOUD_DISABLE_DIRECT_PATH must be true or false"
-                            ));
-                        }
-                    },
+                    ) {
+                    match std::env::var_os("GOOGLE_CLOUD_DISABLE_DIRECT_PATH") {
+                        None => Ok(true),
+                        Some(value) if value.eq_ignore_ascii_case("false") => Ok(true),
+                        Some(value) if value.eq_ignore_ascii_case("true") => Ok(false),
+                        _ => Err("GOOGLE_CLOUD_DISABLE_DIRECT_PATH must be true or false"),
+                    }
+                } else {
+                    Ok(false)
+                },
                 gcs: Mutex::default(),
                 emulator,
                 emulator_writer: None,
@@ -358,8 +357,11 @@ impl Transport {
         #[cfg(feature = "gcs-grpc")]
         let direct = provider
             .as_ref()
-            .filter(|_| self.inner.allow_direct)
             .and_then(crate::gcs_auth::alts::DefaultGce::selected)
+            .map(|p| self.inner.allow_direct.map(|enabled| enabled.then_some(p)))
+            .transpose()
+            .map_err(|message| AttemptError::fatal(eyre!(message)))?
+            .flatten()
             .map(|p| {
                 client
                     .direct
@@ -1003,6 +1005,28 @@ impl WriteResponse {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gcs-grpc")]
+    #[test]
+    fn directpath_setting_does_not_block_unrelated_transports() {
+        const CHILD: &str = "BB_TEST_DIRECT_SETTING";
+        if std::env::var_os(CHILD).is_some() {
+            let transport = Transport::new(TransportConfig::default()).unwrap();
+            assert_eq!(transport.gcs_routes(), Default::default());
+            return;
+        }
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "yes")
+            .env("GOOGLE_CLOUD_DISABLE_DIRECT_PATH", "invalid")
+            .args([
+                "--exact",
+                "transport::tests::directpath_setting_does_not_block_unrelated_transports",
+            ])
+            .output()
+            .unwrap();
+        assert!(outcome.status.success());
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"));
+    }
+
     #[tokio::test]
     async fn gcs_metadata_can_retry_unsigned_after_account_removal() {
         use crate::client::AttemptAuth;

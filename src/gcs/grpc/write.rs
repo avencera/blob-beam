@@ -297,7 +297,7 @@ impl Write {
         stop: Option<&FailureSignal>,
         retries: &mut u32,
     ) -> Result<Option<Progress>, Error> {
-        let client = self.client.clone();
+        let mut client = self.client.clone();
         let mut token = client.token().await.map_err(before_send)?;
         let mut refreshed = false;
         let mut redirects = 0;
@@ -412,11 +412,21 @@ impl Write {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
                 Err(RpcError::Status(s))
-                    if call.backend.is_none()
-                        && s.code() == Code::Unauthenticated
-                        && !refreshed =>
+                    if s.code() == Code::Unauthenticated
+                        && !refreshed
+                        && (call.backend.is_none()
+                            || (!client.pool.strict
+                                && (self.resumable() || (self.guarded && last.is_none())))) =>
                 {
-                    let replacement = client.refresh(token.as_ref()).await;
+                    let replacement = if call.backend.is_some() {
+                        // retain the generation guard or reconcile the session before changing routes
+                        self.client.direct = None;
+                        client.direct = None;
+                        self.routing = None;
+                        client.token().await
+                    } else {
+                        client.refresh(token.as_ref()).await
+                    };
                     if self.resumable() {
                         token = replacement?;
                         refreshed = true;
