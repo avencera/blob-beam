@@ -615,6 +615,7 @@ impl Stream {
 pub(super) struct Discovery {
     snapshot: watch::Receiver<Snapshot>,
     targets: mpsc::Sender<ClusterName>,
+    channels: usize,
 }
 
 pub(super) struct Pick {
@@ -664,6 +665,7 @@ impl Discovery {
         };
         let (tx, snapshot) = watch::channel(Snapshot::default());
         let (targets, rx) = mpsc::channel(64);
+        let channels = control.channels;
         tokio::spawn(
             Stream {
                 control,
@@ -676,7 +678,11 @@ impl Discovery {
             }
             .run(),
         );
-        Self { snapshot, targets }
+        Self {
+            snapshot,
+            targets,
+            channels,
+        }
     }
 
     pub async fn pick(&self, method: &str, params: &str) -> Option<Pick> {
@@ -730,7 +736,7 @@ impl Discovery {
                     }) = s.get(&cluster.0)
                         && let Some(Resource::Endpoints(picker)) = s.get(assignment)
                     {
-                        if let Some(peer) = picker.pick(*algorithm) {
+                        if let Some(peer) = picker.pick(*algorithm, self.channels) {
                             return Some(Pick {
                                 peer,
                                 header: answer.header,

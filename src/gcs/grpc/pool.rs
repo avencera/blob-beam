@@ -13,10 +13,16 @@ use crate::TransportConfig;
 use crate::gcs::direct::{Backend, Payload, Selected};
 use crate::gcs::{GcsRoute, GcsTransportMode, Metrics};
 
-pub(super) const PAYLOAD: usize = 2 << 20;
+pub(crate) const PAYLOAD: usize = 2 << 20;
 const ENVELOPE: usize = PAYLOAD + (128 << 10);
-const STREAMS: usize = 4;
-const CHANNELS: usize = 8;
+pub(crate) const STREAMS: usize = 8;
+pub(crate) const MAX_CHANNELS: usize = 32;
+pub(crate) const STREAM_WINDOW: u32 = 16 << 20;
+pub(crate) const CONN_WINDOW: u32 = 64 << 20;
+
+fn control_permits(channels: usize) -> usize {
+    (channels * 2).clamp(4, 32)
+}
 
 struct Slot {
     channel: Channel,
@@ -36,6 +42,7 @@ pub(crate) struct Pool {
     pub(super) metrics: Metrics,
     pub(super) strict: bool,
     endpoint: Endpoint,
+    control_endpoint: Endpoint,
     max_age: Option<Duration>,
     data: Vec<Mutex<Slot>>,
     next: AtomicUsize,
@@ -52,6 +59,10 @@ pub(super) enum Lane {
 }
 
 impl Pool {
+    pub(crate) fn channel_count(config: &TransportConfig) -> usize {
+        config.connections.get().min(MAX_CHANNELS)
+    }
+
     pub(crate) async fn data_permit(&self) -> OwnedSemaphorePermit {
         self.bytes
             .clone()
@@ -82,22 +93,25 @@ impl Pool {
         endpoint: Endpoint,
     ) -> Self {
         let timeout = config.stall_timeout;
-        let endpoint = endpoint
+        let count = Self::channel_count(config);
+        let streams = config.connections.get().min(count * STREAMS);
+        let control_cap = control_permits(count);
+        let base = endpoint
             .connect_timeout(timeout)
             .tcp_nodelay(true)
             .http2_adaptive_window(false)
-            .initial_stream_window_size(16 << 20)
-            .initial_connection_window_size(64 << 20)
-            .buffer_size(STREAMS);
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONN_WINDOW);
+        let endpoint = base.clone().buffer_size(STREAMS);
+        let control_endpoint = base.buffer_size(control_cap);
 
-        let count = config.connections.get().min(CHANNELS);
-        let streams = config.connections.get().min(count * STREAMS);
         let data = (0..count)
             .map(|_| Mutex::new(Slot::new(&endpoint)))
             .collect();
-        let control = Mutex::new(Slot::new(&endpoint));
+        let control = Mutex::new(Slot::new(&control_endpoint));
         Self {
             endpoint,
+            control_endpoint,
             metrics,
             strict: config.gcs_transport == GcsTransportMode::GrpcDirectPath,
             max_age: config.max_connection_age,
@@ -106,18 +120,18 @@ impl Pool {
             // reserve decoder and one replay/reorder buffer together, across all principals
             bytes: Arc::new(Semaphore::new(streams * (ENVELOPE + PAYLOAD))),
             control,
-            controls: Arc::new(Semaphore::new(STREAMS)),
+            controls: Arc::new(Semaphore::new(control_cap)),
             timeout,
         }
     }
 
-    fn checkout(&self, slot: &Mutex<Slot>) -> Channel {
+    fn checkout(&self, slot: &Mutex<Slot>, endpoint: &Endpoint) -> Channel {
         let mut guard = slot.lock().expect("gRPC channel slot");
         // replace expired channels for new RPCs while in-flight streams finish on their clones
         if let Some(max_age) = self.max_age
             && guard.created.elapsed() >= max_age
         {
-            *guard = Slot::new(&self.endpoint);
+            *guard = Slot::new(endpoint);
         }
         guard.channel.clone()
     }
@@ -135,13 +149,14 @@ impl Pool {
         let (payload, backend) = if let Some(selected) = selected {
             (selected.payload, Some(selected.backend))
         } else {
-            let slot = match lane {
-                Lane::Data => {
-                    &self.data[self.next.fetch_add(1, Ordering::Relaxed) % self.data.len()]
-                }
-                Lane::Control => &self.control,
+            let (slot, endpoint) = match lane {
+                Lane::Data => (
+                    &self.data[self.next.fetch_add(1, Ordering::Relaxed) % self.data.len()],
+                    &self.endpoint,
+                ),
+                Lane::Control => (&self.control, &self.control_endpoint),
             };
-            (Payload::tls(self.checkout(slot)), None)
+            (Payload::tls(self.checkout(slot, endpoint)), None)
         };
         let grpc = Grpc::new(payload)
             .max_decoding_message_size(ENVELOPE)
@@ -261,7 +276,10 @@ mod tests {
             );
             socket.write_all(reply.as_bytes()).await?;
             let (_refresh, _) = identity.accept().await?;
-            assert_eq!(pool.controls.available_permits(), super::STREAMS);
+            assert_eq!(
+                pool.controls.available_permits(),
+                super::control_permits(Pool::channel_count(&TransportConfig::default()))
+            );
             Ok::<_, eyre::Report>(())
         };
         tokio::select! {
@@ -318,5 +336,38 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 2);
         server.abort();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_scales_channels_streams_and_control_with_connections() {
+        let one = Pool::with_metrics(
+            Default::default(),
+            &TransportConfig {
+                connections: 1.try_into().unwrap(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(one.data.len(), 1);
+        assert_eq!(one.controls.available_permits(), 4);
+        assert_eq!(
+            one.bytes.available_permits(),
+            super::ENVELOPE + super::PAYLOAD
+        );
+
+        let wide = Pool::with_metrics(
+            Default::default(),
+            &TransportConfig {
+                connections: 192.try_into().unwrap(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(wide.data.len(), super::MAX_CHANNELS);
+        assert_eq!(wide.controls.available_permits(), 32);
+        assert_eq!(
+            wide.bytes.available_permits(),
+            192 * (super::ENVELOPE + super::PAYLOAD)
+        );
     }
 }

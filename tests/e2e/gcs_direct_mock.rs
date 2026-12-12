@@ -431,6 +431,7 @@ mod flow {
                 provider: DefaultGce::selected(&provider).unwrap(),
                 metrics: metrics.clone(),
                 ipv6: false,
+                channels: 8,
             };
             let router = Router {
                 control: control.clone(),

@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use ring::{
     aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hmac,
@@ -18,6 +18,7 @@ const TAG: usize = 16;
 const OVERHEAD: usize = HEADER + TAG;
 const MAX_SEND: usize = 65536;
 const MAX_LEN: usize = 1 << 20;
+const READ_CHUNK: usize = 128 << 10;
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -209,16 +210,24 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
                 if !open.verified.is_empty() {
                     let count = dst.remaining().min(open.verified.len());
                     dst.put_slice(&open.verified.split_to(count));
+                    if open.verified.is_empty() {
+                        // drop the slice reference so `incoming` can reclaim its allocation
+                        open.verified = BytesMut::new();
+                    }
                     return Poll::Ready(Ok(()));
                 }
                 if open.open_record()? {
                     // an authenticated empty record is not EOF
                     continue;
                 }
-                let mut block = [0; 16384];
-                let mut buf = ReadBuf::new(&mut block);
+                let read_cap = READ_CHUNK.min((MAX_LEN + 4).saturating_sub(open.incoming.len()));
+                open.incoming.reserve(read_cap);
+                let spare = open.incoming.spare_capacity_mut();
+                let limit = spare.len().min(read_cap);
+                let mut buf = ReadBuf::uninit(&mut spare[..limit]);
                 ready!(Pin::new(&mut open.io).poll_read(cx, &mut buf))?;
-                if buf.filled().is_empty() {
+                let filled = buf.filled().len();
+                if filled == 0 {
                     return Poll::Ready(if open.incoming.is_empty() {
                         open.recv = None;
                         Ok(())
@@ -226,7 +235,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
                         Err(ErrorKind::UnexpectedEof.into())
                     });
                 }
-                open.incoming.extend_from_slice(buf.filled());
+                // SAFETY: `poll_read` initialized the first `filled` bytes of `spare[..limit]`
+                unsafe {
+                    open.incoming.advance_mut(filled);
+                }
             }
         })
     }
@@ -520,5 +532,22 @@ mod tests {
                 limit - OVERHEAD
             );
         }
+    }
+
+    #[tokio::test]
+    async fn large_stream_round_trips_directly_through_incoming_spare_capacity() {
+        let payload: Vec<u8> = (0..(256 << 10) + 17).map(|i| (i % 251) as u8).collect();
+        let (io, peer) = duplex(192 << 10);
+        let mut client = AltsStream::client(io, &KEY, 0, &[]).unwrap();
+        let mut remote = server(peer, &KEY);
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            remote.write_all(&expected).await.unwrap();
+            remote.shutdown().await.unwrap();
+        });
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(received, payload);
     }
 }

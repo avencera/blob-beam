@@ -368,6 +368,7 @@ impl Transport {
                             p,
                             self.client().routes.clone(),
                             self.config().max_connection_age,
+                            crate::gcs::grpc::Pool::channel_count(self.config()),
                         ))
                     })
                     .clone()

@@ -57,6 +57,7 @@ struct Control {
     provider: DefaultGce,
     metrics: Metrics,
     ipv6: bool,
+    channels: usize,
 }
 
 impl Control {
@@ -119,7 +120,6 @@ struct Connection {
     channel: OnceCell<Channel>,
 }
 
-const CHANNELS: usize = 8;
 const BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -191,12 +191,18 @@ impl Backend {
 }
 
 impl Router {
-    pub(crate) fn new(provider: DefaultGce, metrics: Metrics, max_age: Option<Duration>) -> Self {
+    pub(crate) fn new(
+        provider: DefaultGce,
+        metrics: Metrics,
+        max_age: Option<Duration>,
+        channels: usize,
+    ) -> Self {
         Self {
             control: Control {
                 provider,
                 metrics,
                 ipv6: false,
+                channels: channels.max(1),
                 ads: tls("https://directpath-pa.googleapis.com:443"),
                 rls: tls("https://storage.googleapis.com:443"),
             },
@@ -261,7 +267,7 @@ impl Router {
             if let Some(age) = self.max_age {
                 slots.retain(|_, s| s.opened.elapsed() < age)
             }
-            if slots.len() >= CHANNELS
+            if slots.len() >= self.control.channels
                 && !slots.contains_key(&peer.addr)
                 && let Some(old) = slots
                     .iter()
