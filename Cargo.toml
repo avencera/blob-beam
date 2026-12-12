@@ -1,9 +1,9 @@
 [package]
 name = "blob-beam"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["Praveen Perera"]
-description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 uploads"
+description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 and GCS uploads"
 license = "Apache-2.0"
 repository = "https://github.com/avencera/blob-beam"
 readme = "README.md"
