@@ -877,3 +877,39 @@ async fn exact_chunk_size_caps_the_lookahead_window() {
     assert_eq!(writer.layout().part_size(), CHUNK as u64);
     writer.abort().await.unwrap();
 }
+
+#[tokio::test]
+async fn growing_conflict_reports_only_a_declared_final_size() {
+    let mock = Mock::new(CHUNK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input");
+    let size = CHUNK as u64 + 1;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    for (progress, expected) in [
+        (GrowingLen::Committed(size), 0),
+        (GrowingLen::Final(size), size),
+    ] {
+        let (_tx, rx) = tokio::sync::watch::channel(progress);
+        let prepared = mock
+            .uploader
+            .prepare_growing(GrowingJob {
+                source: GrowingFile::open(&path, rx).unwrap(),
+                expected_len: size,
+                target: mock.target(
+                    "dir/key",
+                    GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+                ),
+                metadata: ObjectMetadata::new(),
+                digest: StreamDigest::Report,
+            })
+            .unwrap();
+        let (report, ()) = tokio::join!(mock.uploader.upload_growing(&prepared), async {
+            mock.next("POST").await.respond(412, "", "").await;
+        });
+        let report = report.unwrap();
+        assert_eq!(report.outcome, UploadOutcome::Conflict);
+        assert_eq!(report.size, expected);
+        assert_eq!(report.confirmed_bytes, 0);
+        assert_eq!(report.blake3, None);
+    }
+}

@@ -497,6 +497,9 @@ pub(in crate::upload) async fn growing(
     lane: Option<Arc<LargeLane>>,
     signal: Arc<FailureSignal>,
 ) -> Result<SessionRun> {
+    if signal.is_stopped() {
+        return Ok(SessionRun::Interrupted);
+    }
     let PreparedKind::Gcs(plan) = init.prepared.kind else {
         unreachable!()
     };
@@ -511,9 +514,13 @@ pub(in crate::upload) async fn growing(
             let first = stream.hashes.len;
             while growth.final_len().is_none() && growth.committed() - first <= layout.part_size() {
                 tokio::select! {
+                    biased;
                     () = signal.wait_stopped() => return Ok(stream.interrupt().await),
                     result = growth.changed() => result?,
                 }
+            }
+            if signal.is_stopped() {
+                return Ok(stream.interrupt().await);
             }
             let len = (growth.committed() - first).min(layout.part_size());
             let last = growth.final_len() == Some(first + len);
@@ -544,7 +551,7 @@ pub(in crate::upload) async fn growing(
                 let report = stream.publish.report(
                     outcome,
                     stream.method(),
-                    first + len,
+                    growth.final_len().unwrap_or(0),
                     stream.hashes.digest(),
                     Origin::Growing(&origin),
                 )?;
@@ -586,6 +593,9 @@ pub(in crate::upload) async fn file(
     lane: Option<Arc<LargeLane>>,
     signal: Arc<FailureSignal>,
 ) -> Result<SessionRun> {
+    if signal.is_stopped() {
+        return Ok(SessionRun::Interrupted);
+    }
     let PreparedKind::Gcs(plan) = init.prepared.kind else {
         unreachable!()
     };
@@ -603,8 +613,11 @@ pub(in crate::upload) async fn file(
     let result = async {
         let mut buffered = None;
         if stream.publish.plan.policy == GcsWritePolicy::SkipIfChecksumMatches
-            && let ObjectReply::Found(info) =
-                super::head(&stream.publish.uploader, &stream.publish.plan.target, None).await?
+            && let ObjectReply::Found(info) = tokio::select! {
+                biased;
+                () = signal.wait_stopped() => return Ok(None),
+                reply = super::head(&stream.publish.uploader, &stream.publish.plan.target, None) => reply?,
+            }
             && let Some(receipt) = info.candidate(len, &stream.publish.metadata)
         {
             let prior = init.hashed_ahead.filter(|_| init.whole_tree.is_none());
@@ -635,6 +648,9 @@ pub(in crate::upload) async fn file(
                 }
                 stream.hashes.crc
             };
+            if signal.is_stopped() {
+                return Ok(None);
+            }
             source.check_unchanged()?;
             if receipt.crc32c() == crc {
                 return Ok(Some(UploadOutcome::GcsSkipped { receipt }));
@@ -732,8 +748,11 @@ mod tests {
         let init = SessionInit {
             uploader: uploader.clone(),
             prepared: uploader.prepare(UploadJob {
-                source: UploadSource::open(&path)?,
-                target: target.clone(),
+                source: UploadSource::deferred(&path)?,
+                target: UploadTarget::gcs(
+                    bucket.object("key".parse()?),
+                    GcsWritePolicy::SkipIfChecksumMatches,
+                ),
                 metadata: ObjectMetadata::new(),
                 digest: ContentDigest::None,
             })?,
@@ -743,7 +762,7 @@ mod tests {
             activity: None,
             hash_alloc: None,
         };
-        let (_tx, rx) = tokio::sync::watch::channel(GrowingLen::Committed(0));
+        let (_tx, rx) = tokio::sync::watch::channel(GrowingLen::Final(3));
         let growing_init = GrowingInit {
             prepared: uploader.prepare_growing(GrowingJob {
                 source: GrowingFile::open(&path, rx)?,
@@ -755,10 +774,69 @@ mod tests {
             uploader,
             activity: None,
         };
+        std::fs::remove_file(&path)?;
         let closed = file(init, None, signal.clone()).await;
         let open = growing(growing_init, None, signal).await;
-        assert!(matches!(closed?, SessionRun::Interrupted));
-        assert!(matches!(open?, SessionRun::Interrupted));
+        assert!(
+            matches!(closed, Ok(SessionRun::Interrupted))
+                && matches!(open, Ok(SessionRun::Interrupted)),
+            "closed error {:?}, growing error {:?}",
+            closed.err(),
+            open.err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_a_checksum_skip_cancels_the_metadata_read() -> Result<()> {
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+        use crate::transport::{Transport, TransportConfig};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        std::fs::write(&path, b"abc")?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+        let transport = Transport::with_gcs_write_emulator(
+            TransportConfig::default(),
+            server.local_addr()?,
+            &provider,
+        )?;
+        let uploader = Uploader::with_transport(
+            transport,
+            UploadConfig::new(StateDir::new(dir.path())?),
+            upload::silent(),
+        );
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::Bearer(BearerAuth::Provider(provider)),
+        );
+        let init = SessionInit {
+            prepared: uploader.prepare(UploadJob {
+                source: UploadSource::open(&path)?,
+                target: UploadTarget::gcs(
+                    bucket.object("key".parse()?),
+                    GcsWritePolicy::SkipIfChecksumMatches,
+                ),
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            })?,
+            uploader,
+            metadata: ObjectMetadata::new(),
+            hashed_ahead: None,
+            whole_tree: None,
+            activity: None,
+            hash_alloc: None,
+        };
+        let signal = Arc::new(FailureSignal::new());
+        let task = tokio::spawn(file(init, None, signal.clone()));
+        let (_socket, _) = timeout(Duration::from_secs(5), server.accept()).await??;
+        signal.stop_only();
+        let run = timeout(Duration::from_secs(1), task).await???;
+        assert!(matches!(run, SessionRun::Interrupted));
         Ok(())
     }
 
