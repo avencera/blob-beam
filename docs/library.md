@@ -6,7 +6,7 @@ Examples for the `blob_beam` crate. Full API docs are on [docs.rs](https://docs.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.5", default-features = false }
+blob-beam = { version = "0.6", default-features = false }
 ```
 
 This configuration omits the CLI and gRPC dependencies. Add `features = ["gcs-grpc"]`

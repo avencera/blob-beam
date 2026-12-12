@@ -110,7 +110,7 @@ For an HTTP-only CLI, install with `--no-default-features --features cli`.
 
 ```toml
 [dependencies]
-blob-beam = { version = "0.5", default-features = false }   # HTTP library without CLI or gRPC
+blob-beam = { version = "0.6", default-features = false }   # HTTP library without CLI or gRPC
 ```
 
 ```rust

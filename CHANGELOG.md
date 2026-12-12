@@ -38,10 +38,10 @@ All notable changes to blob-beam are listed here. The format follows
 - Breaking: `UploadJob`, `WriterJob`, and `GrowingJob` now take `target: UploadTarget`
   (`UploadTarget::s3(target, overwrite)` or `UploadTarget::gcs(target, policy)`) instead of
   separate S3 target and overwrite fields.
-- Breaking: `Uploader::head` takes `ObjectTarget` and returns `ObjectInfo` (`ObjectInfo::S3` or
-  `ObjectInfo::Gcs`); `Uploader::delete_object` takes `impl Into<DeleteTarget>` (existing
-  `&S3ObjectTarget` callers continue to convert). `Uploader::list_objects` is now generic over
-  `B: ListBucket` and returns `Vec<B::Entry>`.
+- Breaking: `Uploader::head` takes `ObjectTarget` and returns `ObjectReply<ObjectInfo>`
+  (`ObjectInfo::S3` or `ObjectInfo::Gcs`); `Uploader::delete_object` takes
+  `impl Into<DeleteTarget>` (existing `&S3ObjectTarget` callers continue to convert).
+  `Uploader::list_objects` is now generic over `B: ListBucket` and returns `Vec<B::Entry>`.
 - Breaking: `UploadOutcome` adds `GcsUploaded { receipt, confirmed_by }` and
   `GcsSkipped { receipt }`; `UploadMethod` adds `Resumable`, `Sharded`, and `Composed`.
 - Breaking: `UploadConfig` adds `gcs_shard_size` and `gcs_sidecars` (use
