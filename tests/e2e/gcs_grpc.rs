@@ -13,13 +13,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use blob_beam::checksum::Crc32c;
-use blob_beam::gcs::{GcsBucketTarget, GcsTransportMode, Generation};
+use blob_beam::gcs::{GcsBucketTarget, GcsSelection, GcsTransportMode, Generation};
 use blob_beam::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider, MetadataServer};
 use blob_beam::upload::{
     self, DeleteTarget, GcsWritePolicy, ObjectMetadata, StreamDigest, StreamPartSize,
     UploadOutcome, UploadTarget, Uploader, WritePrecondition, WriterJob,
 };
-use blob_beam::{Fetcher, Transport};
+use blob_beam::{Fetcher, SourceResolver, Transport};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
@@ -43,7 +43,7 @@ use storage::{
 };
 
 type Replies<T> = Vec<Result<T, Status>>;
-struct Method<F, R>(Option<F>, PhantomData<R>);
+struct Method<F, R>(Option<F>, PhantomData<R>, bool);
 
 impl<M, R, F> StreamingService<M> for Method<F, R>
 where
@@ -56,10 +56,14 @@ where
     type Future = BoxFuture<'static, Result<Response<Self::ResponseStream>, Status>>;
     fn call(&mut self, request: Request<Streaming<M>>) -> Self::Future {
         let serve = self.0.take().unwrap();
+        let paced = self.2;
         Box::pin(async move {
             let mut input = request.into_inner();
             let mut messages = Vec::new();
             while let Some(item) = input.message().await? {
+                if paced && messages.len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                }
                 messages.push(item);
             }
             Ok(Response::new(tokio_stream::iter(serve(messages))))
@@ -71,8 +75,9 @@ async fn rpc<M: Message + Default + 'static, R: Message + 'static>(
     req: http::Request<Incoming>,
     f: impl FnOnce(Vec<M>) -> Replies<R> + Send + 'static,
 ) -> http::Response<tonic::body::Body> {
+    let paced = req.extensions().get::<Paced>().is_some();
     Grpc::new(ProstCodec::<R, M>::default())
-        .streaming(Method(Some(f), PhantomData), req)
+        .streaming(Method(Some(f), PhantomData, paced), req)
         .await
 }
 
@@ -128,8 +133,11 @@ fn offset(n: i64) -> WriteResponse {
     }
 }
 
+#[derive(Clone)]
+struct Paced;
+
 async fn serve(
-    req: http::Request<Incoming>,
+    mut req: http::Request<Incoming>,
     state: Arc<Mutex<State>>,
 ) -> Result<http::Response<tonic::body::Body>, Infallible> {
     let method = req
@@ -161,6 +169,15 @@ async fn serve(
                 let r = &v[0];
                 assert_eq!(r.bucket, BUCKET);
                 let mut obj = object(&r.object);
+                match r.object.as_str() {
+                    "empty" => {
+                        obj.size = 0;
+                        obj.checksums = Some(checksums(&[]));
+                    }
+                    "pinned" => assert_eq!((r.generation, r.if_generation_match), (17, None)),
+                    "source" => assert_eq!((r.generation, r.if_generation_match), (0, Some(17))),
+                    _ => {}
+                }
                 if r.object == "whole-crc" {
                     obj.checksums = Some(checksums(b"bad"));
                 }
@@ -171,8 +188,21 @@ async fn serve(
         "ReadObject" => {
             rpc(req, move |v: Vec<ReadObjectRequest>| {
                 let r = &v[0];
-                assert_eq!(r.if_generation_match, Some(17));
+                if r.object == "pinned" {
+                    assert_eq!((r.generation, r.if_generation_match), (17, None));
+                } else {
+                    assert_eq!((r.generation, r.if_generation_match), (0, Some(17)));
+                }
+                if r.object == "refresh-read" && state.lock().unwrap().calls.len() == 2 {
+                    return vec![Err(Status::unauthenticated("SECRET"))];
+                }
                 let start = r.read_offset;
+                if start > 0 && r.object == "denied" {
+                    return vec![Err(Status::permission_denied("SECRET"))];
+                }
+                if start > 0 && r.object == "stale" {
+                    return vec![Err(Status::failed_precondition("changed"))];
+                }
                 let end = start + r.read_limit;
                 let mut metadata = object(&r.object);
                 if r.object == "generation" {
@@ -208,6 +238,27 @@ async fn serve(
                 let spec = r.read_object_spec.unwrap();
                 assert_eq!(spec.if_generation_match, Some(17));
                 let key = spec.object.as_str();
+                if key == "refresh-read" && state.lock().unwrap().calls.len() == 2 {
+                    return vec![Err(Status::unauthenticated("SECRET"))];
+                }
+                if key == "mixed" {
+                    let read_range_errors = [Code::Unavailable, Code::OutOfRange]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| status::ReadRangeError {
+                            read_id: i as i64 + 1,
+                            status: Some(status::Status {
+                                code: c as i32,
+                                details: vec![],
+                            }),
+                        })
+                        .collect();
+                    return vec![Err(rich(
+                        Code::InvalidArgument,
+                        "google.storage.v2.BidiReadObjectError",
+                        status::BidiReadObjectError { read_range_errors },
+                    ))];
+                }
                 if key == "error-id" {
                     return vec![Err(rich(
                         Code::InvalidArgument,
@@ -275,14 +326,16 @@ async fn serve(
             .await
         }
         "GetBucket" => {
-            rpc(req, |v: Vec<GetBucketRequest>| {
+            rpc(req, move |v: Vec<GetBucketRequest>| {
+                let enabled = state.lock().unwrap().calls.len() > 1;
+                let retention = Bucket::decode(&[0x8a, 2, 2, 8, u8::from(enabled)][..]).unwrap();
                 vec![Ok(Bucket {
                     name: v[0].name.clone(),
                     storage_class: "STANDARD".into(),
                     soft_delete_policy: Some(SoftDeletePolicy {
                         retention_duration: Some(Default::default()),
                     }),
-                    ..Default::default()
+                    ..retention
                 })]
             })
             .await
@@ -327,7 +380,10 @@ async fn serve(
         }
         "DeleteObject" => {
             rpc(req, |v: Vec<DeleteObjectRequest>| {
-                assert_eq!((v[0].generation, v[0].if_generation_match), (18, Some(18)));
+                assert_eq!(v[0].generation, 18);
+                if v[0].if_generation_match.is_some() {
+                    return vec![Err(Status::failed_precondition("newer live generation"))];
+                }
                 vec![Ok(())]
             })
             .await
@@ -346,7 +402,19 @@ async fn serve(
             rpc(req, move |v: Vec<UploadId>| {
                 assert!(v[0].upload_id == "SECRET");
                 let s = state.lock().unwrap();
-                let n = if s.spec.as_ref().unwrap().resource.as_ref().unwrap().name == "regress" {
+                let name = s
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .resource
+                    .as_ref()
+                    .unwrap()
+                    .name
+                    .as_str();
+                if name == "gone" {
+                    return vec![Err(Status::not_found("expired"))];
+                }
+                let n = if matches!(name, "regress" | "final-regress") {
                     0
                 } else {
                     s.persisted.len() as i64
@@ -363,6 +431,21 @@ async fn serve(
             .await
         }
         "BidiWriteObject" => {
+            let stall = {
+                let s = state.lock().unwrap();
+                let key = s
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.resource.as_ref())
+                    .map(|o| o.name.as_str());
+                if key == Some("paced") {
+                    req.extensions_mut().insert(Paced);
+                }
+                key == Some("stall") && !s.calls.iter().any(|c| c == "QueryWriteStatus")
+            };
+            if stall {
+                std::future::pending::<()>().await;
+            }
             rpc(req, move |v: Vec<BidiWriteObjectRequest>| {
                 let mut s = state.lock().unwrap();
                 match v[0].first_message.as_ref().unwrap() {
@@ -372,6 +455,17 @@ async fn serve(
                 let spec = s.spec.clone().unwrap();
                 let mut obj = spec.resource.unwrap();
                 match obj.name.as_str() {
+                    "retry-conflict" if !s.calls.iter().any(|c| c == "QueryWriteStatus") => {
+                        return vec![Err(Status::unavailable("reset"))];
+                    }
+                    "retry-conflict" => {
+                        return vec![Err(Status::failed_precondition(
+                            "At least one of the pre-conditions you specified did not hold.",
+                        ))];
+                    }
+                    "checkpoint-redirect" if !s.offsets.is_empty() => {
+                        assert!(route.ends_with("&routing_token=SECRET%2B%2F"))
+                    }
                     "refresh" if s.auth.len() == 1 => {
                         return vec![Err(Status::unauthenticated("SECRET"))];
                     }
@@ -390,6 +484,17 @@ async fn serve(
                         ))];
                     }
                     "unrelated" => return vec![Err(Status::failed_precondition("SECRET"))],
+                    "appendable" => {
+                        return vec![Err(rich(
+                            Code::Aborted,
+                            "google.storage.v2.BidiWriteObjectRedirectedError",
+                            status::BidiWriteObjectRedirectedError {
+                                routing_token: Some("SECRET".into()),
+                                generation: Some(17),
+                                ..Default::default()
+                            },
+                        ))];
+                    }
                     "redirect" if !route.contains("routing_token") => {
                         return vec![Err(rich(
                             Code::Aborted,
@@ -411,6 +516,22 @@ async fn serve(
                     assert!(chunk.content.len() <= 2 << 20);
                     assert_eq!(chunk.crc32c, checksums(&chunk.content).crc32c);
                     s.persisted.extend_from_slice(&chunk.content);
+                    if obj.name == "checkpoint-redirect" && s.offsets.len() == 1 {
+                        return vec![
+                            Ok(offset(s.persisted.len() as i64)),
+                            Err(rich(
+                                Code::Aborted,
+                                "google.storage.v2.BidiWriteObjectRedirectedError",
+                                status::BidiWriteObjectRedirectedError {
+                                    routing_token: Some("SECRET+/".into()),
+                                    ..Default::default()
+                                },
+                            )),
+                        ];
+                    }
+                    if msg.finish_write && matches!(obj.name.as_str(), "final-regress" | "gone") {
+                        return vec![Err(Status::unavailable("reset"))];
+                    }
                     if obj.name == "expired" && s.offsets.len() == 1 {
                         return vec![
                             Ok(offset(s.persisted.len() as i64)),
@@ -433,10 +554,14 @@ async fn serve(
                         obj.generation = 19;
                         obj.checksums = msg.object_checksums;
                         assert!(obj.metadata.contains_key("blob-beam-write"));
+                        let extra = obj.name == "extra";
                         let lost = obj.name == "lost";
                         let mut result = vec![Ok(WriteResponse {
                             write_status: Some(WriteStatus::Resource(Box::new(obj))),
                         })];
+                        if extra {
+                            result.push(Ok(offset(0)));
+                        }
                         if lost {
                             result.push(Err(Status::unavailable("SECRET")));
                         }
@@ -459,10 +584,12 @@ async fn server() -> (SocketAddr, Arc<Mutex<State>>) {
     let shared = state.clone();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
+            socket.set_nodelay(true).unwrap();
             let state = shared.clone();
             tokio::spawn(async move {
                 let service = service_fn(move |req| serve(req, state.clone()));
                 let _ = http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(256 << 10)
                     .serve_connection(TokioIo::new(socket), service)
                     .await;
             });
@@ -532,13 +659,20 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_timeout(support::transport_config().stall_timeout).await
+    }
+    async fn with_timeout(stall: std::time::Duration) -> Self {
+        Self::with_mode(stall, GcsTransportMode::Grpc).await
+    }
+    async fn with_mode(stall: std::time::Duration, mode: GcsTransportMode) -> Self {
         let (addr, state) = server().await;
         let auth = MockGcp::start(vec![]).await;
         let provider =
             GcsTokenProvider::metadata(MetadataServer::new(&auth.base()).unwrap()).unwrap();
         let mut cfg = support::transport_config();
-        cfg.gcs_transport = GcsTransportMode::Grpc;
+        cfg.gcs_transport = mode;
         cfg.connections = 1.try_into().unwrap();
+        cfg.stall_timeout = stall;
         let transport = Transport::with_gcs_write_emulator(cfg, addr, &provider).unwrap();
         let bucket = GcsBucketTarget::new(
             "bucket".parse().unwrap(),
@@ -626,6 +760,7 @@ async fn refresh_redirect_and_guarded_failures() {
         "redirect",
         "conflict",
         "native-conflict",
+        "appendable",
         "unrelated",
     ] {
         let f = Fixture::new().await;
@@ -635,6 +770,10 @@ async fn refresh_redirect_and_guarded_failures() {
         match key {
             "conflict" | "native-conflict" => {
                 assert!(matches!(result.unwrap(), UploadOutcome::Conflict))
+            }
+            "appendable" => {
+                assert!(result.unwrap_err().to_string().contains("Aborted"));
+                assert_eq!(s.calls, ["BidiWriteObject"]);
             }
             "unrelated" => assert!(!format!("{:?}", result.unwrap_err()).contains("SECRET")),
             _ => {
@@ -734,4 +873,283 @@ async fn http_multipart_plan_cannot_bypass_forced_grpc() {
     let error = f.uploader.upload(&prepared).await.unwrap_err();
     assert!(error.to_string().contains("transport changed"));
     assert!(f.state.lock().unwrap().calls.is_empty());
+}
+
+impl Fixture {
+    async fn file(&self, name: &str) -> eyre::Result<UploadOutcome> {
+        let file = tempfile::NamedTempFile::new()?;
+        file.as_file().set_len((8 << 20) + 1)?;
+        let job = self.uploader.prepare(upload::UploadJob {
+            source: upload::UploadSource::open(file.path())?,
+            target: UploadTarget::gcs(
+                self.bucket.object(name.parse()?),
+                GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+            ),
+            metadata: ObjectMetadata::new(),
+            digest: upload::ContentDigest::None,
+        })?;
+        Ok(self.uploader.upload(&job).await?.outcome)
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_redirect_reuses_id_and_skips_persisted_bytes() {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.file("checkpoint-redirect").await.unwrap(),
+        UploadOutcome::GcsUploaded { .. }
+    ));
+    let s = f.state.lock().unwrap();
+    assert_eq!(s.offsets, [0, 2 << 20, 4 << 20, 6 << 20, 8 << 20]);
+    assert_eq!(s.spec.as_ref().unwrap().object_size, Some((8 << 20) + 1));
+}
+
+#[tokio::test]
+async fn pre_finish_retry_cannot_mask_a_generation_conflict() {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.file("retry-conflict").await.unwrap(),
+        UploadOutcome::Conflict
+    ));
+    assert_eq!(
+        f.state.lock().unwrap().calls.last().unwrap(),
+        "CancelResumableWrite"
+    );
+}
+
+#[tokio::test]
+async fn invalid_final_offset_fails_but_expired_session_settles() {
+    let f = Fixture::new().await;
+    assert!(
+        f.file("final-regress")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("offset")
+    );
+    assert_eq!(
+        f.state.lock().unwrap().calls.last().unwrap(),
+        "CancelResumableWrite"
+    );
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.file("gone").await.unwrap(),
+        UploadOutcome::Unknown { .. }
+    ));
+    assert_eq!(f.state.lock().unwrap().calls.last().unwrap(), "GetObject");
+}
+
+#[tokio::test]
+async fn extra_reply_is_a_protocol_error() {
+    let f = Fixture::new().await;
+    let error = f
+        .put("extra", b"body", WritePrecondition::Unconditional)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("extra write reply"));
+    assert_eq!(f.state.lock().unwrap().calls, ["BidiWriteObject"]);
+}
+
+#[tokio::test]
+async fn access_denial_preserves_completed_ranges_but_generation_failure_invalidates() {
+    let (addr, _) = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = support::transport_config();
+    cfg.gcs_transport = GcsTransportMode::Grpc;
+    let mut config = support::config();
+    config.concurrency = 1.try_into().unwrap();
+    let fetch = Fetcher::with_transport(
+        Transport::with_gcs_emulator(cfg, addr).unwrap(),
+        config,
+        blob_beam::engine::silent(),
+    );
+    for (key, count) in [("denied", 1), ("stale", 0)] {
+        let job = mock_gcs::job(key, &dir.path().join(key), None);
+        assert!(fetch.download(&job).await.is_err());
+        let state = blob_beam::state::ResumeState::load(&support::part_paths(&job.dest).1).unwrap();
+        assert_eq!(state.chunk_crc32c.len(), count);
+    }
+}
+
+#[tokio::test]
+async fn steady_progress_can_take_longer_than_one_stall_timeout() {
+    let f = Fixture::with_timeout(std::time::Duration::from_millis(1200)).await;
+    let outcome = f.file("paced").await.unwrap();
+    assert!(matches!(outcome, UploadOutcome::GcsUploaded { .. }));
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c == "QueryWriteStatus")
+    );
+}
+
+#[tokio::test]
+async fn permanent_range_error_wins_over_transient() {
+    let (addr, state) = server().await;
+    let mut cfg = support::transport_config();
+    cfg.gcs_transport = GcsTransportMode::GrpcBidi;
+    let f = Fetcher::with_transport(
+        Transport::with_gcs_emulator(cfg, addr).unwrap(),
+        support::config(),
+        blob_beam::engine::silent(),
+    );
+    let obj = mock_gcs::job("mixed", std::path::Path::new("unused"), None).object;
+    let err = f.fetch_bytes(&obj, SIZE).await.unwrap_err();
+    assert!(err.to_string().contains("OutOfRange"));
+    assert_eq!(state.lock().unwrap().calls, ["GetObject", "BidiReadObject"]);
+}
+
+#[tokio::test]
+async fn staging_policy_distinguishes_disabled_and_enabled_retention() {
+    let f = Fixture::new().await;
+    assert!(f.uploader.gcs_staging_compatible(&f.bucket).await.unwrap());
+    assert!(!f.uploader.gcs_staging_compatible(&f.bucket).await.unwrap());
+}
+
+impl Fixture {
+    async fn read(&self, key: &str, selection: GcsSelection) -> eyre::Result<Bytes> {
+        let resolver = SourceResolver {
+            gcs_auth: self.bucket.auth().clone(),
+            ..Default::default()
+        };
+        let target = self.bucket.object(key.parse()?);
+        let obj = resolver.resolve_gcs(target.identity(), selection)?;
+        let fetch = Fetcher::with_transport(
+            self.uploader.transport().clone(),
+            support::config(),
+            blob_beam::engine::silent(),
+        );
+        fetch.fetch_bytes(&obj, SIZE).await?.into_found()
+    }
+}
+
+#[tokio::test]
+async fn reads_refresh_once_on_each_stream_type() -> eyre::Result<()> {
+    for mode in [GcsTransportMode::Grpc, GcsTransportMode::GrpcBidi] {
+        let f = Fixture::with_mode(support::transport_config().stall_timeout, mode).await;
+        assert_eq!(f.read("refresh-read", GcsSelection::Current).await?, body());
+        assert_eq!(f.auth.issued().len(), 2);
+        let s = f.state.lock().unwrap();
+        assert_eq!(s.calls.len(), 3);
+        assert!(s.auth[0] == s.auth[1] && s.auth[1] != s.auth[2]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_pinned_and_listed_reads_use_the_requested_generation() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    assert!(f.read("empty", GcsSelection::Current).await?.is_empty());
+    assert_eq!(f.state.lock().unwrap().calls, ["GetObject"]);
+    assert_eq!(
+        f.read("pinned", GcsSelection::Pinned(17.try_into()?))
+            .await?,
+        body()
+    );
+    let listed = f
+        .uploader
+        .list_objects(&f.bucket, "", None)
+        .await?
+        .pop()
+        .unwrap();
+    assert_eq!(
+        f.read("source", GcsSelection::Listed(Arc::new(listed)))
+            .await?,
+        body()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_compose_and_xml_admin_do_not_issue_requests() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    let dest = f.bucket.object("dest".parse()?);
+    let other =
+        GcsBucketTarget::new("different".parse()?, f.bucket.auth().clone()).object("dest".parse()?);
+    let listed = f
+        .uploader
+        .list_objects(&f.bucket, "", None)
+        .await?
+        .pop()
+        .unwrap();
+    for (target, n) in [(&dest, 0), (&dest, 33), (&other, 1)] {
+        let err = f
+            .uploader
+            .compose_gcs(
+                target,
+                &vec![listed.clone(); n],
+                WritePrecondition::IfAbsent,
+                ObjectMetadata::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("GCS compose requires"));
+    }
+    let err = f
+        .uploader
+        .list_gcs_uploads(&f.bucket, "", 1)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("requires --gcs-transport http"));
+    assert_eq!(
+        f.state.lock().unwrap().calls,
+        ["ListObjects", "ListObjects"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_file_skips_and_sealed_growing_file_publishes() -> eyre::Result<()> {
+    use blob_beam::upload::{GrowingFile, GrowingJob, GrowingLen};
+    let f = Fixture::new().await;
+    let input = tempfile::NamedTempFile::new()?;
+    std::fs::write(input.path(), body())?;
+    let dest = f.bucket.object("existing".parse()?);
+    let job = f.uploader.prepare(upload::UploadJob {
+        source: upload::UploadSource::open(input.path())?,
+        target: UploadTarget::gcs(dest.clone(), GcsWritePolicy::SkipIfChecksumMatches),
+        metadata: ObjectMetadata::new(),
+        digest: upload::ContentDigest::None,
+    })?;
+    assert!(matches!(
+        f.uploader.upload(&job).await?.outcome,
+        UploadOutcome::GcsSkipped { .. }
+    ));
+    assert_eq!(f.state.lock().unwrap().calls, ["GetObject"]);
+    let (_tx, rx) = tokio::sync::watch::channel(GrowingLen::Final(SIZE as u64));
+    let growing = f.uploader.prepare_growing(GrowingJob {
+        source: GrowingFile::open(input.path(), rx)?,
+        expected_len: SIZE as u64,
+        target: UploadTarget::gcs(
+            dest,
+            GcsWritePolicy::Write(WritePrecondition::Unconditional),
+        ),
+        metadata: ObjectMetadata::new(),
+        digest: StreamDigest::Report,
+    })?;
+    let report = f.uploader.upload_growing(&growing).await?;
+    assert_eq!(report.confirmed_bytes, SIZE as u64);
+    assert_eq!(f.state.lock().unwrap().persisted, body());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_upload_releases_data_slot_and_queries_status() -> eyre::Result<()> {
+    let f = Fixture::with_timeout(std::time::Duration::from_secs(1)).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), f.file("stall")).await??;
+    assert!(matches!(result, UploadOutcome::GcsUploaded { .. }));
+    assert_eq!(
+        f.state.lock().unwrap().calls,
+        [
+            "StartResumableWrite",
+            "BidiWriteObject",
+            "QueryWriteStatus",
+            "BidiWriteObject",
+            "BidiWriteObject",
+        ]
+    );
+    Ok(())
 }

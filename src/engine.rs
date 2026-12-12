@@ -1789,10 +1789,11 @@ impl RangeTask {
                         )
                         .await
                         .inspect_err(|e| {
-                            if matches!(e, AttemptError::Fatal(_)) {
+                            if e.invalidates_snapshot() {
                                 invalidate();
                             }
-                        });
+                        })
+                        .map_err(AttemptError::from);
                 }
                 let target = match segment.object.gcs() {
                     Some((_, GcsSelection::Pinned(_))) => {

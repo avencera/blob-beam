@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use eyre::{ensure, eyre};
+use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
@@ -49,6 +50,7 @@ fn classify(e: RpcError, guarded: bool) -> Error {
 }
 
 pub(crate) enum Progress {
+    Expired,
     Persisted(u64),
     Complete(Box<Object>),
 }
@@ -149,7 +151,8 @@ impl Client {
             bucket: bucket_name(&id.bucket),
             object: id.object.to_string(),
             generation,
-            if_generation_match: Some(generation),
+            // select the revision even if another generation is now live
+            if_generation_match: None,
         };
         match self.unary(&id.bucket, "DeleteObject", req).await {
             Ok(()) => Ok(()),
@@ -230,7 +233,7 @@ impl Write {
         let FirstMessage::UploadId(id) = &self.first else {
             unreachable!("only resumable writes have status")
         };
-        let r: WriteResponse = self
+        let result = self
             .client
             .unary(
                 &self.bucket,
@@ -239,8 +242,12 @@ impl Write {
                     upload_id: id.clone(),
                 },
             )
-            .await
-            .map_err(RpcError::attempt)?;
+            .await;
+        let r: WriteResponse = match result {
+            Ok(reply) => reply,
+            Err(RpcError::Status(s)) if s.code() == Code::NotFound => return Ok(Progress::Expired),
+            Err(e) => return Err(e.attempt()),
+        };
         let status = r
             .write_status
             .ok_or_else(|| AttemptError::fatal(eyre!("missing GCS write status")))?;
@@ -257,58 +264,69 @@ impl Write {
         let mut refreshed = false;
         let mut redirects = 0;
         loop {
-            let (mut grpc, _permit) = client.pool.acquire(Lane::Data).await;
+            let (mut grpc, permit) = client.pool.acquire(Lane::Data).await;
             let route = params(&self.bucket, true, self.routing.as_deref());
             let progress = count.clone();
+            let activity = Arc::new(Notify::new());
+            let sent = activity.clone();
             let start = if self.resumable() { self.confirmed } else { 0 };
             let messages =
                 tokio_stream::iter(window.messages(self.first.clone(), start)).map(move |msg| {
                     if let Some(data) = &msg.checksummed_data {
                         progress(data.content.len() as u64);
+                        sent.notify_one();
                     }
                     msg
                 });
             let req = request(messages, &route, token.as_ref());
             let mut last = None;
-            let result = async {
-                let mut replies = client
-                    .timed(async {
-                        grpc.ready()
-                            .await
-                            .map_err(|_| Status::unavailable("channel closed"))?;
-                        grpc.streaming(
+            let result = {
+                let transfer = async {
+                    grpc.ready()
+                        .await
+                        .map_err(|_| RpcError::Status(Status::unavailable("channel closed")))?;
+                    let mut replies = grpc
+                        .streaming(
                             req,
                             path("BidiWriteObject"),
                             ProstCodec::<_, WriteResponse>::default(),
                         )
                         .await
-                    })
-                    .await?
-                    .into_inner();
-                while let Some(reply) = client.timed(replies.message()).await? {
-                    if matches!(last, Some(Progress::Complete(_))) {
-                        return Err(Status::data_loss("extra write reply"));
+                        .map_err(RpcError::Status)?
+                        .into_inner();
+                    while let Some(reply) = replies.message().await.map_err(RpcError::Status)? {
+                        if matches!(last, Some(Progress::Complete(_))) {
+                            return Err(AttemptError::fatal(eyre!("extra write reply")).into());
+                        }
+                        if let Some(status) = reply.write_status {
+                            last = Some(self.accept(status, window).map_err(AttemptError::Fatal)?);
+                            activity.notify_one();
+                        }
                     }
-                    if let Some(status) = reply.write_status {
-                        last = Some(
-                            self.accept(status, window)
-                                .map_err(|_| Status::data_loss("invalid persisted offset"))?,
-                        );
+                    Ok::<_, RpcError>(())
+                };
+                // servers may withhold headers until the last frame of the window
+                tokio::pin!(transfer);
+                loop {
+                    tokio::select! {
+                        result = &mut transfer => break result,
+                        () = activity.notified() => continue,
+                        () = tokio::time::sleep(client.pool.timeout) =>
+                            break Err(RpcError::Status(Status::deadline_exceeded("GCS write stalled"))),
                     }
                 }
-                Ok(())
-            }
-            .await;
+            };
+            drop(permit);
             match result {
                 Ok(()) => {
                     return last.ok_or_else(|| {
                         Error::Attempt(AttemptError::transient("missing GCS write reply"))
                     });
                 }
-                Err(_) if matches!(last, Some(Progress::Complete(_))) => {
+                Err(RpcError::Status(_)) if matches!(last, Some(Progress::Complete(_))) => {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
-                Err(s) if s.code() == Code::Unauthenticated && !refreshed => {
+                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
                     token = Some(client.refresh(token.as_ref()).await?);
                     if last.is_some() {
                         return Err(AttemptError::transient(
@@ -318,7 +336,11 @@ impl Write {
                     }
                     refreshed = true;
                 }
-                Err(s) if s.code() == Code::Aborted && redirects < 3 && last.is_none() => {
+                Err(RpcError::Status(s))
+                    if s.code() == Code::Aborted
+                        && redirects < 3
+                        && (last.is_none() || self.resumable()) =>
+                {
                     let Some(r) = detail::<BidiWriteObjectRedirectedError>(
                         &s,
                         "google.storage.v2.BidiWriteObjectRedirectedError",
@@ -332,8 +354,11 @@ impl Write {
                     };
                     self.routing = r.routing_token;
                     redirects += 1;
+                    if window.finish.is_none() && self.confirmed == window.end() {
+                        return Ok(Progress::Persisted(self.confirmed));
+                    }
                 }
-                Err(e) => return Err(classify(RpcError::Status(e), self.guarded)),
+                Err(e) => return Err(classify(e, self.guarded)),
             }
         }
     }

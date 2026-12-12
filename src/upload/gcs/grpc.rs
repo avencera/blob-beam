@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use eyre::{Result, ensure, eyre};
 
-use super::stream::PushStep;
+use super::stream::{Initiation, PushStep};
 use super::{
     Confirmation, ContentHeader, Crc32c, GcsBucketTarget, GcsObjectTarget, GcsWritePolicy,
     ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader, WRITE_MARKER_NAME,
@@ -20,7 +20,7 @@ use crate::gcs::grpc::wire::storage::{
 use crate::gcs::grpc::write::{Error, Progress, Window, Write};
 use crate::retry::{AttemptError, retry};
 use crate::source::Auth;
-use crate::transport::ActiveGuard;
+use crate::transport::{ActiveGuard, RequestSlot};
 
 impl Publication {
     fn grpc_object(&self) -> Object {
@@ -66,29 +66,53 @@ impl Publication {
         client: &Client,
         size: Option<u64>,
         resumable: bool,
-    ) -> Result<Option<Write>> {
+    ) -> Result<Initiation<Write>> {
         let spec = WriteObjectSpec {
             resource: Some(self.grpc_object()),
             if_generation_match: self.plan.condition().wire().map(|g| g as i64),
             object_size: size.map(|n| n as i64),
             appendable: (!resumable).then_some(false),
         };
-        let result = retry(
-            &self.uploader.config().retry,
-            |_| self.retries += 1,
-            |_| async {
-                match client
-                    .begin(&self.plan.target.identity().bucket, spec.clone(), resumable)
-                    .await
-                {
-                    Ok(write) => Ok(Some(write)),
-                    Err(Error::Conflict) => Ok(None),
-                    Err(Error::Attempt(e)) => Err(e),
+        loop {
+            let slot = if resumable {
+                let Some(slot) = self.grpc_slot().await? else {
+                    return Ok(Initiation::Interrupted);
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            let result = client
+                .begin(&self.plan.target.identity().bucket, spec.clone(), resumable)
+                .await;
+            drop(slot);
+            match result {
+                Ok(write) => return Ok(Initiation::Open(write)),
+                Err(Error::Conflict) => return Ok(Initiation::Conflict),
+                Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
+                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                    if !self.backoff().await? {
+                        return Ok(Initiation::Interrupted);
+                    }
                 }
-            },
-        )
-        .await?;
-        Ok(result)
+            }
+        }
+    }
+
+    async fn grpc_slot(&self) -> Result<Option<RequestSlot>> {
+        let inner = &self.uploader.inner;
+        let lane = self.lane.as_ref().and_then(|l| l.requests.as_ref());
+        let acquire = inner.transport.request_slot(lane);
+        let slot = if let Some(stop) = &self.stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(None),
+                permit = acquire => permit,
+            }
+        } else {
+            acquire.await
+        }?;
+        Ok(Some(slot))
     }
 
     async fn grpc_data(
@@ -96,19 +120,10 @@ impl Publication {
         write: &mut Write,
         window: &Window,
     ) -> Result<Option<Progress>, Error> {
+        let Some(_slot) = self.grpc_slot().await.map_err(AttemptError::Fatal)? else {
+            return Ok(None);
+        };
         let inner = &self.uploader.inner;
-        let lane = self.lane.as_ref().and_then(|l| l.requests.as_ref());
-        let acquire = inner.transport.request_slot(lane);
-        let _slot = if let Some(stop) = &self.stop {
-            tokio::select! {
-                biased;
-                ()=stop.wait_stopped()=>return Ok(None),
-                permit=acquire=>permit,
-            }
-        } else {
-            acquire.await
-        }
-        .map_err(AttemptError::Fatal)?;
         let (active, plan) = if write.resumable() {
             (
                 &inner.active_parts,
@@ -149,6 +164,10 @@ impl Publication {
         let mut ambiguous = false;
         let mut floor = window.first;
         loop {
+            if self.is_stopped() {
+                return Ok(PushStep::Interrupted);
+            }
+            // the pool reserves capacity for status and cancellation even when all data slots are busy
             let result = match step {
                 Step::Send => self.grpc_data(write, &window).await,
                 Step::Query => write.query(&window).await.map(Some).map_err(Error::Attempt),
@@ -180,18 +199,16 @@ impl Publication {
                     }
                 }
                 Ok(Some(Progress::Persisted(_))) => break,
+                Ok(Some(Progress::Expired)) if ambiguous => break,
+                Ok(Some(Progress::Expired)) => return Err(eyre!("GCS upload session expired")),
                 Err(Error::Conflict) if !ambiguous => {
+                    let _ = write.cancel().await;
                     return Ok(PushStep::Done(UploadOutcome::Conflict));
                 }
                 Err(Error::Conflict) => break,
-                Err(Error::Attempt(AttemptError::Fatal(e))) => {
-                    if ambiguous && window.finish.is_some() {
-                        break;
-                    }
-                    return Err(e);
-                }
+                Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
                 Err(Error::Attempt(AttemptError::Transient { .. })) => {
-                    ambiguous = true;
+                    ambiguous = window.finish.is_some();
                     if !write.resumable() {
                         break;
                     }
@@ -204,7 +221,9 @@ impl Publication {
             }
             failures += 1;
             self.retries += 1;
-            tokio::time::sleep(retry.delay(failures, None)).await;
+            if !self.wait_for_retry(failures).await {
+                return Ok(PushStep::Interrupted);
+            }
         }
         if let Some(crc) = window.finish {
             return self.settle(window.end(), crc).await.map(PushStep::Done);
@@ -217,6 +236,8 @@ impl Uploader {
     /// Checks bucket settings for temporary STANDARD objects over gRPC
     ///
     /// This does not test the caller's object permissions
+    ///
+    /// Requires the `gcs-grpc` feature
     pub async fn gcs_staging_compatible(&self, bucket: &GcsBucketTarget) -> Result<bool> {
         let grpc = self
             .transport()
@@ -228,18 +249,29 @@ impl Uploader {
         let b = retry(
             &self.config().retry,
             |_| {},
-            |_| grpc.bucket(bucket.bucket()),
+            |_| async {
+                let _slot = self
+                    .transport()
+                    .request_permit()
+                    .await
+                    .map_err(AttemptError::Fatal)?;
+                grpc.bucket(bucket.bucket()).await
+            },
         )
         .await?;
         Ok(b.storage_class == "STANDARD"
             && !b.default_event_based_hold
             && b.encryption.is_none()
             && b.retention_policy.is_none()
-            && b.object_retention.is_none()
-            && [b.versioning, b.autoclass, b.hierarchical_namespace]
-                .into_iter()
-                .flatten()
-                .all(|s| !s.enabled)
+            && [
+                b.object_retention,
+                b.versioning,
+                b.autoclass,
+                b.hierarchical_namespace,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|s| !s.enabled)
             && b.soft_delete_policy.and_then(|p| p.retention_duration)
                 == Some(prost_types::Duration::default()))
     }
@@ -247,6 +279,8 @@ impl Uploader {
     /// Concatenates one to 32 listed generations in order over gRPC, retaining the sources
     ///
     /// The destination must be in the same bucket. The service checks the condition on publication
+    ///
+    /// Requires the `gcs-grpc` feature
     pub async fn compose_gcs(
         &self,
         target: &GcsObjectTarget,
@@ -321,5 +355,70 @@ impl Uploader {
                 Ok(UploadOutcome::Conflict)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gcs::GcsTransportMode;
+    use crate::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider};
+    use crate::source::BearerToken;
+    use crate::upload::{self, StateDir, UploadConfig};
+    use crate::{Transport, TransportConfig};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn queued_policy_and_start_respect_request_slots_and_stop() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+        let cfg = TransportConfig {
+            connections: 1.try_into()?,
+            gcs_transport: GcsTransportMode::Grpc,
+            ..Default::default()
+        };
+        let transport = Transport::with_gcs_write_emulator(cfg, listener.local_addr()?, &provider)?;
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::Bearer(BearerAuth::Provider(provider)),
+        );
+        let _slot = transport.request_permit().await?;
+        let dir = tempfile::tempdir()?;
+        let uploader = Uploader::with_transport(
+            transport,
+            UploadConfig::new(StateDir::new(dir.path())?),
+            upload::silent(),
+        );
+        let target = UploadTarget::gcs(
+            bucket.object("key".parse()?),
+            GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+        );
+        let stop = Arc::new(super::super::FailureSignal::new());
+        let mut p = Publication::new(
+            uploader.clone(),
+            Plan::new(&uploader, &target)?,
+            ObjectMetadata::new(),
+            None,
+            None,
+            Some(stop.clone()),
+        )
+        .await?;
+        let client = p.endpoint.grpc.clone().unwrap();
+        let policy = uploader.gcs_staging_compatible(&bucket);
+        let start = p.begin_grpc(&client, None, true);
+        tokio::pin!(policy, start);
+        tokio::select! {
+            _ = &mut policy => panic!("policy bypassed budget"),
+            _ = &mut start => panic!("start bypassed budget"),
+            _ = listener.accept() => panic!("RPC bypassed budget"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        stop.stop_only();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), start).await??,
+            Initiation::Interrupted
+        ));
+        Ok(())
     }
 }

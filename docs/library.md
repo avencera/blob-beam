@@ -101,7 +101,8 @@ when the bucket and project support `BidiReadObject`. These connections use webp
 and a separate channel for metadata, status and cancellation. The provider supplies a
 bearer token for each authenticated RPC. A refused token can be replaced once.
 
-With a gRPC transport, `Uploader::gcs_staging_compatible` checks the bucket settings.
+With the `gcs-grpc` feature and a gRPC transport,
+`Uploader::gcs_staging_compatible` checks the bucket settings.
 Check object permissions separately. `Uploader::compose_gcs` combines one to 32
 `GcsSnapshot` values from `list_objects` in slice order. Use sources in the destination
 bucket. Each source generation is pinned. The destination receives the supplied metadata

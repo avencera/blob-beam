@@ -105,7 +105,7 @@ pub struct Bucket {
     #[prost(message, optional, tag = "32")]
     pub hierarchical_namespace: Option<Switch>,
     #[prost(message, optional, tag = "33")]
-    pub object_retention: Option<()>,
+    pub object_retention: Option<Switch>,
 }
 
 #[derive(Clone, Copy, Message)]

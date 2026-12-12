@@ -135,7 +135,7 @@ impl Client {
         let params = params(bucket, false, None);
         let mut refreshed = false;
         loop {
-            let (mut grpc, _permit) = self.pool.acquire(Lane::Control).await;
+            let (mut grpc, permit) = self.pool.acquire(Lane::Control).await;
             let req = request(message.clone(), &params, token.as_ref());
             let result = self
                 .timed(async {
@@ -145,6 +145,7 @@ impl Client {
                     grpc.unary(req, path(method), ProstCodec::default()).await
                 })
                 .await;
+            drop(permit);
             match result {
                 Ok(reply) => return Ok(reply.into_inner()),
                 Err(e) if e.code() == Code::Unauthenticated && !refreshed => {

@@ -8,8 +8,9 @@ With `--gcs-transport grpc-tls` or `grpc`, the reader uses `GetObject` to select
 generation and checksum, then runs parallel `ReadObject` requests. It checks the
 returned generation, absolute range, byte count and each supplied chunk CRC32C.
 It waits for successful trailers before it marks a range complete. An empty object
-needs only the metadata check. A retry requests the remaining bytes of the same
-generation. The file writer checks the full object CRC32C before rename.
+needs only the metadata check. A retry uses the same generation. If access fails,
+the reader keeps the completed ranges. A generation or checksum mismatch clears
+them. The file writer checks the full object CRC32C before rename.
 
 `grpc-bidi` requests up to eight ranges at once in a 2 MiB buffer. Replies can arrive
 in any order across ranges. A redirect can change the read handle and routing token

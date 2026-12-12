@@ -33,7 +33,7 @@ are protobuf field numbers.
 | QueryWriteStatus, CancelResumableWrite | ID 1. Query and write return persisted size 1 or resource 2 |
 | GetBucket | name 1. Class 7, hold 14, versioning 17, encryption 20, retention 22, Autoclass 28, soft delete 31, hierarchy 32, object retention 33 |
 | ComposeObject | destination 1, sources 2, optional guard 4, checksums 10, delete sources 11 |
-| DeleteObject | bucket 1, object 2, generation 4, guard 5 |
+| DeleteObject | bucket 1, object 2, generation 4. Omit live generation guard 5 when deleting a specific revision |
 
 `Object` has name 1, bucket 2, generation 3, size 6, checksums 16 and metadata 22.
 CRC32C is optional fixed32 at field 1 in `ObjectChecksums` and 2 in `ChecksummedData`.

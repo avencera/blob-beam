@@ -987,17 +987,21 @@ impl Publication {
             bail!("GCS upload retry limit reached");
         }
         self.retries += 1;
-        let delay = retry.delay(self.retries, None);
+        Ok(self.wait_for_retry(self.retries).await)
+    }
+
+    async fn wait_for_retry(&self, attempt: u32) -> bool {
+        let delay = self.uploader.config().retry.delay(attempt, None);
         if let Some(stop) = &self.stop {
             tokio::select! {
                 biased;
-                () = stop.wait_stopped() => return Ok(false),
+                () = stop.wait_stopped() => return false,
                 () = tokio::time::sleep(delay) => {}
             }
         } else {
             tokio::time::sleep(delay).await;
         }
-        Ok(true)
+        true
     }
 
     fn report(

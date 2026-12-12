@@ -180,7 +180,7 @@ impl<T> ObjectReply<T> {
 pub struct TransportConfig {
     /// Route selection for native Cloud Storage requests
     pub gcs_transport: GcsTransportMode,
-    /// Requests in flight across everything sharing the transport (the global connection budget)
+    /// Shared request limit. gRPC reserves separate capacity for write status and cancellation
     pub connections: NonZeroUsize,
     /// The longest wait for response headers, any single body read, or upload body progress
     pub stall_timeout: Duration,

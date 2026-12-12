@@ -11,18 +11,53 @@ use super::wire::storage::{
     BidiReadObjectRequest, BidiReadObjectResponse, BidiReadObjectSpec, ChecksummedData,
     ContentRange, Object, ReadObjectRequest, ReadObjectResponse, ReadRange,
 };
-use super::{Client, RpcError, bucket_name, detail, failure, params, path, request};
+use super::{Client, bucket_name, detail, failure, params, path, request};
 use crate::checksum::Crc32c;
 use crate::gcs::{GcsSelection, GcsSnapshot, GcsTransportMode};
 use crate::retry::AttemptError;
 use crate::source::BearerToken;
 use crate::types::ByteRange;
 
-fn invalid(reason: &'static str) -> RpcError {
-    AttemptError::fatal(eyre!(reason)).into()
+pub(crate) enum ReadError {
+    Invalid(eyre::Report),
+    Status(Status),
+    Local(AttemptError),
 }
 
-fn payload(data: Option<ChecksummedData>) -> Result<Bytes, RpcError> {
+impl ReadError {
+    pub(crate) fn invalidates_snapshot(&self) -> bool {
+        match self {
+            Self::Invalid(_) => true,
+            Self::Status(status) => matches!(
+                status.code(),
+                Code::NotFound | Code::FailedPrecondition | Code::OutOfRange | Code::DataLoss
+            ),
+            Self::Local(_) => false,
+        }
+    }
+}
+
+impl From<AttemptError> for ReadError {
+    fn from(error: AttemptError) -> Self {
+        Self::Local(error)
+    }
+}
+
+impl From<ReadError> for AttemptError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Invalid(e) => Self::Fatal(e),
+            ReadError::Status(s) => failure(s.code()),
+            ReadError::Local(e) => e,
+        }
+    }
+}
+
+fn invalid(reason: &'static str) -> ReadError {
+    ReadError::Invalid(eyre!(reason))
+}
+
+fn payload(data: Option<ChecksummedData>) -> Result<Bytes, ReadError> {
     let Some(data) = data else {
         return Ok(Bytes::new());
     };
@@ -43,11 +78,11 @@ struct Read<'a> {
 }
 
 impl Read<'_> {
-    fn check(&self, metadata: Object) -> Result<(), RpcError> {
+    fn check(&self, metadata: Object) -> Result<(), ReadError> {
         let s = self.snapshot;
         let info = metadata
             .info(s.identity(), Some(s.generation()))
-            .map_err(AttemptError::Fatal)?;
+            .map_err(ReadError::Invalid)?;
         if info.size != s.stored_size() || info.crc32c.is_some_and(|c| c != s.crc32c()) {
             return Err(invalid("GCS read metadata changed"));
         }
@@ -92,7 +127,7 @@ impl Client {
         selection: &GcsSelection,
         range: ByteRange,
         mut sink: Sink<'_, '_>,
-    ) -> Result<(), AttemptError> {
+    ) -> Result<(), ReadError> {
         let generation = snapshot.generation.get() as i64;
         let (generation, guard) = match selection {
             GcsSelection::Pinned(_) => (generation, None),
@@ -112,7 +147,7 @@ impl Client {
                 let len = (range.end() + 1 - next).min(PAYLOAD as u64);
                 match self.bidi(&read, &mut spec, next, len, token.as_ref()).await {
                     Ok(bytes) => {
-                        sink.push(bytes).await?;
+                        sink.push(bytes).await.map_err(AttemptError::from)?;
                         next += len;
                         Ok(())
                     }
@@ -123,16 +158,17 @@ impl Client {
                     .await
             };
             match result {
-                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
+                Err(ReadError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
                     token = Some(self.refresh(token.as_ref()).await?);
                     refreshed = true;
                     if next > range.end() {
                         return Err(AttemptError::transient(
                             "GCS read trailers refused authentication",
-                        ));
+                        )
+                        .into());
                     }
                 }
-                Err(e) => return Err(e.attempt()),
+                Err(e) => return Err(e),
                 Ok(()) => {}
             }
         }
@@ -146,7 +182,7 @@ impl Client {
         end: u64,
         token: Option<&BearerToken>,
         sink: &mut Sink<'_, '_>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<(), ReadError> {
         let s = read.snapshot;
         let req = ReadObjectRequest {
             bucket: bucket_name(&s.identity.bucket),
@@ -176,13 +212,13 @@ impl Client {
                 .await
             })
             .await
-            .map_err(RpcError::Status)?
+            .map_err(ReadError::Status)?
             .into_inner();
         let mut first = true;
         while let Some(reply) = self
             .timed(stream.message())
             .await
-            .map_err(RpcError::Status)?
+            .map_err(ReadError::Status)?
         {
             if first && (reply.content_range != Some(expected) || reply.metadata.is_none()) {
                 return Err(invalid("missing or incorrect GCS read range or metadata"));
@@ -224,7 +260,7 @@ impl Client {
         start: u64,
         len: u64,
         token: Option<&BearerToken>,
-    ) -> Result<Bytes, RpcError> {
+    ) -> Result<Bytes, ReadError> {
         let (mut grpc, _permit) = self.pool.acquire(Lane::Data).await;
         let mut batch = Batch::new(start, len);
         for redirect in 0..=3 {
@@ -252,13 +288,13 @@ impl Client {
                         .await
                     })
                     .await
-                    .map_err(RpcError::Status)?
+                    .map_err(ReadError::Status)?
                     .into_inner();
                 let mut first = true;
                 while let Some(reply) = self
                     .timed(stream.message())
                     .await
-                    .map_err(RpcError::Status)?
+                    .map_err(ReadError::Status)?
                 {
                     if first && need_metadata && reply.metadata.is_none() {
                         return Err(invalid("missing GCS read metadata"));
@@ -280,7 +316,7 @@ impl Client {
             match result {
                 Ok(()) if batch.pending().is_empty() => return Ok(batch.data.into()),
                 Ok(()) => return Err(invalid("unfinished GCS read range")),
-                Err(RpcError::Status(s)) => {
+                Err(ReadError::Status(s)) => {
                     if let Some(errors) =
                         detail::<BidiReadObjectError>(&s, "google.storage.v2.BidiReadObjectError")
                     {
@@ -292,14 +328,20 @@ impl Client {
                             let status = error
                                 .status
                                 .ok_or_else(|| invalid("missing GCS read error status"))?;
-                            code.get_or_insert(Code::from_i32(status.code));
+                            let next = Code::from_i32(status.code);
+                            if next == Code::Ok {
+                                return Err(invalid("invalid GCS read error status"));
+                            }
+                            if code.is_none() || matches!(failure(next), AttemptError::Fatal(_)) {
+                                code = Some(next);
+                            }
                         }
                         if let Some(code) = code {
-                            return Err(failure(code).into());
+                            return Err(ReadError::Status(Status::new(code, "")));
                         }
                     }
                     if s.code() != Code::Aborted || redirect == 3 || batch.pending().is_empty() {
-                        return Err(RpcError::Status(s));
+                        return Err(ReadError::Status(s));
                     }
                     let redirect = detail::<BidiReadObjectRedirectedError>(
                         &s,
@@ -355,7 +397,7 @@ impl Batch {
         self.ranges.iter().flatten().copied().collect()
     }
 
-    fn push(&mut self, reply: super::wire::storage::ObjectRangeData) -> Result<(), RpcError> {
+    fn push(&mut self, reply: super::wire::storage::ObjectRangeData) -> Result<(), ReadError> {
         let r = reply
             .read_range
             .ok_or_else(|| invalid("missing GCS read range"))?;

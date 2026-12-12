@@ -7,6 +7,8 @@ fmt-check:
 clippy:
     cargo clippy --all-targets -- -D warnings
     cargo clippy --all-targets --no-default-features -- -D warnings
+    cargo clippy --all-targets --no-default-features --features cli -- -D warnings
+    cargo clippy --all-targets --no-default-features --features gcs-grpc -- -D warnings
     cargo clippy --all-targets --all-features -- -D warnings
 
 test:
@@ -29,7 +31,7 @@ lib-deps:
         esac
         deps=$(cargo tree --locked "${flags[@]}" -e normal,build --prefix none)
         if [[ $mode != default && $mode != cli ]] && grep -E '^(clap|color-eyre) ' <<<"$deps"; then exit 1; fi
-        if [[ $mode != default && $mode != gcs-grpc ]] && grep -E '^(tonic|prost)(-| )' <<<"$deps"; then exit 1; fi
+        if [[ $mode != default && $mode != gcs-grpc ]] && grep -E '^(tonic|prost|tokio-stream)(-| )' <<<"$deps"; then exit 1; fi
         features=$(cargo tree --locked "${flags[@]}" -e features -i blake3 --prefix none)
         if grep -F 'blake3 feature "mmap"' <<<"$features"; then exit 1; fi
     done
@@ -103,7 +105,7 @@ package *args:
         manifest="$work/$name/Cargo.toml"
         deps=$(cargo tree --manifest-path "$manifest" -e normal,build --prefix none)
         if [[ $name != cli ]] && grep -E '^(clap|color-eyre) ' <<<"$deps"; then exit 1; fi
-        if [[ $name != library-grpc ]] && grep -E '^(tonic|prost)(-| )' <<<"$deps"; then exit 1; fi
+        if [[ $name != library-grpc ]] && grep -E '^(tonic|prost|tokio-stream)(-| )' <<<"$deps"; then exit 1; fi
         tree=$(cargo tree --manifest-path "$manifest" -e features -i blake3 --prefix none)
         if grep -F 'blake3 feature "mmap"' <<<"$tree"; then exit 1; fi
     done

@@ -16,7 +16,10 @@ the write marker, generation, size and checksum of the final object.
 
 `StartResumableWrite` binds the destination and condition to an in-memory session.
 The uploader keeps each replay window until the service confirms the stored offset.
-After a reset, `QueryWriteStatus` determines which bytes to resend. The uploader
+After a reset, `QueryWriteStatus` determines which bytes to resend. Status checks
+and cancellation share four reserved control slots with metadata calls. They can
+run when all data slots are busy. A redirect keeps the same session and resumes
+at the last confirmed offset. The uploader
 rejects an offset outside the unconfirmed window. A lost final reply requires
 confirmation from the service or a matching object. Otherwise the result is
 `unknown`. A producer failure cancels the session. A new process starts over.

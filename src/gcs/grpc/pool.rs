@@ -109,4 +109,62 @@ mod tests {
             super::ENVELOPE + super::PAYLOAD
         );
     }
+
+    #[tokio::test]
+    async fn refresh_does_not_occupy_control_capacity() -> eyre::Result<()> {
+        use super::super::Client;
+        use crate::gcs_auth::{GcsTokenProvider, MetadataServer};
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tonic::{Status, body::Body};
+
+        let identity = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = GcsTokenProvider::metadata(MetadataServer::new(&format!(
+            "http://{}",
+            identity.local_addr()?
+        ))?)?;
+        let storage = TcpListener::bind("127.0.0.1:0").await?;
+        let pool = Arc::new(Pool::new(
+            &TransportConfig::default(),
+            Some(storage.local_addr()?),
+        ));
+        tokio::spawn(async move {
+            let (socket, _) = storage.accept().await.unwrap();
+            let service = service_fn(|_| async {
+                Ok::<_, Infallible>(Status::unauthenticated("expired").into_http::<Body>())
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+        let client = Client {
+            pool: pool.clone(),
+            provider: Some(provider),
+        };
+        let bucket = "bucket".parse()?;
+        let exchange = async {
+            let (mut socket, _) = identity.accept().await?;
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await? > 0);
+            let body = r#"{"access_token":"old","token_type":"Bearer","expires_in":3600}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await?;
+            let (_refresh, _) = identity.accept().await?;
+            assert_eq!(pool.controls.available_permits(), super::STREAMS);
+            Ok::<_, eyre::Report>(())
+        };
+        tokio::select! {
+            _ = client.bucket(&bucket) => panic!("expected a pending refresh"),
+            result = timeout(Duration::from_secs(3), exchange) => result??,
+        }
+        Ok(())
+    }
 }
