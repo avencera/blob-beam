@@ -11,11 +11,13 @@ least 5 MiB. No part can exceed 5 GiB. The uploader increases the part size to
 stay within 10,000 parts. It checks each CRC32C and combines the checksums in
 byte order to verify the stored object, including objects without MD5.
 
-With a generation condition, the uploader checks bucket settings and permissions
-once per client and bucket. Staging needs STANDARD storage, explicit zero soft
+With a generation condition, the uploader caches bucket settings and permissions
+per client and bucket. It retries temporary errors and leaves the cache empty
+if the check fails. Staging needs STANDARD storage, explicit zero soft
 delete duration, and permission to create, inspect and delete objects. Versioning,
-Autoclass, holds, retention, a configured encryption key or an unknown cleanup
-policy prevent staging. The uploader never changes these settings.
+Autoclass, hierarchical namespaces, holds, retention, a configured encryption
+key or an unknown cleanup policy prevent staging. The uploader never changes
+these settings.
 
 An eligible upload creates one temporary object at `.blob-beam-tmp/<uuid>/0`.
 The XML requests carry no generation condition. After the uploader checks the
@@ -31,13 +33,16 @@ condition at finalization. If the budget cannot hold its 8 MiB window, the uploa
 fails before sending data. Small files that exceed a reduced PUT limit but fit
 one replay window can also use this path.
 
-**Restart.** Run the same file upload with the same state directory. The journal
+**Restart.** If a part exhausts its retries, the uploader saves the parts that
+GCS acknowledged. Run the same file upload with the same state directory. The journal
 binds the source file and range, metadata, digest, condition and layout. It stores
 a BLAKE3 fingerprint of the XML upload ID. Recovery requires permission to list
 multipart uploads and parts. It matches the fingerprint and resends any part
 without a matching saved checksum, size and ETag. A lost creation reply leaves an
 unclaimed upload. Inspect it with `uploads list` before explicit cleanup.
-An uncertain completion or compose checks the destination marker, generation,
+If completion of a temporary object was interrupted, a restart checks for that
+object first. It can resume the exact open upload if the object is absent.
+An uncertain destination completion or compose checks the marker, generation,
 size and CRC32C. If the evidence is insufficient, the journal remains and the
 uploader reports `unknown` without repeating publication.
 

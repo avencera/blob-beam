@@ -698,32 +698,35 @@ async fn denied_bucket_policy_is_cached_and_falls_back_to_a_guarded_put() {
 
 #[tokio::test]
 async fn success_status_with_xml_error_aborts_only_the_owned_upload() {
-    let server = Server::new().await;
-    let dir = tempfile::tempdir().unwrap();
-    let (u, _, job) = setup(
-        server.addr(),
-        dir.path(),
-        SIZE,
-        WritePrecondition::Unconditional,
-    );
-    let id = rand::random::<u128>().to_string();
-    let serve = async {
-        server.create(&id, false).await;
-        server
-            .parts()
-            .await
-            .ok(&format!(
-                "<Error><Code>InvalidPart</Code><Message>{id}</Message></Error>"
-            ))
-            .await;
-        let req = server.request("DELETE").await;
-        assert!(req.path.ends_with(&format!("?uploadId={id}")));
-        req.reply(204, "", "").await;
-    };
-    let (result, ()) = tokio::join!(u.upload(&job), serve);
-    let message = format!("{:#}", result.unwrap_err());
-    assert!(message.contains("complete rejected") && !message.contains(&id));
-    assert_eq!(check_state(dir.path(), &id), 0);
+    for denied in [false, true] {
+        let server = Server::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (u, _, job) = setup(
+            server.addr(),
+            dir.path(),
+            SIZE,
+            WritePrecondition::Unconditional,
+        );
+        let id = rand::random::<u128>().to_string();
+        let serve = async {
+            server.create(&id, false).await;
+            server
+                .parts()
+                .await
+                .ok(&format!(
+                    "<Error><Code>InvalidPart</Code><Message>{id}</Message></Error>"
+                ))
+                .await;
+            let req = server.request("DELETE").await;
+            assert!(req.path.ends_with(&format!("?uploadId={id}")));
+            req.reply(if denied { 403 } else { 204 }, "", "").await;
+        };
+        let (result, ()) = tokio::join!(u.upload(&job), serve);
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("complete rejected") && !message.contains(&id));
+        assert_eq!(message.contains("cleanup pending"), denied);
+        assert_eq!(check_state(dir.path(), &id), usize::from(denied));
+    }
 }
 #[tokio::test]
 async fn unavailable_staging_uses_only_verified_guarded_methods() {
@@ -849,4 +852,272 @@ async fn source_change_after_stage_completion_releases_only_the_verified_stage()
         serve
     );
     assert!(result.unwrap_err().to_string().contains("changed"));
+}
+
+#[tokio::test]
+async fn transient_part_outage_keeps_proven_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, b, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        server.create(&id, false).await;
+        server.part(1).await;
+        let second = server.request("PUT").await;
+        let count = u.counters().bytes_confirmed;
+        second.reply(503, "", &id).await;
+        count
+    };
+    let (result, count) = timeout(Duration::from_secs(4), async {
+        tokio::join!(u.upload(&j), serve)
+    })
+    .await
+    .expect("a temporary part failure must not start DELETE");
+    assert_eq!(count, PART);
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("part 2") && !message.contains(&id));
+    let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 1), server.listing(&id));
+    assert_eq!(rows.unwrap()[0].kind, GcsUploadKind::RemoteXml);
+    let file = fs::read_dir(dir.path().join("state"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().unwrap() == "json")
+        .unwrap();
+    let state: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(state["phase"]["state"], "sending");
+    assert_eq!(state["parts"]["1"]["size"], PART);
+}
+
+#[tokio::test]
+async fn staged_finalization_can_be_recovered_or_aborted() {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new().await;
+        let (u, b, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+        let id = rand::random::<u128>().to_string();
+        let serve = async {
+            server.policy().await;
+            let marker = server.create(&id, true).await;
+            drop(server.parts().await);
+            server.request("GET").await.reply(404, "", "").await;
+            marker
+        };
+        let (result, marker) = tokio::join!(u.upload(&j), serve);
+        assert!(matches!(
+            result.unwrap().outcome,
+            UploadOutcome::Unknown { .. }
+        ));
+        let stage = format!(".blob-beam-tmp/{marker}/0");
+        let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 1), async {
+            server.request("GET").await.ok("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>").await;
+        });
+        let rows = rows.unwrap();
+        assert_eq!(rows[0].kind, GcsUploadKind::LocalStaged);
+        let discover = async {
+            server.request("GET").await.reply(404, "", "").await;
+            let req = server.request("GET").await;
+            assert!(req.path.contains(".blob-beam-tmp%2F"));
+            req.ok(&listing(&id, false).replace(KEY, &stage)).await;
+        };
+        if cancel {
+            let (ok, ()) = tokio::join!(u.abort_gcs_upload(&b, &rows[0], true), async {
+                discover.await;
+                let req = server.request("DELETE").await;
+                assert!(req.path.ends_with(&format!("?uploadId={id}")));
+                req.reply(204, "", "").await;
+            });
+            assert!(ok.unwrap());
+        } else {
+            let (result, ()) = tokio::join!(u.upload(&j), async {
+                discover.await;
+                server.request("GET").await.ok(&format!("<ListPartsResult><UploadId>{id}</UploadId><IsTruncated>false</IsTruncated></ListPartsResult>")).await;
+                server.parts().await.ok("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>").await;
+                server.metadata(&stage, &marker, 7).await;
+                server
+                    .request("POST")
+                    .await
+                    .ok(
+                        &object(KEY, &marker, 8, SIZE, Crc32c::of(&vec![0; SIZE as usize]))
+                            .to_string(),
+                    )
+                    .await;
+                server.request("GET").await.reply(404, "", "").await;
+            });
+            assert!(
+                matches!(result.unwrap().outcome,UploadOutcome::GcsUploaded{receipt,..} if receipt.generation().get()==8)
+            );
+        }
+        assert_eq!(check_state(dir.path(), &id), 0);
+    }
+}
+
+#[tokio::test]
+async fn retry_only_known_rejections_and_pinned_cleanup() {
+    for point in ["bucket", "create", "complete", "compose", "cleanup"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new().await;
+        let (base, _, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+        let mut config = base.config().clone();
+        config.retry.max_retries = 1;
+        let u = Uploader::with_transport(base.transport().clone(), config, upload::silent());
+        let id = rand::random::<u128>().to_string();
+        let serve = async {
+            if point == "bucket" {
+                server.request("GET").await.reply(503, "", "").await;
+            }
+            server.policy().await;
+            if point == "create" {
+                server.request("POST").await.reply(429, "", "").await;
+            }
+            let marker = server.create(&id, true).await;
+            let stage = format!(".blob-beam-tmp/{marker}/0");
+            let mut post = server.parts().await;
+            if point == "complete" {
+                post.reply(429, "", "").await;
+                post = server.request("POST").await;
+            }
+            post.ok(
+                "<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>",
+            )
+            .await;
+            server.metadata(&stage, &marker, 7).await;
+            if point == "compose" {
+                server.request("POST").await.reply(429, "", "").await;
+            }
+            server.request("POST").await.reply(412, "", "").await;
+            server.metadata(&stage, &marker, 7).await;
+            server.metadata(&stage, &marker, 7).await;
+            if point == "cleanup" {
+                server.request("DELETE").await.reply(503, "", "").await;
+            }
+            let req = server.request("DELETE").await;
+            assert!(req.path.ends_with("?generation=7&ifGenerationMatch=7"));
+            req.reply(204, "", "").await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(4), async {
+            tokio::join!(u.upload(&j), serve)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no retry at {point}"));
+        let report = result.unwrap();
+        assert_eq!(report.outcome, UploadOutcome::Conflict);
+        assert_eq!(report.confirmed_bytes, SIZE);
+        assert!(report.cleanup_pending.is_none());
+    }
+}
+
+#[tokio::test]
+async fn transient_xml_error_requires_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, _, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        let marker = server.create(&id, false).await;
+        server
+            .parts()
+            .await
+            .ok("<Error><Code>InternalError</Code><Message>lost</Message></Error>")
+            .await;
+        server.metadata(KEY, &marker, 19).await;
+    };
+    let (result, ()) = tokio::join!(u.upload(&j), serve);
+    assert!(matches!(
+        result.unwrap().outcome,
+        UploadOutcome::GcsUploaded {
+            confirmed_by: Confirmation::Head,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn foreign_damaged_journal_cannot_block_other_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, b, _) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("gcs-foreign-invalid.json"), "{").unwrap();
+    let (rows, ()) = tokio::join!(
+        u.list_gcs_uploads(&b, "data/", 1),
+        server.listing("test-foreign")
+    );
+    assert_eq!(rows.unwrap()[0].kind, GcsUploadKind::Unclaimed);
+}
+
+#[tokio::test]
+async fn large_gcs_whole_file_groups_grow_the_part_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (base, _, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let u = Uploader::with_transport(
+        base.transport().clone(),
+        config_in(base.config().state_dir.clone(), 16 << 20, 1),
+        upload::silent(),
+    );
+    let path = dir.path().join("source");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(10000 * (8 << 20) + 1)
+        .unwrap();
+    let mut job = j.job().clone();
+    job.source = UploadSource::open(path).unwrap();
+    let plan = upload::UploadPlan {
+        jobs: vec![job],
+        whole_files: vec![upload::WholeFileDigest {
+            jobs: vec![0],
+            mode: upload::WholeFileDigestMode::Report,
+        }],
+        ..Default::default()
+    };
+    let prepared = u.prepare_plan(&plan).unwrap();
+    assert!(
+        matches!(prepared.jobs()[0].method(),UploadMethod::Multipart{plan} if plan.part_size()==16<<20 && plan.count()==5001)
+    );
+}
+
+#[tokio::test]
+async fn source_change_while_checking_skip_has_no_obligation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, b, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let mut job = j.job().clone();
+    job.target = UploadTarget::gcs(
+        b.object(KEY.parse().unwrap()),
+        GcsWritePolicy::SkipIfChecksumMatches,
+    );
+    let j = u.prepare(job).unwrap();
+    let (result, ()) = tokio::join!(u.upload(&j), async {
+        let req = server.request("GET").await;
+        fs::write(dir.path().join("source"), b"changed").unwrap();
+        req.reply(404, "", "").await;
+    });
+    assert!(result.unwrap_err().to_string().contains("changed"));
+    assert_eq!(check_state(dir.path(), "unused"), 0);
 }

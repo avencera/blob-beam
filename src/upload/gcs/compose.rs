@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 
 use super::journal::Record;
 use super::{
-    Confirmation, Endpoint, GcsInfo, GcsObjectTarget, GcsReceipt, Generation, ObjectReply,
+    Confirmation, Endpoint, GcsInfo, GcsObjectTarget, GcsReceipt, Generation, ObjectReply, Post,
     Publication, RedactedUrl, UploadOutcome, Uploader, WRITE_MARKER_NAME, WriteBody, WriteMethod,
     WriteRequest, encode_query_component, head, resource,
 };
+use crate::retry::{AttemptError, is_retryable_status, retry};
 use crate::source::Auth;
 
 const REQUIRED: [&str; 3] = [
@@ -33,6 +34,7 @@ fn compatible(bucket: &str, p: &Value) -> bool {
         && p.get("defaultEventBasedHold").is_none_or(|v| v == false)
         && off("versioning")
         && off("autoclass")
+        && off("hierarchicalNamespace")
         && ["retentionPolicy", "objectRetention", "encryption"]
             .iter()
             .all(|key| p.get(key).is_none())
@@ -51,35 +53,37 @@ pub(super) async fn eligible(
     let cell = read.client.staging_policy(bucket);
     let read = &read;
     let get = |path: String| async move {
-        let object = read.json(&path).ok()?;
-        let data = uploader
-            .transport()
-            .get_bytes(&object, &HeaderMap::new(), 1 << 20)
-            .await
-            .ok()?
-            .into_found()
-            .ok()?;
-        serde_json::from_slice::<Value>(&data).ok()
+        let object = read.json(&path)?;
+        let headers = HeaderMap::new();
+        let data = retry(
+            &uploader.config().retry,
+            |_| {},
+            |_| uploader.transport().get_bytes(&object, &headers, 1 << 20),
+        )
+        .await?;
+        // denied or absent is definitive, a transient probe must leave the cache empty
+        match data {
+            ObjectReply::Found(bytes) => {
+                Ok::<_, eyre::Report>(serde_json::from_slice::<Value>(&bytes)?)
+            }
+            ObjectReply::Forbidden(_) | ObjectReply::Missing(_) => Ok(Value::Null),
+        }
     };
     let allowed = cell
-        .get_or_init(|| async {
-            if !get(bucket.to_owned())
-                .await
-                .is_some_and(|p| compatible(bucket, &p))
-            {
-                return false;
+        .get_or_try_init(|| async {
+            if !compatible(bucket, &get(bucket.to_owned()).await?) {
+                return Ok::<_, eyre::Report>(false);
             }
             let query = REQUIRED.map(|p| format!("permissions={p}")).join("&");
-            let Some(reply) = get(format!("{bucket}/iam/testPermissions?{query}")).await else {
-                return false;
-            };
-            reply["permissions"].as_array().is_some_and(|grants| {
+            let reply = get(format!("{bucket}/iam/testPermissions?{query}")).await?;
+            Ok(reply["permissions"].as_array().is_some_and(|grants| {
                 REQUIRED
                     .iter()
                     .all(|wanted| grants.iter().any(|p| p == wanted))
-            })
+            }))
         })
-        .await;
+        .await
+        .ok()?;
     allowed.then_some(StagingAllowed(()))
 }
 
@@ -96,9 +100,11 @@ pub(super) async fn inspect(
     uploader: &Uploader,
     stage: &GcsObjectTarget,
     record: &Record,
-) -> Result<Generation> {
-    let info = head(uploader, stage, None).await?.into_found()?;
-    Ok(owned(&info, record)?.generation)
+) -> Result<Option<Generation>> {
+    match head(uploader, stage, None).await? {
+        ObjectReply::Missing(_) => Ok(None),
+        reply => Ok(Some(owned(&reply.into_found()?, record)?.generation)),
+    }
 }
 
 pub(super) async fn cleanup(
@@ -126,33 +132,41 @@ pub(super) async fn cleanup(
         id.bucket,
         encode_query_component(id.object.as_str())
     ))?;
-    let req = WriteRequest::new(
-        WriteMethod::Delete,
-        &url,
-        &endpoint.auth,
-        WriteBody::empty(),
-    );
-    let reply = uploader
-        .transport()
-        .send_write(req)
-        .await
-        .map_err(|_| eyre!("GCS stage cleanup failed"))?;
-    ensure!(
-        matches!(reply.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
-        "GCS stage cleanup returned {}",
-        reply.status
-    );
-    Ok(())
+    retry(
+        &uploader.config().retry,
+        |_| {},
+        |_| async {
+            let req = WriteRequest::new(
+                WriteMethod::Delete,
+                &url,
+                &endpoint.auth,
+                WriteBody::empty(),
+            );
+            let reply = uploader.transport().send_write(req).await?;
+            match reply.status {
+                StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+                status if is_retryable_status(status) || reply.has_transient_token_error() => {
+                    Err(AttemptError::transient("GCS stage cleanup failed"))
+                }
+                status => Err(AttemptError::fatal(eyre!(
+                    "GCS stage cleanup returned {status}"
+                ))),
+            }
+        },
+    )
+    .await
+    .map_err(crate::retry::GaveUp::into_report)
 }
 
 pub(super) enum Reply {
     Published(UploadOutcome),
     Ambiguous,
     Rejected(StatusCode),
+    Deferred(StatusCode),
 }
 
 pub(super) async fn publish(
-    p: &Publication,
+    p: &mut Publication,
     permit: &StagingAllowed,
     stage: &GcsObjectTarget,
     generation: Generation,
@@ -175,19 +189,22 @@ pub(super) async fn publish(
     let pin = generation.to_string();
     let body = json!({"sourceObjects":[{"name":stage.identity().object.as_str(),"generation":pin,"objectPreconditions":{"ifGenerationMatch":pin}}],
         "destination":p.destination(),"deleteSourceObjects":true});
-    let mut req = WriteRequest::new(
-        WriteMethod::Post,
-        &url,
-        &p.endpoint.auth,
-        WriteBody::unsigned(Bytes::from(serde_json::to_vec(&body)?)),
-    );
-    req.headers
-        .insert("content-type", "application/json".parse()?);
-    let Ok(reply) = p.send_unstoppable(req).await else {
-        return Ok(Reply::Ambiguous);
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse()?);
+    let reply = match p
+        .post(
+            &url,
+            headers,
+            WriteBody::unsigned(Bytes::from(serde_json::to_vec(&body)?)),
+        )
+        .await
+    {
+        Post::Response(reply) => reply,
+        Post::Deferred(status) => return Ok(Reply::Deferred(status)),
+        Post::Ambiguous => return Ok(Reply::Ambiguous),
     };
     if reply.status.is_success() {
-        let Ok(info) = resource(&reply.body, target, None) else {
+        let Ok(info) = resource(&reply.body, &p.plan.target, None) else {
             return Ok(Reply::Ambiguous);
         };
         let receipt = owned(&info, record)?;
@@ -197,7 +214,7 @@ pub(super) async fn publish(
         }));
     }
     if reply.status == StatusCode::PRECONDITION_FAILED
-        && inspect(&p.uploader, stage, record).await.ok() == Some(generation)
+        && inspect(&p.uploader, stage, record).await.ok().flatten() == Some(generation)
     {
         return Ok(Reply::Published(UploadOutcome::Conflict));
     }
@@ -222,6 +239,7 @@ mod tests {
             ),
             ("versioning", json!({"enabled":true})),
             ("autoclass", json!({"enabled":true})),
+            ("hierarchicalNamespace", json!({"enabled":true})),
             ("retentionPolicy", json!({})),
             ("defaultEventBasedHold", json!(true)),
             ("objectRetention", json!({})),

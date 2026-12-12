@@ -308,6 +308,11 @@ impl Plan {
     }
 }
 
+pub(super) fn multipart(uploader: &Uploader, len: u64) -> bool {
+    let single = uploader.config().single_put_max.get().min(SINGLE);
+    !(len <= single && uploader.pool_fits(len) || len <= CHUNK && uploader.pool_fits(CHUNK))
+}
+
 pub(super) fn prepare(
     uploader: &Uploader,
     job: UploadJob,
@@ -320,7 +325,7 @@ pub(super) fn prepare(
     // after a forced single-PUT cutoff, keep a file that fits one replay window on the stream path
     let (method, reads) = if len <= plan.single && uploader.pool_fits(len) {
         (UploadMethod::Single, PartReads::Buffered)
-    } else if len > CHUNK || !uploader.pool_fits(CHUNK) {
+    } else if multipart(uploader, len) {
         let cfg = uploader.config();
         let layout = match terms.part_size {
             Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs)?,
@@ -399,6 +404,9 @@ pub(super) async fn file(
     lane: Option<Arc<LargeLane>>,
     signal: Arc<FailureSignal>,
 ) -> Result<SessionRun> {
+    if signal.is_stopped() {
+        return Ok(SessionRun::Interrupted);
+    }
     let PreparedKind::Gcs(plan) = &mut init.prepared.kind else {
         unreachable!()
     };
@@ -410,7 +418,11 @@ pub(super) async fn file(
     match init.prepared.method {
         UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
             let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
-                compose::eligible(&init.uploader, &plan.target).await
+                tokio::select! {
+                    biased;
+                    () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
+                    eligible = compose::eligible(&init.uploader, &plan.target) => eligible,
+                }
             } else {
                 None
             };
@@ -565,6 +577,12 @@ impl Origin<'_> {
     }
 }
 
+enum Post {
+    Response(Box<WriteResponse>),
+    Deferred(StatusCode),
+    Ambiguous,
+}
+
 struct Publication {
     uploader: Uploader,
     plan: Plan,
@@ -575,7 +593,7 @@ struct Publication {
     activity: Option<Arc<PlanActivity>>,
     stop: Option<Arc<FailureSignal>>,
     sent: Arc<AtomicU64>,
-    confirmed: u64,
+    confirmed: AtomicU64,
     retries: u32,
     started: Instant,
 }
@@ -600,7 +618,7 @@ impl Publication {
             stop,
             marker: WriteMarker::new(),
             sent: Arc::default(),
-            confirmed: 0,
+            confirmed: AtomicU64::new(0),
             retries: 0,
             started: Instant::now(),
         })
@@ -610,10 +628,9 @@ impl Publication {
         self.stop.as_ref().is_some_and(|stop| stop.is_stopped())
     }
 
-    fn confirm_up_to(&mut self, offset: u64) {
-        let delta = offset.saturating_sub(self.confirmed);
+    fn confirm_up_to(&self, offset: u64) {
+        let delta = offset.saturating_sub(self.confirmed.fetch_max(offset, Ordering::Relaxed));
         if delta > 0 {
-            self.confirmed = offset;
             self.uploader
                 .inner
                 .bytes_confirmed
@@ -681,6 +698,41 @@ impl Publication {
             .await?
             .expect("no stop signal");
         Ok(response)
+    }
+
+    // only an explicit refusal permits another POST, a lost response requires reconciliation
+    async fn post(&mut self, url: &RedactedUrl, headers: HeaderMap, body: WriteBody) -> Post {
+        let policy = &self.uploader.config().retry;
+        let mut attempt = 0;
+        loop {
+            let mut req =
+                WriteRequest::new(WriteMethod::Post, url, &self.endpoint.auth, body.clone());
+            req.headers = headers.clone();
+            let Ok(reply) = self.send_unstoppable(req).await else {
+                return Post::Ambiguous;
+            };
+            if !(reply.status == StatusCode::TOO_MANY_REQUESTS
+                || reply.has_transient_token_error()
+                || reply.status == StatusCode::CONFLICT
+                    && reply.body.windows(16).any(|w| w == b"OperationAborted"))
+            {
+                return Post::Response(Box::new(reply));
+            }
+            if attempt >= policy.max_retries {
+                return Post::Deferred(reply.status);
+            }
+            attempt += 1;
+            self.retries += 1;
+            let sleep = tokio::time::sleep(policy.delay(attempt, None));
+            if let Some(stop) = &self.stop {
+                tokio::select! {
+                    () = stop.wait_stopped() => return Post::Deferred(reply.status),
+                    () = sleep => {}
+                }
+            } else {
+                sleep.await;
+            }
+        }
     }
 
     async fn settle(&self, size: u64, crc: Crc32c) -> Result<UploadOutcome> {
@@ -854,7 +906,7 @@ impl Publication {
         if matches!(outcome, UploadOutcome::GcsUploaded { .. }) {
             self.confirm_up_to(size);
         }
-        let confirmed_bytes = self.confirmed;
+        let confirmed_bytes = self.confirmed.load(Ordering::Relaxed);
         let blake3 = blake3.filter(|_| outcome.holds_source());
         let mut cleanup_pending = None;
         if let Some(directory) = &self.uploader.config().gcs_sidecars
@@ -902,6 +954,72 @@ impl Publication {
 mod tests {
     use super::*;
     use crate::gcs::GcsBucketTarget;
+    #[tokio::test]
+    async fn stop_cancels_policy_and_checksum_probes() -> Result<()> {
+        use crate::gcs_auth::GcsTokenProvider;
+        use crate::source::BearerToken;
+        use crate::transport::{Transport, TransportConfig};
+        use crate::upload::{self, ContentDigest, StateDir, UploadConfig, UploadSource};
+        use tokio::net::TcpListener;
+        for policy in [
+            GcsWritePolicy::SkipIfChecksumMatches,
+            GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("file");
+            std::fs::File::create(&path)?.set_len(17 << 20)?;
+            let socket = TcpListener::bind("127.0.0.1:0").await?;
+            let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+            let transport = Transport::with_gcs_write_emulator(
+                TransportConfig::default(),
+                socket.local_addr()?,
+                &provider,
+            )?;
+            let state = dir.path().join("state");
+            let u = Uploader::with_transport(
+                transport,
+                UploadConfig::new(StateDir::new(&state)?),
+                upload::silent(),
+            );
+            let target = GcsBucketTarget::new(
+                "bucket".parse()?,
+                GcsAuth::Bearer(BearerAuth::Provider(provider)),
+            )
+            .object("key".parse()?);
+            let prepared = u.prepare(UploadJob {
+                target: UploadTarget::gcs(target, policy),
+                source: UploadSource::open(path)?,
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            })?;
+            let init = SessionInit {
+                uploader: u,
+                prepared,
+                metadata: ObjectMetadata::new(),
+                hashed_ahead: None,
+                whole_tree: None,
+                activity: None,
+                hash_alloc: None,
+            };
+            let signal = Arc::new(FailureSignal::new());
+            let stopped = async {
+                let (socket, _) = socket.accept().await.unwrap();
+                signal.stop_only();
+                socket
+            };
+            let (reply, _socket) = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    file(init, None, signal.clone())
+                ),
+                stopped
+            );
+            assert!(matches!(reply, Ok(Ok(SessionRun::Interrupted))));
+            assert!(!state.exists() || std::fs::read_dir(state)?.next().is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn conditions_and_receipts_cannot_use_a_zero_generation() {
         let g = Generation::try_from(17).unwrap();

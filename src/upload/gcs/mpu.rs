@@ -1,6 +1,7 @@
 //! Parallel XML parts and recovery of the one call allowed to publish a destination
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,11 +17,11 @@ use super::compose::{self, StagingAllowed};
 use super::journal::{Binding, Commit, Decision, Fingerprint, Owned, Part, Phase, Record};
 use super::{
     Confirmation, Crc32c, Endpoint, FailureSignal, GcsBucketTarget, GcsObjectTarget, GcsReceipt,
-    GcsWritePolicy, LargeLane, ObjectReply, Origin, PartPlan, PreparedKind, Publication,
+    GcsWritePolicy, LargeLane, ObjectReply, Origin, PartPlan, Post, PreparedKind, Publication,
     RedactedUrl, SessionInit, SessionRun, UploadOutcome, Uploader, WriteBody, WriteMethod,
     WriteRequest, encode_query_component, head,
 };
-use crate::retry::{AttemptError, is_retryable_status, retry};
+use crate::retry::{AttemptError, GaveUp, is_retryable_status, retry};
 use crate::s3proto::{
     CompletePart, ETag, ListedPart, ListedUpload, PartNumber, S3Reply, UploadId,
     complete_multipart_upload_body, parse_complete_multipart_upload,
@@ -190,30 +191,27 @@ async fn list_parts(
 }
 
 async fn initiate(
-    p: &Publication,
+    p: &mut Publication,
     target: &GcsObjectTarget,
     staging: bool,
 ) -> Result<Result<UploadId, StatusCode>> {
     let url = RedactedUrl::parse(&format!("{}?uploads", p.endpoint.object(target)?.expose()))?;
-    let mut req = WriteRequest::new(
-        WriteMethod::Post,
-        &url,
-        &p.endpoint.auth,
-        WriteBody::empty(),
-    );
-    req.headers = p.xml_headers()?;
+    let mut headers = p.xml_headers()?;
     if staging {
-        req.headers
-            .insert("x-goog-storage-class", "STANDARD".parse()?);
+        headers.insert("x-goog-storage-class", "STANDARD".parse()?);
     }
-    if let Ok(reply) = p.send_unstoppable(req).await {
-        if reply.status.is_client_error() && reply.status != StatusCode::REQUEST_TIMEOUT {
-            return Ok(Err(reply.status));
-        }
-        if reply.status.is_success()
-            && let Ok(S3Reply::Success(id)) = parse_initiate_multipart_upload(&reply.body)
-        {
-            return Ok(Ok(id));
+    match p.post(&url, headers, WriteBody::empty()).await {
+        Post::Deferred(status) => return Ok(Err(status)),
+        Post::Ambiguous => {}
+        Post::Response(reply) => {
+            if reply.status.is_client_error() && reply.status != StatusCode::REQUEST_TIMEOUT {
+                return Ok(Err(reply.status));
+            }
+            if reply.status.is_success()
+                && let Ok(S3Reply::Success(id)) = parse_initiate_multipart_upload(&reply.body)
+            {
+                return Ok(Ok(id));
+            }
         }
     }
     bail!(
@@ -232,7 +230,11 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
-    async fn send(&self, id: &UploadId, n: PartNumber) -> Result<(Part, u32)> {
+    async fn send(
+        &self,
+        id: &UploadId,
+        n: PartNumber,
+    ) -> Result<ControlFlow<PartNumber, (Part, u32)>> {
         let (offset, size) = self.layout.range(n);
         let bytes = super::stream::read(self.p, self.file, offset, size).await?;
         let tree = self.tree;
@@ -248,7 +250,7 @@ impl Transfer<'_> {
         let p = self.p;
         let url = url(&p.endpoint, self.target, id, &format!("partNumber={n}&"))?;
         let mut retries = 0;
-        let reply = retry(
+        let reply = match retry(
             &p.uploader.config().retry,
             |_| retries += 1,
             |_| async {
@@ -278,7 +280,11 @@ impl Transfer<'_> {
             },
         )
         .await
-        .map_err(|_| eyre!("GCS part {n} failed"))?;
+        {
+            Ok(reply) => reply,
+            Err(GaveUp::Exhausted(_)) => return Ok(ControlFlow::Break(n)),
+            Err(GaveUp::Fatal(_)) => bail!("GCS part {n} failed"),
+        };
         ensure!(
             reply.status.is_success(),
             "GCS part {n} returned {}",
@@ -293,7 +299,7 @@ impl Transfer<'_> {
             .filter(|e| !e.contains(id.as_str()))
             .ok_or_else(|| eyre!("missing GCS part ETag"))?
             .parse()?;
-        Ok((
+        Ok(ControlFlow::Continue((
             Part {
                 number: n,
                 size,
@@ -303,7 +309,7 @@ impl Transfer<'_> {
                 file_digest,
             },
             retries,
-        ))
+        )))
     }
 }
 
@@ -311,10 +317,11 @@ enum Finish {
     Accepted(Option<Generation>),
     Ambiguous,
     Rejected,
+    Deferred(StatusCode),
 }
 
 async fn complete(
-    p: &Publication,
+    p: &mut Publication,
     target: &GcsObjectTarget,
     id: &UploadId,
     r: &Record,
@@ -331,16 +338,15 @@ async fn complete(
         .collect::<Vec<_>>();
     let body = complete_multipart_upload_body(&parts)?;
     let url = url(&p.endpoint, target, id, "")?;
-    let mut req = WriteRequest::new(
-        WriteMethod::Post,
-        &url,
-        &p.endpoint.auth,
-        WriteBody::unsigned(body.into()),
-    );
-    req.headers
-        .insert("content-type", "application/xml".parse()?);
-    let Ok(reply) = p.send_unstoppable(req).await else {
-        return Ok(Finish::Ambiguous);
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/xml".parse()?);
+    let reply = match p
+        .post(&url, headers, WriteBody::unsigned(body.into()))
+        .await
+    {
+        Post::Response(reply) => reply,
+        Post::Deferred(status) => return Ok(Finish::Deferred(status)),
+        Post::Ambiguous => return Ok(Finish::Ambiguous),
     };
     if reply.status.is_server_error() || reply.status == StatusCode::REQUEST_TIMEOUT {
         return Ok(Finish::Ambiguous);
@@ -361,6 +367,7 @@ async fn complete(
                     .transpose()?,
             ))
         }
+        Ok(S3Reply::Error(e)) if e.is_transient() => Ok(Finish::Ambiguous),
         Ok(S3Reply::Error(_)) => Ok(Finish::Rejected),
         Err(_) => Ok(Finish::Ambiguous),
     }
@@ -381,7 +388,9 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    async fn send_parts(&mut self, id: &UploadId) -> Result<()> {
+    async fn send_parts(&mut self, id: &UploadId) -> Result<ControlFlow<PartNumber>> {
+        let mut confirmed: u64 = self.r.parts.values().map(|part| part.size).sum();
+        self.p.confirm_up_to(confirmed);
         let transfer = Transfer {
             p: &self.p,
             target: &self.target,
@@ -402,8 +411,13 @@ impl Run<'_> {
         let mut last = Instant::now();
         let mut retries = 0;
         while let Some(reply) = sent.next().await {
-            let (part, count) = reply?;
+            let (part, count) = match reply? {
+                ControlFlow::Break(n) => return Ok(ControlFlow::Break(n)),
+                ControlFlow::Continue(pair) => pair,
+            };
             retries += count;
+            confirmed += part.size;
+            self.p.confirm_up_to(confirmed);
             if let Some(a) = &self.init.hash_alloc {
                 a.release_part(part.size);
             }
@@ -419,7 +433,7 @@ impl Run<'_> {
         self.p.retries += retries;
         self.file.source().check_unchanged()?;
         self.r.proof()?;
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 
     async fn cleanup(
@@ -449,6 +463,18 @@ impl Run<'_> {
             }
         }
         self.r.close(&self.lock, result).await
+    }
+
+    async fn fail(
+        &mut self,
+        owned: Owned,
+        id: Option<&UploadId>,
+        error: eyre::Report,
+    ) -> Result<UploadOutcome> {
+        if let Err(cleanup) = self.cleanup(owned, Decision::Failed, id).await {
+            bail!("{error}, cleanup pending: {cleanup}")
+        }
+        Err(error)
     }
 
     async fn settle(
@@ -492,59 +518,66 @@ impl Run<'_> {
             .as_ref()
             .ok_or_else(|| eyre!("GCS staging no longer allowed, guarded upload retained"))?;
         if let Err(error) = self.file.source().check_unchanged() {
-            self.cleanup(Owned::Stage(g), Decision::Failed, None)
-                .await?;
-            return Err(error);
+            return self.fail(Owned::Stage(g), None, error).await;
         }
         ensure!(!self.p.is_stopped(), "GCS upload stopped");
         self.r.persist(&self.lock, Phase::Publishing(g)).await?;
-        let outcome = match compose::publish(&self.p, permit, &self.target, g, &self.r).await? {
+        let outcome = match compose::publish(&mut self.p, permit, &self.target, g, &self.r).await? {
             compose::Reply::Published(outcome) => Some(outcome),
             compose::Reply::Ambiguous => None,
+            compose::Reply::Deferred(status) => {
+                self.r.persist(&self.lock, Phase::Staged(g)).await?;
+                bail!("GCS compose deferred ({status}), verified stage retained for retry")
+            }
             compose::Reply::Rejected(status) => {
-                self.cleanup(Owned::Stage(g), Decision::Failed, None)
-                    .await?;
-                bail!(
+                let error = eyre!(
                     "GCS compose rejected ({status}), check the source generation and destination policy"
-                )
+                );
+                return self.fail(Owned::Stage(g), None, error).await;
             }
         };
         self.settle(Commit::Compose(g), outcome).await
     }
 
     async fn staged(&mut self, pin: Option<Generation>) -> Result<UploadOutcome> {
-        let Ok(g) = compose::inspect(&self.p.uploader, &self.target, &self.r)
-            .await
-            .and_then(|g| {
-                ensure!(pin.is_none_or(|p| p == g), "GCS stage was replaced");
-                Ok(g)
-            })
-        else {
-            return Ok(UploadOutcome::Unknown {
-                reason: "could not verify GCS stage after completion, journal retained".into(),
-            });
-        };
-        self.r.persist(&self.lock, Phase::Staged(g)).await?;
-        self.publish(g).await
+        if let Ok(Some(g)) = compose::inspect(&self.p.uploader, &self.target, &self.r).await
+            && pin.is_none_or(|p| p == g)
+        {
+            self.r.persist(&self.lock, Phase::Staged(g)).await?;
+            return self.publish(g).await;
+        }
+        Ok(UploadOutcome::Unknown {
+            reason: "could not verify GCS stage after completion, journal retained".into(),
+        })
     }
 
     async fn transfer(&mut self, id: UploadId, f: Fingerprint) -> Result<UploadOutcome> {
-        if let Err(e) = self.send_parts(&id).await {
-            if self.p.is_stopped() {
+        match self.send_parts(&id).await {
+            Ok(ControlFlow::Break(n)) => {
                 self.lock.save(&self.r).await?;
-            } else {
-                self.cleanup(Owned::Upload(f), Decision::Failed, Some(&id))
-                    .await?;
+                bail!("GCS part {n} exhausted retries, upload retained for resume")
             }
-            return Err(e);
+            _ if self.p.is_stopped() => {
+                self.lock.save(&self.r).await?;
+                bail!("GCS upload stopped")
+            }
+            Err(e) => return self.fail(Owned::Upload(f), Some(&id), e).await,
+            Ok(ControlFlow::Continue(())) => {}
         }
-        ensure!(!self.p.is_stopped(), "GCS upload stopped");
         self.r.persist(&self.lock, Phase::Finalizing(f)).await?;
-        let result = complete(&self.p, &self.target, &id, &self.r).await?;
+        let result = complete(&mut self.p, &self.target, &id, &self.r).await?;
+        if let Finish::Deferred(status) = result {
+            self.r.persist(&self.lock, Phase::Sending(f)).await?;
+            bail!("GCS complete deferred ({status}), parts retained for retry")
+        }
         if matches!(result, Finish::Rejected) {
-            self.cleanup(Owned::Upload(f), Decision::Failed, Some(&id))
-                .await?;
-            bail!("GCS XML complete rejected")
+            return self
+                .fail(
+                    Owned::Upload(f),
+                    Some(&id),
+                    eyre!("GCS XML complete rejected"),
+                )
+                .await;
         }
         let pin = match result {
             Finish::Accepted(g) => g,
@@ -572,6 +605,27 @@ impl Run<'_> {
         }
     }
 
+    async fn resume(&mut self, f: Fingerprint) -> Result<UploadOutcome> {
+        ensure!(
+            !self.r.staged() || self.permit.is_some(),
+            "GCS staging no longer allowed, use uploads abort to release saved parts"
+        );
+        let Some(id) = rediscover(&self.p.uploader, &self.p.plan.bucket(), &self.target, f).await?
+        else {
+            bail!(
+                "journaled GCS upload not found, use uploads abort --include-journaled to retire it"
+            )
+        };
+        let remote = list_parts(&self.p, &self.target, &id).await?;
+        self.r.parts.retain(|n, local| {
+            remote
+                .get(n)
+                .is_some_and(|r| r.size == local.size && r.etag == local.etag)
+        });
+        self.r.persist(&self.lock, Phase::Sending(f)).await?;
+        self.transfer(id, f).await
+    }
+
     async fn run(&mut self) -> Result<UploadOutcome> {
         match self.r.phase {
             Phase::Planned => {
@@ -579,9 +633,16 @@ impl Run<'_> {
                     !self.r.staged() || self.permit.is_some(),
                     "GCS staging unavailable"
                 );
-                self.file.source().check_unchanged()?;
+                if let Err(e) = self.file.source().check_unchanged() {
+                    self.lock.remove()?;
+                    return Err(e);
+                }
+                if self.p.is_stopped() {
+                    self.lock.remove()?;
+                    bail!("GCS upload stopped")
+                }
                 self.r.persist(&self.lock, Phase::Initiating).await?;
-                let id = match initiate(&self.p, &self.target, self.r.staged()).await? {
+                let id = match initiate(&mut self.p, &self.target, self.r.staged()).await? {
                     Ok(id) => id,
                     Err(status) => {
                         self.r.close(&self.lock, Decision::Failed).await?;
@@ -596,32 +657,22 @@ impl Run<'_> {
                 "prior GCS initiation unconfirmed, check uploads list for an unclaimed upload of {}",
                 self.target.identity().object
             ),
-            Phase::Sending(f) => {
-                ensure!(
-                    !self.r.staged() || self.permit.is_some(),
-                    "GCS staging no longer allowed, use uploads abort to release saved parts"
-                );
-                let Some(id) =
-                    rediscover(&self.p.uploader, &self.p.plan.bucket(), &self.target, f).await?
-                else {
-                    bail!(
-                        "journaled GCS upload not found, use uploads abort --include-journaled to retire it"
-                    )
-                };
-                let remote = list_parts(&self.p, &self.target, &id).await?;
-                self.r.parts.retain(|n, local| {
-                    remote
-                        .get(n)
-                        .is_some_and(|r| r.size == local.size && r.etag == local.etag)
-                });
-                self.transfer(id, f).await
+            Phase::Sending(f) => self.resume(f).await,
+            // only the private object could have committed here
+            Phase::Finalizing(f) if self.r.staged() => {
+                match compose::inspect(&self.p.uploader, &self.target, &self.r).await? {
+                    Some(g) => {
+                        self.r.persist(&self.lock, Phase::Staged(g)).await?;
+                        self.publish(g).await
+                    }
+                    None => self.resume(f).await,
+                }
             }
-            Phase::Finalizing(_) if self.r.staged() => self.staged(None).await,
             Phase::VerifyingStage(g) => self.staged(Some(g)).await,
             Phase::Finalizing(f) => self.settle(Commit::Direct(f), None).await,
             Phase::Staged(g) => {
                 ensure!(
-                    compose::inspect(&self.p.uploader, &self.target, &self.r).await? == g,
+                    compose::inspect(&self.p.uploader, &self.target, &self.r).await? == Some(g),
                     "GCS source generation changed"
                 );
                 self.publish(g).await
@@ -691,21 +742,38 @@ pub(super) async fn file(
         || init.uploader.config().gcs_sidecars.is_some())
     .then(|| PartTree::new(layout.len(), layout.part_size()))
     .transpose()?;
-    let r = if let Some(r) = Record::read(lock.path())? {
+    let r = if let Some(r) = Record::read(lock.path())?.filter(|r| r.phase != Phase::Planned) {
         ensure!(
             r.matches(&binding),
             "GCS journal binding mismatch, check the source, policy, metadata and layout"
         );
         r
     } else {
-        if plan.policy == GcsWritePolicy::SkipIfChecksumMatches
-            && let ObjectReply::Found(info) = head(&p.uploader, &plan.target, None).await?
-            && let Some(receipt) = info.candidate(source.len(), &p.metadata)
-            && let Some(output) =
-                super::stream::compare_multipart(&init, &mut p, &file, layout, receipt).await?
-        {
-            lock.remove()?;
-            return Ok(SessionRun::Finished(Box::new(output)));
+        if plan.policy == GcsWritePolicy::SkipIfChecksumMatches {
+            let compare = async {
+                if let ObjectReply::Found(info) = head(&p.uploader, &plan.target, None).await?
+                    && let Some(receipt) = info.candidate(source.len(), &p.metadata)
+                {
+                    return super::stream::compare_multipart(&init, &mut p, &file, layout, receipt)
+                        .await;
+                }
+                Ok(None)
+            };
+            let result = tokio::select! {
+                biased;
+                () = signal.wait_stopped() => Err(eyre!("GCS comparison stopped")),
+                result = compare => result,
+            };
+            if signal.is_stopped() {
+                lock.remove()?;
+                return Ok(SessionRun::Interrupted);
+            }
+            if !matches!(result, Ok(None)) {
+                lock.remove()?;
+            }
+            if let Some(output) = result? {
+                return Ok(SessionRun::Finished(Box::new(output)));
+            }
         }
         let r = Record::new(binding);
         lock.save(&r).await?;
@@ -842,10 +910,10 @@ impl Uploader {
                     .find(|x| x.key == xml_key && Fingerprint::of(&target, &x.upload_id) == id)
             });
             let kind = match r.phase {
+                Phase::Finalizing(_) if r.staged() => GcsUploadKind::LocalStaged,
                 Phase::Publishing(_)
                 | Phase::Unknown(_)
                 | Phase::Settling(_)
-                | Phase::VerifyingStage(_)
                 | Phase::Finalizing(_) => GcsUploadKind::Unknown,
                 Phase::Initiating => GcsUploadKind::Initiating,
                 _ if r.staged() => GcsUploadKind::LocalStaged,
@@ -926,7 +994,16 @@ impl Uploader {
                     "GCS upload changed since listing"
                 );
                 let target = r.xml(bucket)?;
-                match r.phase {
+                let phase = match r.phase {
+                    Phase::Finalizing(f) if r.staged() => {
+                        match compose::inspect(self, &target, &r).await? {
+                            Some(g) => Phase::VerifyingStage(g),
+                            None => Phase::Sending(f),
+                        }
+                    }
+                    phase => phase,
+                };
+                match phase {
                     Phase::Unknown(_)
                     | Phase::Settling(_)
                     | Phase::Publishing(_)
@@ -944,7 +1021,7 @@ impl Uploader {
                     Phase::VerifyingStage(g)
                     | Phase::Staged(g)
                     | Phase::CleanupPending(Owned::Stage(g), _) => {
-                        if matches!(r.phase, Phase::VerifyingStage(_) | Phase::Staged(_)) {
+                        if matches!(phase, Phase::VerifyingStage(_) | Phase::Staged(_)) {
                             r.persist(
                                 &lock,
                                 Phase::CleanupPending(Owned::Stage(g), Decision::Failed),

@@ -60,6 +60,14 @@ pub(super) struct Binding {
     count: u16,
 }
 
+// scope the scan before parsing so an unreadable journal only blocks its own bucket
+fn bucket_prefix(bucket: &str) -> String {
+    format!(
+        "gcs-{}-",
+        hash("blob-beam GCS journal bucket v1", &[bucket])
+    )
+}
+
 fn name(bucket: &str, key: &str, source: Blake3Hex, whole: bool, offset: u64, len: u64) -> String {
     let range = if whole {
         "whole".to_owned()
@@ -70,7 +78,7 @@ fn name(bucket: &str, key: &str, source: Blake3Hex, whole: bool, offset: u64, le
         "blob-beam GCS XML journal v1",
         &[bucket, key, &source.to_string(), &range],
     );
-    format!("gcs-{h}")
+    format!("{}{h}", bucket_prefix(bucket))
 }
 
 pub(super) fn job_name(target: &GcsObjectTarget, source: &UploadSource) -> String {
@@ -352,13 +360,14 @@ impl Record {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
+        let prefix = bucket_prefix(bucket.as_str());
         let mut records = Vec::new();
         for entry in entries {
             let path = entry?.path();
             if path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with("gcs-") && s.ends_with(".json"))
+                .is_some_and(|s| s.starts_with(&prefix) && s.ends_with(".json"))
                 && let Some(r) = Self::read(&path)?
                 && r.binding.bucket == bucket.as_str()
             {

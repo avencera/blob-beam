@@ -938,6 +938,22 @@ fn print_report(report: &DownloadReport) {
     println!("{line}");
 }
 
+fn cleanup_message(outcome: &UploadOutcome, pending: &crate::upload::CleanupRef) -> String {
+    let status = match outcome {
+        UploadOutcome::Conflict => "the write condition failed",
+        UploadOutcome::Unknown { .. } => "the write outcome is unknown",
+        _ => "confirmed",
+    };
+    match pending {
+        crate::upload::CleanupRef::GcsJournal(name) => format!(
+            "{status}, GCS cleanup pending in {name}. Use uploads abort --include-journaled"
+        ),
+        crate::upload::CleanupRef::Sidecar(_) => {
+            format!("{status}, but the local receipt could not be saved")
+        }
+    }
+}
+
 fn print_upload(report: &UploadReport) {
     let object = format!(
         "{} ({:.1} MB) to {}",
@@ -1564,8 +1580,8 @@ impl Cli {
                 } else {
                     print_upload(&report);
                 }
-                if report.cleanup_pending.is_some() {
-                    bail!("{display}: confirmed, but the local receipt could not be saved")
+                if let Some(pending) = &report.cleanup_pending {
+                    bail!("{display}: {}", cleanup_message(&report.outcome, pending))
                 }
                 match &report.outcome {
                     UploadOutcome::Uploaded { .. }
@@ -1699,7 +1715,7 @@ impl Cli {
                         .filter(|o| o.cleanup_pending.is_some())
                         .count();
                     bail!(
-                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects, {pending} local receipts pending",
+                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects, {pending} objects need cleanup",
                         report.objects.len()
                     );
                 }
@@ -1835,6 +1851,20 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn conflict_with_cleanup_never_claims_success() {
+        let message = cleanup_message(
+            &UploadOutcome::Conflict,
+            &crate::upload::CleanupRef::GcsJournal("gcs-test".into()),
+        );
+        assert!(
+            message.contains("condition failed")
+                && message.contains("cleanup")
+                && !message.contains("confirmed"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn put_help_documents_path_style_environment() {
