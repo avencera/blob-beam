@@ -171,7 +171,8 @@ impl AltsHandshakeConfig {
             if let Some(result) = response.result {
                 return self.finish(result, peer, &input);
             }
-            if consumed == 0 && output.is_empty() {
+            // a partial flight can need more bytes before the handshaker consumes any
+            if consumed == 0 && output.is_empty() && input.is_empty() {
                 return Err(Failure::Stalled);
             }
             let started = Instant::now();
@@ -345,6 +346,47 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn split_peer_flight_can_require_more_bytes_without_consuming_any() {
+        let config = AltsHandshakeConfig::new("storage").unwrap();
+        let (peer, mut remote) = duplex(128);
+        let (tx, mut rx) = mpsc::channel::<HandshakerReq>(2);
+        let (responses, replies) = mpsc::channel(2);
+        let script = async {
+            remote.write_all(b"a").await.unwrap();
+            responses.send(Ok(response())).await.unwrap();
+            let Some(Step::Next(first)) = rx.recv().await.unwrap().req else {
+                panic!()
+            };
+            assert_eq!(first.in_bytes, b"a");
+            remote.write_all(b"b").await.unwrap();
+            responses
+                .send(Ok(HandshakerResp {
+                    out_frames: vec![],
+                    ..response()
+                }))
+                .await
+                .unwrap();
+            let Some(Step::Next(second)) = rx.recv().await.unwrap().req else {
+                panic!()
+            };
+            assert_eq!(second.in_bytes, b"ab");
+            responses
+                .send(Ok(HandshakerResp {
+                    bytes_consumed: 2,
+                    result: Some(success()),
+                    ..response()
+                }))
+                .await
+                .unwrap();
+        };
+        let (stream, ()) = tokio::join!(
+            async move { config.relay(peer, &tx, ReceiverStream::new(replies)).await },
+            script
+        );
+        assert!(stream.is_ok());
     }
 
     #[tokio::test]

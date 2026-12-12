@@ -355,6 +355,14 @@ mod tests {
     #[tokio::test]
     async fn alts_pool_binds_only_payload_calls_and_fails_before_dispatch() {
         tokio::time::timeout(Duration::from_secs(10), async {
+            let pool = Pool::new(
+                &TransportConfig {
+                    connections: 1.try_into().unwrap(),
+                    ..Default::default()
+                },
+                None,
+            );
+            let mut occupied = None;
             for allowed in [true, false] {
                 let (provider, log) = identity(allowed, "Google").await;
                 let eligible = DirectPathEligibility::admit(
@@ -374,7 +382,6 @@ mod tests {
                 );
                 let config = alts::test_support::local(local, mock::ACCOUNT);
                 let channel = eligible.dial(peer, config).await.unwrap();
-                let pool = Pool::new(&TransportConfig::default(), None);
                 if allowed {
                     for _ in 0..2 {
                         let (mut grpc, _permit) = pool.acquire_alts(&channel).await.unwrap();
@@ -397,8 +404,16 @@ mod tests {
                         assert_eq!(object.name, "x".repeat(9000));
                         assert_eq!(calls.recv().await, Some(()));
                     }
+                    occupied = Some(pool.acquire_alts(&channel).await.unwrap().1);
                 } else {
-                    assert_eq!(pool.acquire_alts(&channel).await.err(), Some(ReacquireTls));
+                    // a failed token request must not queue behind the only data permit
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(1), pool.acquire_alts(&channel))
+                            .await;
+                    assert_eq!(
+                        result.expect("blocked on data capacity").err(),
+                        Some(ReacquireTls)
+                    );
                     assert!(calls.try_recv().is_err());
                 }
                 assert_eq!(provider.token().await.unwrap().expose(), "ordinary");
@@ -412,6 +427,7 @@ mod tests {
                     1
                 );
             }
+            drop(occupied);
         })
         .await
         .unwrap();

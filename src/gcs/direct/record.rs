@@ -2,6 +2,7 @@
 
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BytesMut};
@@ -31,14 +32,16 @@ struct Epoch {
 }
 
 struct Direction {
+    secret: Arc<Zeroizing<[u8; 44]>>,
     counter: Option<u64>,
     side: u8,
     epoch: Option<Epoch>,
 }
 
 impl Direction {
-    fn new(side: u8) -> Self {
+    fn new(side: u8, secret: Arc<Zeroizing<[u8; 44]>>) -> Self {
         Self {
+            secret,
             counter: Some(0),
             side,
             epoch: None,
@@ -48,7 +51,6 @@ impl Direction {
     // the last nonce is usable exactly once, then exhaustion is permanent
     fn apply<T>(
         &mut self,
-        secret: &[u8; 44],
         operation: impl FnOnce(&LessSafeKey, Nonce) -> io::Result<T>,
     ) -> io::Result<T> {
         let n = self.counter.ok_or_else(invalid)?;
@@ -63,7 +65,7 @@ impl Direction {
         {
             let mut info = [1; 7];
             info[..6].copy_from_slice(&nonce[2..8]);
-            let kdf = hmac::Key::new(hmac::HMAC_SHA256, &secret[..32]);
+            let kdf = hmac::Key::new(hmac::HMAC_SHA256, &self.secret[..32]);
             let digest = hmac::sign(&kdf, &info);
             let key =
                 UnboundKey::new(&AES_128_GCM, &digest.as_ref()[..16]).map_err(|_| invalid())?;
@@ -72,7 +74,7 @@ impl Direction {
                 key: LessSafeKey::new(key),
             });
         }
-        for (byte, mask) in nonce.iter_mut().zip(&secret[32..]) {
+        for (byte, mask) in nonce.iter_mut().zip(&self.secret[32..]) {
             *byte ^= mask;
         }
         let result = operation(
@@ -88,9 +90,9 @@ pub(super) struct AltsStream<S>(Option<Open<S>>);
 
 struct Open<S> {
     io: S,
-    secret: Box<Zeroizing<[u8; 44]>>,
-    send: Direction,
-    recv: Direction,
+    // each half releases its own cipher, the last one erases the shared secret
+    send: Option<Direction>,
+    recv: Option<Direction>,
     payload_limit: usize,
     // pending always contains sealed bytes, never a request to seal again
     pending: BytesMut,
@@ -106,13 +108,14 @@ impl<S> AltsStream<S> {
             n => n.min(MAX_SEND),
         };
         // moving the stream between tasks must not copy the raw key
-        let mut secret = Box::new(Zeroizing::new([0; 44]));
-        secret.copy_from_slice(key.get(..44).ok_or_else(invalid)?);
+        let mut secret = Arc::new(Zeroizing::new([0; 44]));
+        Arc::get_mut(&mut secret)
+            .expect("unique allocation")
+            .copy_from_slice(key.get(..44).ok_or_else(invalid)?);
         Ok(Self(Some(Open {
             io,
-            secret,
-            send: Direction::new(0),
-            recv: Direction::new(0x80),
+            send: Some(Direction::new(0, secret.clone())),
+            recv: Some(Direction::new(0x80, secret)),
             payload_limit: total - OVERHEAD,
             pending: BytesMut::new(),
             incoming: BytesMut::from(leftover),
@@ -150,10 +153,14 @@ impl<S> Open<S> {
             .extend_from_slice(&((data.len() + 4 + TAG) as u32).to_le_bytes());
         self.pending.extend_from_slice(&6u32.to_le_bytes());
         self.pending.extend_from_slice(data);
-        let tag = self.send.apply(&self.secret, |key, nonce| {
-            key.seal_in_place_separate_tag(nonce, Aad::empty(), &mut self.pending[HEADER..])
-                .map_err(|_| invalid())
-        })?;
+        let tag = self
+            .send
+            .as_mut()
+            .ok_or(ErrorKind::BrokenPipe)?
+            .apply(|key, nonce| {
+                key.seal_in_place_separate_tag(nonce, Aad::empty(), &mut self.pending[HEADER..])
+                    .map_err(|_| invalid())
+            })?;
         self.pending.extend_from_slice(tag.as_ref());
         Ok(())
     }
@@ -173,11 +180,15 @@ impl<S> Open<S> {
         }
         let mut frame = self.incoming.split_to(len + 4);
         frame.advance(HEADER);
-        let size = self.recv.apply(&self.secret, |key, nonce| {
-            key.open_in_place(nonce, Aad::empty(), &mut frame)
-                .map(|bytes| bytes.len())
-                .map_err(|_| invalid())
-        })?;
+        let size = self
+            .recv
+            .as_mut()
+            .ok_or(ErrorKind::BrokenPipe)?
+            .apply(|key, nonce| {
+                key.open_in_place(nonce, Aad::empty(), &mut frame)
+                    .map(|bytes| bytes.len())
+                    .map_err(|_| invalid())
+            })?;
         frame.truncate(size);
         self.verified = frame;
         Ok(true)
@@ -190,7 +201,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
         cx: &mut Context<'_>,
         dst: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if dst.remaining() == 0 {
+        if dst.remaining() == 0 || self.0.as_ref().is_some_and(|open| open.recv.is_none()) {
             return Poll::Ready(Ok(()));
         }
         self.poll(|open| {
@@ -209,6 +220,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
                 ready!(Pin::new(&mut open.io).poll_read(cx, &mut buf))?;
                 if buf.filled().is_empty() {
                     return Poll::Ready(if open.incoming.is_empty() {
+                        open.recv = None;
                         Ok(())
                     } else {
                         Err(ErrorKind::UnexpectedEof.into())
@@ -239,6 +251,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AltsStream<S> {
         cx: &mut Context<'_>,
         src: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.0.as_ref().is_some_and(|open| open.send.is_none()) {
+            return Poll::Ready(Err(ErrorKind::BrokenPipe.into()));
+        }
         self.poll(|open| {
             ready!(open.drain(cx))?;
             let n = src.len().min(open.payload_limit);
@@ -255,19 +270,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AltsStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll(|open| {
+            if open.send.is_none() {
+                return Poll::Ready(Ok(()));
+            }
             ready!(open.drain(cx))?;
             Pin::new(&mut open.io).poll_flush(cx)
         })
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.0.is_none() {
-            return Poll::Ready(Ok(()));
-        }
         ready!(self.as_mut().poll_flush(cx))?;
-        ready!(self.poll(|open| Pin::new(&mut open.io).poll_shutdown(cx)))?;
-        self.0 = None;
-        Poll::Ready(Ok(()))
+        self.poll(|open| {
+            if open.send.is_some() {
+                ready!(Pin::new(&mut open.io).poll_shutdown(cx))?;
+                open.send = None;
+            }
+            Poll::Ready(Ok(()))
+        })
     }
 }
 
@@ -350,8 +369,8 @@ mod tests {
             let mut client = AltsStream::client((), &KEY, 0, &[]).unwrap().0.unwrap();
             let mut server = server((), &KEY).0.unwrap();
             for state in [&mut client, &mut server] {
-                state.send.counter = Some(start);
-                state.recv.counter = Some(start);
+                state.send.as_mut().unwrap().counter = Some(start);
+                state.recv.as_mut().unwrap().counter = Some(start);
             }
             for (out, back) in vectors {
                 client.seal(b"alts").unwrap();
@@ -399,12 +418,16 @@ mod tests {
             assert_eq!(dst, [42; 64]);
             assert!(stream.0.is_none());
             assert_eq!(
+                stream.shutdown().await.unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            assert_eq!(
                 stream.write(b"no").await.unwrap_err().kind(),
                 ErrorKind::BrokenPipe
             );
         }
         let mut stream = AltsStream::client(empty(), &KEY, 0, &[]).unwrap();
-        stream.0.as_mut().unwrap().send.counter = None;
+        stream.0.as_mut().unwrap().send.as_mut().unwrap().counter = None;
         assert!(stream.write(b"no").await.is_err());
         assert!(stream.0.is_none());
     }
@@ -430,6 +453,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_preserves_buffered_and_future_peer_records() {
+        let (io, peer) = duplex(128);
+        let mut client = AltsStream::client(io, &KEY, 0, &[]).unwrap();
+        let mut remote = server(peer, &KEY);
+        remote.write_all(b"first").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'f');
+        client.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
+        assert_eq!(
+            client.write(b"x").await.unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        let mut reply = [0; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"irst");
+        assert_eq!(remote.read(&mut reply).await.unwrap(), 0);
+        remote.write_all(b"final").await.unwrap();
+        remote.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"final");
+    }
+
+    #[tokio::test]
     async fn one_byte_writes_preserve_sealed_records_and_shutdown_drains() {
         let (io, mut peer) = duplex(1);
         let mut stream = AltsStream::client(io, &KEY, 0, &[]).unwrap();
@@ -438,7 +485,10 @@ mod tests {
             stream.flush().await.unwrap();
             stream.write_all(b"two").await.unwrap();
             stream.shutdown().await.unwrap();
-            assert!(stream.0.is_none());
+            assert_eq!(
+                stream.write(b"x").await.unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
         };
         let mut wire = Vec::new();
         let (_, received) = tokio::join!(sender, peer.read_to_end(&mut wire));

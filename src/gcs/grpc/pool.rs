@@ -54,11 +54,10 @@ impl Pool {
         &self,
         channel: &AltsChannel<'_>,
     ) -> Result<(Grpc<Payload>, OwnedSemaphorePermit), ReacquireTls> {
-        let permit = self.data_permit().await;
         let grpc = Grpc::new(channel.prepare().await?)
             .max_decoding_message_size(ENVELOPE)
             .max_encoding_message_size(ENVELOPE);
-        Ok((grpc, permit))
+        Ok((grpc, self.data_permit().await))
     }
 
     async fn data_permit(&self) -> OwnedSemaphorePermit {
