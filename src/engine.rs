@@ -842,12 +842,20 @@ impl Fetcher {
 
         // a small file of known size is one GET: no probe, no ranges, nothing to resume
         let probe = match job.size {
-            Some(size)
-                if size <= self.inner.config.min_parallel_size
-                    && !(job.object.gcs().is_some()
-                        && self.transport().uses_gcs_grpc(job.object.auth()).await?) =>
-            {
-                None
+            Some(size) if size <= self.inner.config.min_parallel_size => {
+                let uses_grpc = if job.object.gcs().is_some() {
+                    self.with_retries(job.object.url(), Some(&stats), || {
+                        self.transport().uses_gcs_grpc(job.object.auth())
+                    })
+                    .await?
+                } else {
+                    false
+                };
+                if uses_grpc {
+                    Some(self.probe(&job.object, lane).await?)
+                } else {
+                    None
+                }
             }
             _ => Some(self.probe(&job.object, lane).await?),
         };

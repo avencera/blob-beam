@@ -184,6 +184,12 @@ impl Client {
                 {
                     client.direct = None;
                 }
+                Err(ReadError::DirectUnavailable(Code::Unauthenticated)) => {
+                    return Err(AttemptError::transient(
+                        "GCS DirectPath read trailers refused authentication",
+                    )
+                    .into());
+                }
                 Err(ReadError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
                     token = self.refresh(token.as_ref()).await?;
                     refreshed = true;

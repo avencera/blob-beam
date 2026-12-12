@@ -164,8 +164,8 @@ impl Group {
             if p.weight < 0. {
                 p.weight = 1.;
             } else if count > 0 {
-                // normalize so accumulated credit remains comparable when reports expire
-                p.weight *= f64::from(count) / total;
+                // normalize without reciprocal overflow on small positive samples
+                p.weight = (p.weight / total) * f64::from(count);
             }
         }
         if available { self.weight } else { 0. }
@@ -175,7 +175,22 @@ impl Group {
 pub(super) struct Picker(Mutex<BTreeMap<u32, Vec<Member<Group>>>>);
 
 impl Picker {
-    pub fn parse(groups: Vec<LocalityLbEndpoints>, ipv6: bool) -> Option<Self> {
+    pub fn parse(
+        groups: Vec<LocalityLbEndpoints>,
+        ipv6: bool,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let mut carried = std::collections::HashMap::new();
+        if let Some(prev) = previous {
+            for priority in prev.0.lock().expect("picker").values() {
+                for group in priority {
+                    for member in &group.value.peers {
+                        carried.insert(member.value.addr, member.value.load.clone());
+                    }
+                }
+            }
+        }
+        static ORDER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         let mut priorities = BTreeMap::<_, Vec<_>>::new();
         for group in groups {
             let weight = group.load_balancing_weight?;
@@ -202,18 +217,15 @@ impl Picker {
                     continue;
                 }
                 super::peer_class(addr)?;
+                let load = carried.get(&addr).cloned().unwrap_or_default();
                 peers.push(Member {
-                    value: Peer {
-                        addr,
-                        load: Arc::default(),
-                    },
+                    value: Peer { addr, load },
                     weight: 1.,
                     credit: 0.,
                 });
             }
             if !peers.is_empty() {
                 // spread clients across peers but keep the same set on EDS reorder or resend
-                static ORDER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
                 peers.sort_unstable_by_key(|p| ORDER.hash_one(p.value.addr));
                 let weight = f64::from(weight);
                 priorities.entry(group.priority).or_default().push(Member {
@@ -223,16 +235,35 @@ impl Picker {
                 });
             }
         }
+        for groups in priorities.values_mut() {
+            groups.sort_unstable_by_key(|g| ORDER.hash_one(g.value.peers[0].value.addr));
+        }
         Some(Self(Mutex::new(priorities)))
     }
 
     pub fn pick(&self, algorithm: Algorithm) -> Option<Peer> {
         let now = Instant::now();
         for groups in self.0.lock().expect("picker").values_mut() {
-            // keep the active set within the connection pool while preserving locality weights
-            let capacity = (super::CHANNELS / groups.len()).max(1);
-            for group in groups.iter_mut() {
-                group.weight = group.value.update(algorithm, now, capacity);
+            // apply one working-set budget across the priority level so active peers stay within CHANNELS
+            let mut remaining = super::CHANNELS;
+            if groups.len() <= super::CHANNELS {
+                let base = super::CHANNELS / groups.len();
+                let extra = super::CHANNELS % groups.len();
+                for (i, group) in groups.iter_mut().enumerate() {
+                    let cap = base + usize::from(i < extra);
+                    group.weight = group.value.update(algorithm, now, cap);
+                }
+            } else {
+                for group in groups.iter_mut() {
+                    if remaining == 0 {
+                        group.weight = 0.;
+                        continue;
+                    }
+                    group.weight = group.value.update(algorithm, now, 1);
+                    if group.weight > 0. {
+                        remaining -= 1;
+                    }
+                }
             }
             if let Some(group) = choose(groups) {
                 return choose(&mut group.peers).cloned();
@@ -283,7 +314,7 @@ mod tests {
     #[test]
     fn large_locality_reuses_a_bounded_working_set_and_replaces_failures() {
         let ports: Vec<_> = (2..82).collect();
-        let p = Picker::parse(vec![group(0, 1, &ports)], false).unwrap();
+        let p = Picker::parse(vec![group(0, 1, &ports)], false, None).unwrap();
         let mut peers = std::collections::BTreeMap::new();
         for _ in 0..160 {
             let peer = p.pick(Algorithm::RoundRobin).unwrap();
@@ -293,6 +324,7 @@ mod tests {
         let rotated = Picker::parse(
             vec![group(0, 1, &ports.into_iter().rev().collect::<Vec<_>>())],
             false,
+            Some(&p),
         )
         .unwrap();
         for _ in 0..8 {
@@ -302,6 +334,8 @@ mod tests {
             peer.failed()
         }
         assert!(!peers.contains_key(&p.pick(Algorithm::RoundRobin).unwrap().addr));
+        // cooldown carries across EDS replacement for unchanged sockets
+        assert!(!peers.contains_key(&rotated.pick(Algorithm::RoundRobin).unwrap().addr));
     }
 
     #[test]
@@ -309,6 +343,7 @@ mod tests {
         let p = Picker::parse(
             vec![group(1, 100, &[9]), group(0, 1, &[1, 2]), group(0, 3, &[3])],
             false,
+            None,
         )
         .unwrap();
         let mut counts = [0; 10];
@@ -322,9 +357,37 @@ mod tests {
         assert_eq!(p.pick(Algorithm::RoundRobin).unwrap().addr.port(), 9);
     }
 
+    #[test]
+    fn nine_localities_stay_within_connection_pool_and_tiny_orca_does_not_overflow() {
+        let localities: Vec<_> = (2..11).map(|port| group(0, 1, &[port])).collect();
+        let p = Picker::parse(localities, false, None).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..80 {
+            seen.insert(p.pick(Algorithm::RoundRobin).unwrap().addr);
+        }
+        assert_eq!(seen.len(), super::super::CHANNELS);
+
+        let tiny = Picker::parse(vec![group(0, 1, &[2])], false, None).unwrap();
+        let policy = Algorithm::Weighted(Duration::from_secs(30));
+        let peer = tiny.pick(policy).unwrap();
+        let report = OrcaLoadReport {
+            rps_fractional: 1e-310,
+            cpu_utilization: 1.0,
+            ..Default::default()
+        };
+        let mut meta = MetadataMap::new();
+        meta.insert_bin(
+            "endpoint-load-metrics-bin",
+            MetadataValue::from_bytes(&report.encode_to_vec()),
+        );
+        peer.report(&meta);
+        assert_eq!(tiny.pick(policy).unwrap().addr.port(), 2);
+        assert_eq!(tiny.pick(policy).unwrap().addr.port(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn load_reports_expire_to_round_robin() {
-        let p = Picker::parse(vec![group(0, 1, &[2, 3])], false).unwrap();
+        let p = Picker::parse(vec![group(0, 1, &[2, 3])], false, None).unwrap();
         let policy = Algorithm::Weighted(Duration::from_secs(30));
         for _ in 0..2 {
             let peer = p.pick(policy).unwrap();

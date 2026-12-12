@@ -16,6 +16,7 @@ use super::grpc::wire::handshaker;
 
 use super::{DirectPathPeer, GcsBucketName, Metrics};
 use crate::gcs_auth::alts::{AltsBound, DefaultGce, Field, ReacquireTls};
+use crate::source::BearerToken;
 use alts::AltsHandshakeConfig;
 use connector::AltsConnector;
 use futures::future::BoxFuture;
@@ -60,9 +61,14 @@ struct Control {
 
 impl Control {
     async fn request<T>(&self, msg: T) -> Option<tonic::Request<T>> {
+        let token = self.provider.token().await.ok()?;
+        Self::authorized(msg, &token)
+    }
+
+    fn authorized<T>(msg: T, token: &BearerToken) -> Option<tonic::Request<T>> {
         let mut req = tonic::Request::new(msg);
-        let token = self.provider.authorization().await.ok()?;
-        let mut auth = tonic::metadata::MetadataValue::try_from(token.as_bytes()).ok()?;
+        let value = token.header_value();
+        let mut auth = tonic::metadata::MetadataValue::try_from(value.as_bytes()).ok()?;
         auth.set_sensitive(true);
         req.metadata_mut().insert("authorization", auth);
         Some(req)
@@ -74,19 +80,32 @@ impl Control {
             wire::storage::{Bucket, GetBucketRequest},
         };
         let name = bucket_name(bucket);
-        let mut req = self
-            .request(GetBucketRequest { name: name.clone() })
-            .await?;
-        route(&mut req, &params(bucket, false, None));
-        let mut grpc = tonic::client::Grpc::new(self.rls.clone());
-        grpc.ready().await.ok()?;
-        let reply: Bucket = grpc
-            .unary(req, path("GetBucket"), tonic_prost::ProstCodec::default())
-            .await
-            .inspect_err(|s| diagnostic!("region {}", s.code() as i32))
-            .ok()?
-            .into_inner();
-        (reply.name == name && !reply.location.is_empty()).then_some(reply.location)
+        let mut token = self.provider.token().await.ok()?;
+        let mut refreshed = false;
+        loop {
+            let mut req = Self::authorized(GetBucketRequest { name: name.clone() }, &token)?;
+            route(&mut req, &params(bucket, false, None));
+            let mut grpc = tonic::client::Grpc::new(self.rls.clone());
+            grpc.ready().await.ok()?;
+            let reply: Result<tonic::Response<Bucket>, tonic::Status> = grpc
+                .unary(req, path("GetBucket"), tonic_prost::ProstCodec::default())
+                .await;
+            match reply {
+                Ok(reply) => {
+                    let reply = reply.into_inner();
+                    return (reply.name == name && !reply.location.is_empty())
+                        .then_some(reply.location);
+                }
+                Err(s) if s.code() == tonic::Code::Unauthenticated && !refreshed => {
+                    token = self.provider.refresh(&token).await.ok()?;
+                    refreshed = true;
+                }
+                Err(s) => {
+                    diagnostic!("region {}", s.code() as i32);
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -144,24 +163,30 @@ pub(crate) struct Selected {
     pub backend: Backend,
 }
 
-pub(crate) struct Backend(ads::Pick, Arc<BucketRoute>);
+pub(crate) struct Backend {
+    pick: ads::Pick,
+    route: Arc<BucketRoute>,
+    bound: AltsBound,
+    token: BearerToken,
+}
 
 impl Backend {
     pub fn current(&self) -> bool {
-        self.0.current()
+        self.pick.current()
     }
     pub fn class(&self) -> DirectPathPeer {
-        peer_class(self.0.peer.addr).expect("validated backend")
+        peer_class(self.pick.peer.addr).expect("validated backend")
     }
     pub fn failed(&self, code: tonic::Code) {
         if code == tonic::Code::Unauthenticated {
-            self.1.backoff(Instant::now());
+            self.bound.invalidate(&self.token);
+            self.route.backoff(Instant::now());
         } else {
-            self.0.peer.failed()
+            self.pick.peer.failed()
         }
     }
     pub fn report(&self, trailers: &tonic::metadata::MetadataMap) {
-        self.0.peer.report(trailers)
+        self.pick.peer.report(trailers)
     }
 }
 
@@ -293,11 +318,11 @@ impl Router {
                     pick.peer.failed();
                     continue;
                 };
-                let payload = AltsChannel {
+                let (payload, token) = AltsChannel {
                     channel,
                     bound: &live.eligible.bound,
                 }
-                .prepare(pick.header.clone(), self.control.metrics.clone())
+                .prepare_with_token(pick.header.clone(), self.control.metrics.clone())
                 .await
                 .inspect_err(|_| diagnostic!("bound refused"))
                 .map_err(|_| ())?;
@@ -306,7 +331,12 @@ impl Router {
                 }
                 return Ok(Some(Selected {
                     payload,
-                    backend: Backend(pick, route.clone()),
+                    backend: Backend {
+                        pick,
+                        route: route.clone(),
+                        bound: live.eligible.bound.clone(),
+                        token,
+                    },
                 }));
             }
             Err::<_, ()>(())
@@ -315,8 +345,11 @@ impl Router {
         match result {
             Ok(Ok(selected)) => {
                 if selected.is_some() {
-                    *route.availability.lock().expect("route") =
-                        Availability::Ready(Instant::now());
+                    let now = Instant::now();
+                    let mut state = route.availability.lock().expect("route");
+                    if !matches!(*state, Availability::TlsOnly(until) if until > now) {
+                        *state = Availability::Ready(now);
+                    }
                 }
                 selected
             }
@@ -456,19 +489,32 @@ enum Credentials {
 }
 
 impl AltsChannel<'_> {
+    pub(super) async fn prepare_with_token(
+        &self,
+        header: Option<http::HeaderValue>,
+        metrics: Metrics,
+    ) -> Result<(Payload, BearerToken), ReacquireTls> {
+        let token = self.bound.token().await?;
+        let payload = Payload {
+            channel: self.channel.clone(),
+            credentials: Credentials::Direct {
+                authorization: Some(token.header_value()),
+                header,
+                metrics,
+            },
+        };
+        Ok((payload, token))
+    }
+
+    #[cfg(test)]
     pub(super) async fn prepare(
         &self,
         header: Option<http::HeaderValue>,
         metrics: Metrics,
     ) -> Result<Payload, ReacquireTls> {
-        Ok(Payload {
-            channel: self.channel.clone(),
-            credentials: Credentials::Direct {
-                authorization: Some(self.bound.authorization().await?),
-                header,
-                metrics,
-            },
-        })
+        self.prepare_with_token(header, metrics)
+            .await
+            .map(|(payload, _)| payload)
     }
 }
 

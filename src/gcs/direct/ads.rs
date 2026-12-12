@@ -221,7 +221,12 @@ fn cluster(cfg: wire::Cluster) -> Option<(String, Resource)> {
     Some((name.0, resource))
 }
 
-fn parse(kind: &str, any: &Any, control: &Control) -> Option<(String, Resource)> {
+fn parse(
+    kind: &str,
+    any: &Any,
+    control: &Control,
+    snapshot: &Snapshot,
+) -> Option<(String, Resource)> {
     match kind {
         LDS => {
             let l: wire::Listener = unpack(any, LDS)?;
@@ -237,9 +242,20 @@ fn parse(kind: &str, any: &Any, control: &Control) -> Option<(String, Resource)>
         CDS => cluster(unpack(any, CDS)?),
         EDS => {
             let assignment: wire::ClusterLoadAssignment = unpack(any, EDS)?;
+            let previous = match snapshot.records.get(&assignment.cluster_name) {
+                Some(Record {
+                    value: Resource::Endpoints(picker),
+                    ..
+                }) => Some(picker.as_ref()),
+                _ => None,
+            };
             Some((
                 assignment.cluster_name,
-                Resource::Endpoints(Arc::new(Picker::parse(assignment.endpoints, control.ipv6)?)),
+                Resource::Endpoints(Arc::new(Picker::parse(
+                    assignment.endpoints,
+                    control.ipv6,
+                    previous,
+                )?)),
             ))
         }
         _ => None,
@@ -300,7 +316,7 @@ impl Snapshot {
                         None => None,
                     };
                     let value = if let Some(resource) = wrapper.resource {
-                        let (name, value) = parse(kind, &resource, control)?;
+                        let (name, value) = parse(kind, &resource, control, self)?;
                         if name != wrapper.name {
                             return None;
                         }
@@ -311,7 +327,7 @@ impl Snapshot {
                     };
                     (wrapper.name, Record { value, expires })
                 } else {
-                    let (name, value) = parse(kind, any, control)?;
+                    let (name, value) = parse(kind, any, control, self)?;
                     (
                         name,
                         Record {
@@ -426,9 +442,16 @@ struct Stream {
     control: Control,
     node: wire::Node,
     subscriptions: BTreeMap<&'static str, Subscription>,
+    retired: BTreeSet<&'static str>,
     dynamic: DynamicTargets,
     snapshot: watch::Sender<Snapshot>,
     targets: mpsc::Receiver<ClusterName>,
+}
+
+enum Accept {
+    Ack(Box<wire::DiscoveryRequest>),
+    Ignore,
+    Close,
 }
 
 impl Stream {
@@ -445,9 +468,12 @@ impl Stream {
         let mut requests = Vec::new();
         for kind in TYPES {
             let Some(wanted) = names.get(kind) else {
-                self.subscriptions.remove(kind);
+                if self.subscriptions.remove(kind).is_some() {
+                    self.retired.insert(kind);
+                }
                 continue;
             };
+            self.retired.remove(kind);
             let sub = self.subscriptions.entry(kind).or_default();
             if sub.names != *wanted {
                 sub.names.clone_from(wanted);
@@ -457,12 +483,22 @@ impl Stream {
         requests
     }
 
-    fn accept(&mut self, reply: wire::DiscoveryResponse) -> Option<wire::DiscoveryRequest> {
-        let kind = TYPES
+    fn accept(&mut self, reply: wire::DiscoveryResponse) -> Accept {
+        let Some(kind) = TYPES
             .into_iter()
-            .find(|k| Some(*k) == reply.type_url.strip_prefix(PREFIX))?;
-        let sub = self.subscriptions.get_mut(kind)?;
+            .find(|k| Some(*k) == reply.type_url.strip_prefix(PREFIX))
+        else {
+            return Accept::Close;
+        };
+        let Some(sub) = self.subscriptions.get_mut(kind) else {
+            return if self.retired.contains(kind) {
+                Accept::Ignore
+            } else {
+                Accept::Close
+            };
+        };
         sub.nonce = reply.nonce;
+        let previous_lookup = self.snapshot.borrow().lookup();
         let update =
             self.snapshot
                 .borrow()
@@ -476,7 +512,12 @@ impl Stream {
         };
         diagnostic!("{} {resource}", if reject { "nack" } else { "ack" });
         if let Some(snapshot) = update {
-            if matches!(kind, LDS | RDS) && !reply.resources.is_empty() {
+            let same_lookup = match (&previous_lookup, snapshot.lookup()) {
+                (Some(prev), Some(next)) => Arc::ptr_eq(prev, &next),
+                (None, None) => true,
+                _ => false,
+            };
+            if matches!(kind, LDS | RDS) && !same_lookup {
                 self.dynamic.clear()
             }
             sub.version = reply.version_info;
@@ -486,11 +527,12 @@ impl Stream {
                 s.rejected.insert(kind);
             });
         }
-        Some(sub.request(kind, None, reject))
+        Accept::Ack(Box::new(sub.request(kind, None, reject)))
     }
 
     async fn exchange(&mut self) -> Option<()> {
         let (tx, rx) = mpsc::channel(16);
+        self.retired.clear();
         self.reconcile();
         let mut node = Some(self.node.clone());
         for kind in TYPES {
@@ -524,8 +566,11 @@ impl Stream {
                 }
                 result=replies.message()=>{
                     let reply=result.inspect_err(|s| diagnostic!("ads {}",s.code() as i32)).ok()??;
-                    let ack=self.accept(reply)?;
-                    tx.send(ack).await.ok()?;
+                    match self.accept(reply) {
+                        Accept::Ack(ack) => tx.send(*ack).await.ok()?,
+                        Accept::Ignore => continue,
+                        Accept::Close => return None,
+                    }
                 }
             }
             for request in self.reconcile() {
@@ -539,17 +584,22 @@ impl Stream {
         loop {
             let started = Instant::now();
             let snapshot = self.snapshot.clone();
+            let provider = self.control.provider.clone();
             tokio::select! {
                 ()=snapshot.closed()=>return,
+                ()=provider.closed()=>return,
                 _=self.exchange()=>{}
             }
             if started.elapsed() > Duration::from_secs(10) {
                 delay = 100
             }
-            sleep(Duration::from_millis(
-                delay + rand::random_range(0..=delay / 2),
-            ))
-            .await;
+            tokio::select! {
+                ()=snapshot.closed()=>return,
+                ()=provider.closed()=>return,
+                ()=sleep(Duration::from_millis(
+                    delay + rand::random_range(0..=delay / 2),
+                ))=>{}
+            }
             delay = (delay * 2).min(10000);
         }
     }
@@ -566,6 +616,7 @@ pub(super) struct Pick {
     snapshot: watch::Receiver<Snapshot>,
     lookup: Arc<Lookup>,
     cluster: ClusterName,
+    algorithm: Algorithm,
     picker: Arc<Picker>,
 }
 
@@ -575,8 +626,9 @@ impl Pick {
         if !s.lookup().is_some_and(|l| Arc::ptr_eq(&l, &self.lookup)) {
             return false;
         }
-        matches!(s.get(&self.cluster.0),Some(Resource::Backend{assignment,..})
-            if matches!(s.get(assignment),Some(Resource::Endpoints(p)) if Arc::ptr_eq(p,&self.picker)))
+        matches!(s.get(&self.cluster.0),Some(Resource::Backend{assignment, algorithm})
+            if *algorithm == self.algorithm
+                && matches!(s.get(assignment),Some(Resource::Endpoints(p)) if Arc::ptr_eq(p,&self.picker)))
     }
 }
 
@@ -610,6 +662,7 @@ impl Discovery {
                 control,
                 node,
                 subscriptions: Default::default(),
+                retired: Default::default(),
                 dynamic: Default::default(),
                 snapshot: tx,
                 targets: rx,
@@ -634,12 +687,20 @@ impl Discovery {
             state.changed().await.ok()?;
         };
         let answer = lookup.resolve(method, params).await;
-        for cluster in answer.targets {
+        // subscribe to every DirectPath target up front so fallback targets warm in parallel
+        for cluster in &answer.targets {
+            if !cluster.is_cfe() {
+                self.targets.send(cluster.clone()).await.ok()?;
+            }
+        }
+        let target_count = answer.targets.len();
+        for (idx, cluster) in answer.targets.into_iter().enumerate() {
             if cluster.is_cfe() {
                 diagnostic!("cfe");
                 return None;
             }
-            self.targets.send(cluster.clone()).await.ok()?;
+            let deadline =
+                (idx + 1 < target_count).then(|| Instant::now() + Duration::from_millis(500));
             loop {
                 {
                     let s = state.borrow_and_update();
@@ -669,13 +730,25 @@ impl Discovery {
                                 snapshot: self.snapshot.clone(),
                                 lookup,
                                 cluster,
+                                algorithm: *algorithm,
                                 picker: picker.clone(),
                             });
                         }
                         break;
                     }
                 }
-                state.changed().await.ok()?;
+                if let Some(until) = deadline {
+                    let Some(rem) = until.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    match timeout(rem, state.changed()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return None,
+                        Err(_) => break,
+                    }
+                } else {
+                    state.changed().await.ok()?;
+                }
             }
         }
         None

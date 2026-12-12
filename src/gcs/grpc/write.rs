@@ -437,6 +437,11 @@ impl Write {
                             return Err(classify(RpcError::Status(s), self.guarded));
                         }
                         refreshed = true;
+                        // never replay an unguarded single-shot TLS publication onto ALTS
+                        if !self.resumable() && !self.guarded {
+                            self.client.direct = None;
+                            client.direct = None;
+                        }
                         client.refresh(token.as_ref()).await
                     };
                     if self.resumable() {

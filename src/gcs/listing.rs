@@ -2,15 +2,23 @@
 
 use std::collections::HashSet;
 
+use bytes::Bytes;
 use eyre::{Result, bail, eyre};
+use http::HeaderMap;
 use serde::Deserialize;
 
 use super::http::WireObject;
 use super::{GcsBucketTarget, GcsSnapshot};
 use crate::retry::AttemptError;
 use crate::sigv4::encode_query_component;
-use crate::source::{Auth, RemoteObject};
-use crate::transport::Transport;
+use crate::source::Auth;
+use crate::transport::{ObjectReply, Transport};
+
+pub(crate) enum GcsPage {
+    Http(ObjectReply<Bytes>),
+    #[cfg(feature = "gcs-grpc")]
+    Grpc(Vec<GcsSnapshot>, Option<String>),
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,41 +64,28 @@ impl GcsCursor {
         matches!(self.next, Next::Finished)
     }
 
-    #[cfg(feature = "gcs-grpc")]
-    pub(crate) async fn uses_grpc(&self, transport: &Transport) -> Result<bool> {
-        transport
-            .uses_gcs_grpc(&Auth::from(self.bucket.auth()))
-            .await
-    }
-
-    #[cfg(feature = "gcs-grpc")]
-    pub(crate) async fn grpc_page(
+    pub(crate) async fn fetch_page(
         &self,
         transport: &Transport,
-    ) -> Result<(Vec<GcsSnapshot>, Option<String>), AttemptError> {
-        let _permit = transport
-            .request_permit()
-            .await
-            .map_err(AttemptError::Fatal)?;
-        let grpc = transport
-            .gcs(&Auth::from(self.bucket.auth()))
-            .await?
-            .grpc
-            .expect("gRPC mode");
-        let token = match &self.next {
-            Next::First => "",
-            Next::After(token) => token,
-            Next::Finished => unreachable!(),
-        };
-        grpc.list(self.bucket.bucket(), &self.prefix, token).await
-    }
-
-    pub(crate) async fn request(
-        &self,
-        transport: &Transport,
-    ) -> Result<RemoteObject, AttemptError> {
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Result<GcsPage, AttemptError> {
         let auth = Auth::from(self.bucket.auth());
         let client = transport.gcs(&auth).await?;
+        #[cfg(feature = "gcs-grpc")]
+        if let Some(grpc) = client.grpc {
+            let _permit = transport
+                .request_permit()
+                .await
+                .map_err(AttemptError::Fatal)?;
+            let token = match &self.next {
+                Next::First => "",
+                Next::After(token) => token,
+                Next::Finished => unreachable!(),
+            };
+            let (entries, next) = grpc.list(self.bucket.bucket(), &self.prefix, token).await?;
+            return Ok(GcsPage::Grpc(entries, next));
+        }
         let mut path = format!(
             "{}/o?prefix={}",
             self.bucket.bucket(),
@@ -100,7 +95,11 @@ impl GcsCursor {
             path.push_str("&pageToken=");
             path.push_str(&encode_query_component(token));
         }
-        client.json(&path).map_err(AttemptError::Fatal)
+        let object = client.json(&path).map_err(AttemptError::Fatal)?;
+        transport
+            .get_bytes(&object, headers, limit)
+            .await
+            .map(GcsPage::Http)
     }
 
     pub(crate) fn advance(&mut self, body: &[u8]) -> Result<Vec<GcsSnapshot>> {

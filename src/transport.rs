@@ -402,18 +402,13 @@ impl Transport {
         })
     }
 
-    pub(crate) async fn uses_gcs_grpc(&self, auth: &Auth) -> Result<bool> {
+    pub(crate) async fn uses_gcs_grpc(&self, auth: &Auth) -> Result<bool, AttemptError> {
         if self.config().gcs_transport.grpc() {
             return Ok(true);
         }
         #[cfg(feature = "gcs-grpc")]
         if self.config().gcs_transport == GcsTransportMode::Auto {
-            return Ok(self
-                .gcs(auth)
-                .await
-                .map_err(|e| e.into_report(1))?
-                .grpc
-                .is_some());
+            return Ok(self.gcs(auth).await?.grpc.is_some());
         }
         let _ = auth;
         Ok(false)
@@ -1248,7 +1243,12 @@ mod tests {
 
         let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(attached(addr)));
         let custom = Transport::with_lookup(TransportConfig::default(), Arc::new(NoopLookup))?;
-        assert!(!custom.uses_gcs_grpc(&auth).await?);
+        assert!(
+            !custom
+                .uses_gcs_grpc(&auth)
+                .await
+                .map_err(|e| e.into_report(1))?
+        );
         assert!(
             custom
                 .gcs(&auth)
@@ -1259,7 +1259,13 @@ mod tests {
         );
 
         let plain = Transport::new(TransportConfig::default())?;
-        assert_eq!(plain.uses_gcs_grpc(&auth).await?, cfg!(target_os = "linux"));
+        assert_eq!(
+            plain
+                .uses_gcs_grpc(&auth)
+                .await
+                .map_err(|e| e.into_report(1))?,
+            cfg!(target_os = "linux")
+        );
 
         server.await?;
         Ok(())

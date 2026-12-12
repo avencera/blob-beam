@@ -261,6 +261,10 @@ impl Client {
                 {
                     token = self.refresh(token.as_ref()).await?;
                     refreshed = true;
+                    // never replay an unguarded TLS publication onto ALTS if DirectPath recovers
+                    if matches!(replay, Replay::Never) {
+                        tls_only = true;
+                    }
                 }
                 Err(e) => return Err(RpcError::Status(e)),
             }

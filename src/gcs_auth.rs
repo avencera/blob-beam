@@ -106,13 +106,15 @@ pub(crate) mod alts {
         GcsTokenProvider, METADATA_PROBE_TIMEOUT, MetadataServer, Provenance, ProviderKind,
         Refreshing, TokenCache, TokenSource, metadata_token, read_token_body,
     };
-    use http::{HeaderValue, StatusCode};
-    use std::sync::Arc;
+    use crate::source::BearerToken;
+    use http::StatusCode;
+    use std::sync::{Arc, Weak};
 
     // only the successful ADC probe can produce a provider with this provenance
     #[derive(Clone)]
     pub(crate) struct DefaultGce {
-        source: Arc<Refreshing>,
+        source: Weak<Refreshing>,
+        closed: tokio::sync::watch::Receiver<()>,
         server: MetadataServer,
     }
 
@@ -125,21 +127,39 @@ pub(crate) mod alts {
                 return None;
             };
             (provider.id.provenance == Provenance::DefaultGce).then(|| Self {
-                source: source.clone(),
+                source: Arc::downgrade(source),
+                closed: source.closed.subscribe(),
                 server: server.clone(),
             })
         }
 
-        pub(crate) async fn authorization(&self) -> Result<HeaderValue, ()> {
-            self.source
+        pub(crate) async fn closed(&self) {
+            let mut rx = self.closed.clone();
+            while rx.changed().await.is_ok() {}
+        }
+
+        pub(crate) async fn token(&self) -> Result<BearerToken, ()> {
+            let source = self.source.upgrade().ok_or(())?;
+            source
                 .cache
-                .get(None, || self.source.fetch())
+                .get(None, || source.fetch())
                 .await
-                .map(|t| t.header_value())
                 .map_err(|_| ())
         }
 
+        pub(crate) async fn refresh(&self, refused: &BearerToken) -> Result<BearerToken, ()> {
+            let source = self.source.upgrade().ok_or(())?;
+            source
+                .cache
+                .get(Some(refused), || source.fetch())
+                .await
+                .ok()
+                .filter(|t| t != refused)
+                .ok_or(())
+        }
+
         pub(crate) async fn metadata(&self, field: Field) -> Result<String, ()> {
+            let source = self.source.upgrade().ok_or(())?;
             let path = match field {
                 Field::Universe => "/computeMetadata/v1/universe/universe-domain",
                 Field::Zone => "/computeMetadata/v1/instance/zone",
@@ -150,8 +170,7 @@ pub(crate) mod alts {
                 .token_url
                 .join(path)
                 .expect("static metadata path");
-            let response = self
-                .source
+            let response = source
                 .http
                 .get(url)
                 .header("Metadata-Flavor", "Google")
@@ -192,14 +211,15 @@ pub(crate) mod alts {
         Ipv6,
     }
 
+    #[derive(Clone)]
     pub(crate) struct AltsBound(DefaultGce);
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) struct ReacquireTls;
 
     impl AltsBound {
-        pub(crate) async fn authorization(&self) -> Result<HeaderValue, ReacquireTls> {
-            let source = &self.0.source;
+        pub(crate) async fn token(&self) -> Result<BearerToken, ReacquireTls> {
+            let source = self.0.source.upgrade().ok_or(ReacquireTls)?;
             source
                 .bound_cache
                 .get_or_init(TokenCache::default)
@@ -207,8 +227,15 @@ pub(crate) mod alts {
                     metadata_token(&source.http, &self.0.server, METADATA_PROBE_TIMEOUT)
                 })
                 .await
-                .map(|token| token.header_value())
                 .map_err(|_| ReacquireTls)
+        }
+
+        pub(crate) fn invalidate(&self, refused: &BearerToken) {
+            if let Some(source) = self.0.source.upgrade()
+                && let Some(cache) = source.bound_cache.get()
+            {
+                cache.invalidate(refused);
+            }
         }
     }
 
@@ -724,6 +751,24 @@ impl TokenCache {
         self.refresh.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(feature = "gcs-grpc")]
+    fn invalidate(&self, refused: &BearerToken) {
+        let mut state = self.state();
+        if state
+            .cached
+            .as_ref()
+            .is_some_and(|cached| &cached.token == refused)
+        {
+            state.cached = None;
+        }
+        if let Some(flight) = state.flight.upgrade() {
+            let mut refusals = flight.refusals();
+            if !refusals.contains(refused) {
+                refusals.push(refused.clone());
+            }
+        }
+    }
+
     /// A refusal invalidates even the fallback of a proactive refresh already in progress
     async fn get<F, Fut>(
         &self,
@@ -772,6 +817,8 @@ impl TokenCache {
 struct Refreshing {
     #[cfg(feature = "gcs-grpc")]
     bound_cache: std::sync::OnceLock<TokenCache>,
+    #[cfg(feature = "gcs-grpc")]
+    closed: tokio::sync::watch::Sender<()>,
     source: TokenSource,
     http: reqwest::Client,
     cache: TokenCache,
@@ -798,6 +845,8 @@ impl Refreshing {
             cache: TokenCache::default(),
             #[cfg(feature = "gcs-grpc")]
             bound_cache: std::sync::OnceLock::new(),
+            #[cfg(feature = "gcs-grpc")]
+            closed: tokio::sync::watch::channel(()).0,
         })
     }
 
