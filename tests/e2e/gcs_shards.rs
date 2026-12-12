@@ -143,10 +143,16 @@ async fn serve(
             let response = rpc(req, move |v: Vec<BidiWriteObjectRequest>| {
                 let mut s = state.lock().unwrap();
                 s.bidi_writes += 1;
-                let Some(FirstMessage::UploadId(id)) = &v[0].first_message else {
-                    panic!()
+                let (mut obj, mut data, id) = match &v[0].first_message {
+                    Some(FirstMessage::UploadId(id)) => {
+                        let (obj, data) = s.sessions.remove(id).unwrap();
+                        (obj, data, Some(id.clone()))
+                    }
+                    Some(FirstMessage::Spec(spec)) => {
+                        (spec.resource.clone().unwrap(), Vec::new(), None)
+                    }
+                    None => panic!("missing first_message"),
                 };
-                let (mut obj, mut data) = s.sessions.remove(id).unwrap();
                 for m in &v {
                     assert_eq!(m.write_offset, data.len() as i64);
                     let d = m.checksummed_data.as_ref().unwrap();
@@ -158,12 +164,12 @@ async fn serve(
                     s.faulted = true;
                     // persist only the first 4 MiB and drop the stream so QueryWriteStatus must resume
                     data.truncate(4 << 20);
-                    s.sessions.insert(id.clone(), (obj, data));
+                    s.sessions.insert(id.unwrap(), (obj, data));
                     return vec![Err(Status::unavailable("mid-shard drop"))];
                 }
                 if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
                     *gate.lock().unwrap() = Some(s.resume.clone());
-                    s.sessions.insert(id.clone(), (obj, data));
+                    s.sessions.insert(id.unwrap(), (obj, data));
                     if s.mode == Mode::Throttle {
                         return vec![Err(Status::resource_exhausted("busy"))];
                     }
@@ -171,10 +177,17 @@ async fn serve(
                 }
                 if !last.finish_write {
                     let end = data.len();
-                    s.sessions.insert(id.clone(), (obj, data));
+                    s.sessions.insert(id.unwrap(), (obj, data));
                     return vec![Ok(offset(end as i64))];
                 }
-                obj.generation = 101 + s.starts.iter().position(|n| *n == obj.name).unwrap() as i64;
+                let pos = match s.starts.iter().position(|n| *n == obj.name) {
+                    Some(pos) => pos,
+                    None => {
+                        s.starts.push(obj.name.clone());
+                        s.starts.len() - 1
+                    }
+                };
+                obj.generation = 101 + pos as i64;
                 obj.size = data.len() as i64;
                 obj.checksums = Some(checksums(&data));
                 assert_eq!(
@@ -712,11 +725,61 @@ async fn streaming_shard_resumes_from_query_write_status_after_mid_stream_drop()
     };
     assert_eq!(receipt.crc32c(), Crc32c::of(&bytes));
     assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
+    assert_eq!(report.retries, 1);
     assert!(report.cleanup_pending.is_none());
     let s = state.lock().unwrap();
     assert_eq!(s.bidi_writes, 3);
     assert_eq!(s.queries, 1);
     assert_eq!(s.deletes, 2);
     assert_eq!(s.gets, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_small_and_sharded_plan_falls_back_when_lane_cap_is_tight() -> Result<()> {
+    use blob_beam::upload::{BulkUploadOptions, UploadPlan};
+
+    let dir = tempfile::tempdir()?;
+    let large_bytes = support::data(LEN, 103);
+    let large_path = dir.path().join("file");
+    fs::write(&large_path, &large_bytes)?;
+    let (addr, state) = server(Mode::Normal).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Normal)?;
+    let UploadTarget::Gcs(target, policy) = &j.job().target else {
+        unreachable!()
+    };
+    let bucket = GcsBucketTarget::new(target.identity().bucket.clone(), target.auth().clone());
+    // 16 MiB pool with four 1 MiB single-PUT files reserves 4 MiB for the small lane, leaving a
+    // 12 MiB large-lane cap (< 16 MiB stream budget), so the sharded upload must fall back to
+    // zero-copy 8 MiB windows instead of deadlocking
+    let mut jobs = vec![j.job().clone()];
+    for i in 0..4u64 {
+        let small_path = dir.path().join(format!("small-{i}"));
+        fs::write(&small_path, support::data(1 << 20, 104 + i))?;
+        jobs.push(UploadJob {
+            source: UploadSource::open(&small_path)?,
+            target: UploadTarget::gcs(bucket.object(format!("small-{i}").parse()?), *policy),
+            ..j.job().clone()
+        });
+    }
+    let plan = UploadPlan {
+        jobs,
+        ..Default::default()
+    };
+    let report = tokio::time::timeout(
+        Duration::from_secs(15),
+        u.upload_plan(&plan, BulkUploadOptions::default()),
+    )
+    .await??;
+    assert_eq!(report.objects.len(), 5);
+    assert!(
+        report
+            .objects
+            .iter()
+            .all(|o| matches!(o.outcome, UploadOutcome::GcsUploaded { .. }))
+    );
+    assert!(u.counters().peak_buffered_bytes <= 16 << 20);
+    // shard 0 (8 MiB = 1 window) + shard 1 (>8 MiB = 2 windows on fallback) + 4 small writes = 7
+    assert_eq!(state.lock().unwrap().bidi_writes, 7);
     Ok(())
 }

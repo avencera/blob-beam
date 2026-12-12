@@ -642,4 +642,36 @@ mod tests {
         let mut buffer = pool.acquire_capped(16 * 1024, None).await.unwrap();
         buffer.copy_in(10, &[1; 4]);
     }
+
+    #[cfg(feature = "gcs-grpc")]
+    #[tokio::test]
+    async fn acquire_with_reserve_capped_accounts_for_and_releases_headroom() {
+        let pool = BufferPool::new(16 * 1024);
+        // fill free list with 16 KiB of idle buffers first to verify eviction under reservation
+        let idle = pool.acquire_capped(16 * 1024, None).await.unwrap();
+        drop(idle);
+        assert_eq!(pool.lent_bytes(), 0);
+        assert!(
+            pool.acquire_with_reserve_capped(12 * 1024, 8 * 1024, None)
+                .await
+                .is_err()
+        );
+        let (buf, reserve) = pool
+            .acquire_with_reserve_capped(8 * 1024, 8 * 1024, None)
+            .await
+            .unwrap();
+        assert_eq!(buf.len(), 8 * 1024);
+        assert_eq!(pool.lent_bytes(), 16 * 1024);
+        assert_eq!(pool.peak_lent_bytes(), 16 * 1024);
+        {
+            let free = pool.inner.free.lock().unwrap();
+            assert_eq!(free.reserved, 8 * 1024);
+            assert!(free.allocated + free.reserved <= 16 * 1024);
+        }
+        drop(buf);
+        assert_eq!(pool.lent_bytes(), 8 * 1024);
+        drop(reserve);
+        assert_eq!(pool.lent_bytes(), 0);
+        assert_eq!(pool.inner.free.lock().unwrap().reserved, 0);
+    }
 }

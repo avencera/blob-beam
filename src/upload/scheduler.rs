@@ -968,6 +968,9 @@ pub(super) async fn run_plan(
 pub(super) struct LargeLane {
     /// Buffer units the large lane may hold, leaving the small lane's reserve
     pub(super) buffers: Option<Arc<Semaphore>>,
+    /// Initial unit limit of `buffers` while the small lane is active
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) buffer_limit: Option<u64>,
     /// Requests the large lane may hold or wait for, lowered while the small lane has work
     pub(super) requests: Option<Arc<LaneCap>>,
     /// Part-reader slots shared across all open GCS multipart uploads before acquiring buffers
@@ -1109,6 +1112,8 @@ fn compute_lane_sizing(
         return LaneSizing {
             lane: Some(Arc::new(LargeLane {
                 buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
                 requests: None,
                 part_slots: Some(part_slots),
             })),
@@ -1127,6 +1132,8 @@ fn compute_lane_sizing(
         return LaneSizing {
             lane: Some(Arc::new(LargeLane {
                 buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
                 requests,
                 part_slots: Some(part_slots),
             })),
@@ -1156,6 +1163,8 @@ fn compute_lane_sizing(
     LaneSizing {
         lane: Some(Arc::new(LargeLane {
             buffers: Some(buffers),
+            #[cfg(feature = "gcs-grpc")]
+            buffer_limit: Some(large_cap_units),
             requests,
             part_slots: Some(part_slots),
         })),

@@ -113,12 +113,11 @@ pub(crate) struct StreamFrame {
     pub(crate) finish: Option<Crc32c>,
 }
 
-/// Per-shard retry/redirect counters carried across `Write::send_stream` attempts
+/// Per-shard auth/redirect counters carried across `Write::send_stream` attempts
 #[derive(Default)]
 pub(crate) struct StreamRetryState {
     pub(crate) tls_refreshed: bool,
     pub(crate) redirects: u32,
-    pub(crate) retries: u32,
 }
 
 /// Per-attempt coordination handles for `Write::send_stream`
@@ -562,7 +561,6 @@ impl Write {
                     state.tls_refreshed = true;
                     self.client.refresh(token.as_ref()).await?;
                 }
-                state.retries += 1;
                 Ok(StreamAttempt::Resume)
             }
             Err(RpcError::Status(s)) if s.code() == Code::Aborted && state.redirects < 3 => {
@@ -579,7 +577,6 @@ impl Write {
                 };
                 self.routing = r.routing_token;
                 state.redirects += 1;
-                state.retries += 1;
                 Ok(StreamAttempt::Resume)
             }
             Err(RpcError::Status(s)) if last.is_some() && s.code() == Code::ResourceExhausted => {

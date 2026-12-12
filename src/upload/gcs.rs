@@ -1086,10 +1086,31 @@ impl Publication {
                     drop(permit);
                     if had_ambiguous {
                         // a prior ambiguous attempt may have committed between our HEAD and retry
-                        if let outcome @ UploadOutcome::GcsUploaded { .. } =
-                            self.settle(size, crc).await?
-                        {
-                            return Ok(Some(outcome));
+                        match head(&self.uploader, &self.plan.target, None).await {
+                            Ok(ObjectReply::Found(info))
+                                if info.metadata.get(WRITE_MARKER_NAME).map(String::as_str)
+                                    == Some(self.marker.as_str()) =>
+                            {
+                                if let Ok(receipt) = info.receipt() {
+                                    return Ok(Some(UploadOutcome::GcsUploaded {
+                                        receipt: receipt.verify(size, crc)?,
+                                        confirmed_by: Confirmation::Head,
+                                    }));
+                                }
+                                return Ok(Some(UploadOutcome::Unknown {
+                                    reason: "could not verify this write's generation, marker, size and CRC32C".into(),
+                                }));
+                            }
+                            Ok(ObjectReply::Found(_) | ObjectReply::Missing(_)) => {
+                                return Ok(Some(UploadOutcome::Conflict));
+                            }
+                            Ok(ObjectReply::Forbidden(_)) | Err(_) => {
+                                return Ok(Some(UploadOutcome::Unknown {
+                                    reason:
+                                        "could not verify destination after 412 on retried GCS PUT"
+                                            .into(),
+                                }));
+                            }
                         }
                     }
                     return Ok(Some(UploadOutcome::Conflict));

@@ -292,8 +292,8 @@ impl Publication {
     }
 }
 
-/// Maximum frames held outside the read buffer (channel capacity 2 plus one in-flight frame)
-const STREAM_FRAME_RESERVE_COUNT: u64 = 3;
+/// Frames live outside the read buffer (2 queued in channel + 1 in producer `tx.send` + 1 being encoded)
+const STREAM_FRAME_RESERVE_COUNT: u64 = 4;
 
 /// Inputs for streaming one shard range over a persistent `BidiWriteObject` RPC
 pub(super) struct ShardStreamInput<'a> {
@@ -335,8 +335,12 @@ impl Publication {
 
     pub(super) fn can_stream_shard(&self, file: &ActiveFile, size: u64) -> bool {
         let (buf_len, frame_reserve) = Self::shard_stream_budget(file, size);
-        BufferPool::units_for(buf_len) + BufferPool::units_for(frame_reserve)
-            <= self.uploader.inner.pool.total_units()
+        let limit = self
+            .lane
+            .as_ref()
+            .and_then(|lane| lane.buffer_limit)
+            .unwrap_or_else(|| self.uploader.inner.pool.total_units());
+        BufferPool::units_for(buf_len) + BufferPool::units_for(frame_reserve) <= limit
     }
 
     /// Streams a whole shard range over one persistent `BidiWriteObject` RPC per attempt,
@@ -386,10 +390,7 @@ impl Publication {
         let mut failures = 0u32;
         let mut floor = 0u64;
         let mut ambiguous = false;
-        let mut retry_state = StreamRetryState {
-            retries: self.retries,
-            ..StreamRetryState::default()
-        };
+        let mut retry_state = StreamRetryState::default();
 
         loop {
             if self.is_stopped() {
@@ -625,7 +626,6 @@ impl Publication {
                             .await
                     };
                     let (produced, attempt) = tokio::join!(producer, send_fut);
-                    self.retries = retry_state.retries;
                     drop(_activity);
                     drop(_slot);
                     let (returned_buf, returned_hash) = produced?;
@@ -649,6 +649,7 @@ impl Publication {
                     bail!("GCS shard interrupted");
                 }
                 Ok(StreamAttempt::Resume) => {
+                    self.retries += 1;
                     step = Step::Query;
                     continue;
                 }
