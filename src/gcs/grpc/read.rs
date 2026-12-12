@@ -176,7 +176,7 @@ impl Client {
             };
             match result {
                 Err(ReadError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
-                    token = Some(self.refresh(token.as_ref()).await?);
+                    token = self.refresh(token.as_ref()).await?;
                     refreshed = true;
                     if next > range.end() {
                         return Err(AttemptError::transient(

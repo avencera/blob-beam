@@ -96,6 +96,8 @@ fn rich(code: Code, name: &str, details: impl Message) -> Status {
 struct State {
     calls: Vec<String>,
     composed: Option<Object>,
+    compose_attempts: usize,
+    cancel_attempts: usize,
     spec: Option<storage::WriteObjectSpec>,
     offsets: Vec<i64>,
     persisted: Vec<u8>,
@@ -156,7 +158,10 @@ async fn serve(
     } else {
         "bucket=projects%2F_%2Fbuckets%2Fbucket"
     };
-    assert!(route.starts_with(base));
+    assert!(
+        route == base || route.starts_with(&format!("{base}&routing_token=")),
+        "unexpected routing header: {route}"
+    );
     {
         let mut state = state.lock().unwrap();
         state.calls.push(method.clone());
@@ -178,13 +183,12 @@ async fn serve(
                     "pinned" => assert_eq!((r.generation, r.if_generation_match), (17, None)),
                     "source" if r.generation == 17 => {
                         assert_eq!(r.if_generation_match, None);
-                        if state
-                            .lock()
-                            .unwrap()
-                            .composed
-                            .as_ref()
-                            .is_some_and(|d| d.name == "missing-source")
-                        {
+                        if state.lock().unwrap().composed.as_ref().is_some_and(|d| {
+                            matches!(
+                                d.name.as_str(),
+                                "missing-source" | "conflict-missing-source"
+                            )
+                        }) {
                             return vec![Err(Status::not_found("gone"))];
                         }
                     }
@@ -423,12 +427,20 @@ async fn serve(
                 dest.generation = 18;
                 dest.size = SIZE as i64;
                 dest.checksums = r.object_checksums;
-                let previous = state.lock().unwrap().composed.replace(dest.clone());
+                let mut s = state.lock().unwrap();
+                s.compose_attempts += 1;
+                if dest.name == "throttled" && s.compose_attempts == 1 {
+                    return vec![Err(Status::resource_exhausted("SECRET"))];
+                }
+                if r.if_generation_match == Some(0) && s.composed.is_some() {
+                    return vec![Err(Status::already_exists("conflict"))];
+                }
+                s.composed = Some(dest.clone());
                 match dest.name.as_str() {
-                    "throttled" if previous.is_none() => {
-                        vec![Err(Status::resource_exhausted("SECRET"))]
-                    }
-                    "conflict" | "missing-source" => vec![Err(Status::already_exists("conflict"))],
+                    "conflict" | "missing-source" => vec![Err(Status::failed_precondition(
+                        "At least one of the pre-conditions you specified did not hold.",
+                    ))],
+                    "conflict-missing-source" => vec![Err(Status::already_exists("conflict"))],
                     "committed" | "lost" => vec![Err(Status::unavailable("reset"))],
                     _ => vec![Ok(dest)],
                 }
@@ -473,7 +485,10 @@ async fn serve(
                 }
                 if matches!(
                     name,
-                    "query-denied-published" | "query-denied-unknown" | "nonfinal-query-denied"
+                    "query-denied-published"
+                        | "query-denied-unknown"
+                        | "nonfinal-query-denied"
+                        | "retry-cancel"
                 ) {
                     return vec![Err(Status::permission_denied("SECRET"))];
                 }
@@ -493,8 +508,18 @@ async fn serve(
             .await
         }
         "CancelResumableWrite" => {
-            rpc(req, |v: Vec<UploadId>| {
+            rpc(req, move |v: Vec<UploadId>| {
                 assert!(v[0].upload_id == "SECRET");
+                let mut s = state.lock().unwrap();
+                s.cancel_attempts += 1;
+                let name = s
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.resource.as_ref())
+                    .map(|o| o.name.as_str());
+                if name == Some("retry-cancel") && s.cancel_attempts == 1 {
+                    return vec![Err(Status::unavailable("transient cancel failure"))];
+                }
                 vec![Ok(())]
             })
             .await
@@ -620,8 +645,13 @@ async fn serve(
                     {
                         return vec![Err(Status::unavailable("reset"))];
                     }
-                    if obj.name == "nonfinal-query-denied" && s.offsets.len() == 1 {
+                    if matches!(obj.name.as_str(), "nonfinal-query-denied" | "retry-cancel")
+                        && s.offsets.len() == 1
+                    {
                         return vec![Err(Status::unavailable("reset"))];
+                    }
+                    if obj.name == "silent-unauth" && s.offsets.len() == 1 {
+                        return vec![Err(Status::unauthenticated("SECRET"))];
                     }
                     if obj.name == "expired" && s.offsets.len() == 1 {
                         return vec![
@@ -876,6 +906,84 @@ async fn refresh_redirect_and_guarded_failures() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn internal_redirect_and_refresh_retries_are_counted_in_report() -> eyre::Result<()> {
+    for key in ["redirect", "refresh"] {
+        let f = Fixture::new().await;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), b"abc")?;
+        let job = f.uploader.prepare(upload::UploadJob {
+            source: upload::UploadSource::open(file.path())?,
+            target: UploadTarget::gcs(
+                f.bucket.object(key.parse()?),
+                GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+            ),
+            metadata: ObjectMetadata::new(),
+            digest: upload::ContentDigest::None,
+        })?;
+        let report = f.uploader.upload(&job).await?;
+        assert!(matches!(report.outcome, UploadOutcome::GcsUploaded { .. }));
+        assert_eq!(report.retries, 1, "{key}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumable_unauth_without_checkpoint_queries_offset_before_resending() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    let bytes = vec![5; (8 << 20) + 3];
+    let outcome = f
+        .put("silent-unauth", &bytes, WritePrecondition::IfAbsent)
+        .await?;
+    assert!(matches!(outcome, UploadOutcome::GcsUploaded { .. }));
+    let s = f.state.lock().unwrap();
+    assert_eq!(s.persisted, bytes);
+    assert_eq!(f.auth.issued().len(), 2);
+    assert_eq!(s.calls[2], "QueryWriteStatus");
+    assert_eq!(s.offsets[0], 0);
+    assert_eq!(s.offsets[1], 2 << 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_grpc_cancel_is_retried_and_preserves_original_error() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    let err = f.file("retry-cancel").await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("PermissionDenied"), "{msg}");
+    assert!(!msg.contains("cancellation failed"), "{msg}");
+    let s = f.state.lock().unwrap();
+    assert_eq!(s.cancel_attempts, 2);
+    assert_eq!(
+        &s.calls[s.calls.len() - 2..],
+        ["CancelResumableWrite", "CancelResumableWrite"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_lookup_rejects_grpc_gcs_transports() {
+    struct NoopLookup;
+    impl blob_beam::dns::HostLookup for NoopLookup {
+        fn lookup(
+            &self,
+            _host: &str,
+        ) -> futures::future::BoxFuture<'static, std::io::Result<blob_beam::dns::Answer>> {
+            Box::pin(async { Err(std::io::Error::other("unused")) })
+        }
+    }
+    for mode in [
+        GcsTransportMode::Grpc,
+        GcsTransportMode::GrpcTls,
+        GcsTransportMode::GrpcBidi,
+    ] {
+        let mut cfg = support::transport_config();
+        cfg.gcs_transport = mode;
+        let err = Transport::with_lookup(cfg, Arc::new(NoopLookup)).unwrap_err();
+        assert!(err.to_string().contains("with_lookup"), "{err}");
     }
 }
 
@@ -1421,6 +1529,19 @@ async fn compose_checks_pinned_sources_on_conflict_and_settles_lost_replies() ->
             ["ComposeObject", "GetObject"]
         );
     }
+    let f = Fixture::new().await;
+    let dest = f.bucket.object("conflict-missing-source".parse()?);
+    let outcome = f
+        .uploader
+        .compose_gcs(
+            &dest,
+            &entries,
+            WritePrecondition::IfAbsent,
+            ObjectMetadata::new(),
+        )
+        .await?;
+    assert_eq!(outcome, UploadOutcome::Conflict);
+    assert_eq!(f.state.lock().unwrap().calls, ["ComposeObject"]);
     Ok(())
 }
 

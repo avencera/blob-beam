@@ -1,7 +1,8 @@
 //! Live Storage v2 tests. The caller provisions and deletes the temporary bucket
 
-use std::process::Command;
-use std::time::Duration;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use blob_beam::checksum::Crc32c;
 use blob_beam::gcs::{GcsBucketTarget, GcsSelection, GcsTransportMode};
@@ -33,10 +34,48 @@ struct Live {
     channel: Channel,
 }
 
-fn cloud(args: &[&str]) -> Vec<u8> {
-    let out = Command::new("gcloud").args(args).output().unwrap();
-    assert!(out.status.success(), "gcloud failed");
-    out.stdout
+async fn cloud(args: &[&str]) -> Vec<u8> {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new("gcloud")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let read_out = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let read_err = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = read_out.join();
+                let _ = read_err.join();
+                panic!("gcloud timed out after 30s");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let out = read_out.join().unwrap();
+        let _ = read_err.join();
+        assert!(status.success(), "gcloud failed");
+        out
+    })
+    .await
+    .unwrap()
 }
 
 impl Live {
@@ -50,7 +89,7 @@ impl Live {
             .unwrap();
         assert!(id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()));
         let token = BearerToken::parse(
-            std::str::from_utf8(&cloud(&["auth", "print-access-token"]))
+            std::str::from_utf8(&cloud(&["auth", "print-access-token"]).await)
                 .unwrap()
                 .trim(),
         )
@@ -114,19 +153,22 @@ impl Live {
             .unwrap()
             .into_inner()
     }
-    fn cp(&self, key: &str, bytes: &[u8]) {
+    async fn cp(&self, key: &str, bytes: &[u8]) {
         let f = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(f.path(), bytes).unwrap();
-        cloud(&["storage", "cp", f.path().to_str().unwrap(), key]);
+        cloud(&["storage", "cp", f.path().to_str().unwrap(), key]).await;
     }
-    fn generation(&self, key: &str) -> i64 {
-        std::str::from_utf8(&cloud(&[
-            "storage",
-            "objects",
-            "describe",
-            key,
-            "--format=value(generation)",
-        ]))
+    async fn generation(&self, key: &str) -> i64 {
+        std::str::from_utf8(
+            &cloud(&[
+                "storage",
+                "objects",
+                "describe",
+                key,
+                "--format=value(generation)",
+            ])
+            .await,
+        )
         .unwrap()
         .trim()
         .parse()
@@ -225,14 +267,15 @@ async fn tls_objects() {
             panic!("missing GCS receipt")
         };
         assert_eq!(receipt.crc32c(), Crc32c::of(bytes));
-        assert!(cloud(&["storage", "cat", &url]) == *bytes);
+        assert!(cloud(&["storage", "cat", &url]).await == *bytes);
         let crc = cloud(&[
             "storage",
             "objects",
             "describe",
             &url,
             "--format=value(crc32c_hash)",
-        ]);
+        ])
+        .await;
         assert_eq!(
             std::str::from_utf8(&crc).unwrap().trim(),
             receipt.crc32c().to_string()
@@ -332,8 +375,8 @@ async fn tls_write_barriers_and_recovery() {
         let name = format!("race-{}", rand::random::<u64>());
         let key = format!("gs://{}/{name}", live.bucket);
         let guard = if replace {
-            live.cp(&key, b"original");
-            live.generation(&key)
+            live.cp(&key, b"original").await;
+            live.generation(&key).await
         } else {
             0
         };
@@ -452,12 +495,12 @@ async fn tls_write_barriers_and_recovery() {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(cloud(&["storage", "cat", &key]), complete);
+            assert_eq!(cloud(&["storage", "cat", &key]).await, complete);
             println!("Interrupted after status, QueryWriteStatus and resume confirmed at 262144");
             continue;
         }
-        live.cp(&key, b"competitor");
-        let before = live.generation(&key);
+        live.cp(&key, b"competitor").await;
+        let before = live.generation(&key).await;
         tx.send(finish).await.ok().unwrap();
         drop(tx);
         let code = loop {
@@ -473,8 +516,8 @@ async fn tls_write_barriers_and_recovery() {
                 }
             }
         };
-        let survived =
-            live.generation(&key) == before && cloud(&["storage", "cat", &key]) == b"competitor";
+        let survived = live.generation(&key).await == before
+            && cloud(&["storage", "cat", &key]).await == b"competitor";
         println!(
             "resumable={resumable}, replace={replace}, final {code:?}, competitor survived={survived}"
         );

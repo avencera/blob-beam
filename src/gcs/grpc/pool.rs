@@ -1,9 +1,9 @@
 //! Independent HTTP/2 channels with admission held until trailers
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::client::Grpc;
@@ -16,11 +16,27 @@ const ENVELOPE: usize = PAYLOAD + (128 << 10);
 const STREAMS: usize = 4;
 const CHANNELS: usize = 8;
 
+struct Slot {
+    channel: Channel,
+    created: Instant,
+}
+
+impl Slot {
+    fn new(endpoint: &Endpoint) -> Self {
+        Self {
+            channel: endpoint.connect_lazy(),
+            created: Instant::now(),
+        }
+    }
+}
+
 pub(crate) struct Pool {
-    data: Vec<Channel>,
+    endpoint: Endpoint,
+    max_age: Option<Duration>,
+    data: Vec<Mutex<Slot>>,
     next: AtomicUsize,
     bytes: Arc<Semaphore>,
-    control: Channel,
+    control: Mutex<Slot>,
     controls: Arc<Semaphore>,
     pub(super) timeout: Duration,
 }
@@ -50,15 +66,32 @@ impl Pool {
 
         let count = config.connections.get().min(CHANNELS);
         let streams = config.connections.get().min(count * STREAMS);
+        let data = (0..count)
+            .map(|_| Mutex::new(Slot::new(&endpoint)))
+            .collect();
+        let control = Mutex::new(Slot::new(&endpoint));
         Self {
-            data: (0..count).map(|_| endpoint.connect_lazy()).collect(),
+            endpoint,
+            max_age: config.max_connection_age,
+            data,
             next: AtomicUsize::new(0),
             // reserve decoder and one replay/reorder buffer together, across all principals
             bytes: Arc::new(Semaphore::new(streams * (ENVELOPE + PAYLOAD))),
-            control: endpoint.connect_lazy(),
+            control,
             controls: Arc::new(Semaphore::new(STREAMS)),
             timeout,
         }
+    }
+
+    fn checkout(&self, slot: &Mutex<Slot>) -> Channel {
+        let mut guard = slot.lock().expect("gRPC channel slot");
+        // replace expired channels for new RPCs while in-flight streams finish on their clones
+        if let Some(max_age) = self.max_age
+            && guard.created.elapsed() >= max_age
+        {
+            *guard = Slot::new(&self.endpoint);
+        }
+        guard.channel.clone()
     }
 
     pub(super) async fn acquire(&self, lane: Lane) -> (Grpc<Channel>, OwnedSemaphorePermit) {
@@ -70,12 +103,15 @@ impl Pool {
                     .acquire_many_owned((ENVELOPE + PAYLOAD) as u32)
                     .await;
                 let i = self.next.fetch_add(1, Ordering::Relaxed) % self.data.len();
-                (&self.data[i], permit)
+                (self.checkout(&self.data[i]), permit)
             }
             // status and cancellation cannot queue behind stalled data streams
-            Lane::Control => (&self.control, self.controls.clone().acquire_owned().await),
+            Lane::Control => (
+                self.checkout(&self.control),
+                self.controls.clone().acquire_owned().await,
+            ),
         };
-        let grpc = Grpc::new(channel.clone())
+        let grpc = Grpc::new(channel)
             .max_decoding_message_size(ENVELOPE)
             .max_encoding_message_size(ENVELOPE);
         (grpc, permit.expect("pool never closes"))
@@ -113,7 +149,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_does_not_occupy_control_capacity() -> eyre::Result<()> {
         use super::super::Client;
-        use crate::gcs_auth::{GcsTokenProvider, MetadataServer};
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider, MetadataServer};
         use hyper::server::conn::http2;
         use hyper::service::service_fn;
         use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -144,7 +180,7 @@ mod tests {
         });
         let client = Client {
             pool: pool.clone(),
-            provider: Some(provider),
+            auth: Some(BearerAuth::Provider(provider)),
         };
         let bucket = "bucket".parse()?;
         let exchange = async {
@@ -165,6 +201,51 @@ mod tests {
             _ = client.bucket(&bucket) => panic!("expected a pending refresh"),
             result = timeout(Duration::from_secs(3), exchange) => result??,
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_connection_age_rotates_channels_for_new_requests() -> eyre::Result<()> {
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tonic::{Status, body::Body};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let service = service_fn(|_| async {
+                        Ok::<_, Infallible>(Status::not_found("empty").into_http::<Body>())
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+        let cfg = TransportConfig {
+            connections: 1.try_into().unwrap(),
+            max_connection_age: Some(Duration::from_millis(50)),
+            ..Default::default()
+        };
+        let pool = Arc::new(Pool::new(&cfg, Some(addr)));
+        let client = super::super::Client { pool, auth: None };
+        let bucket = "bucket".parse()?;
+        let _ = client.bucket(&bucket).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let _ = client.bucket(&bucket).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        server.abort();
         Ok(())
     }
 }

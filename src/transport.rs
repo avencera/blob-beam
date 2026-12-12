@@ -242,7 +242,8 @@ impl Transport {
     }
 
     /// Builds the client looking hosts up with `lookup` instead of the system resolver, for
-    /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike
+    /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike; fails if a
+    /// gRPC Cloud Storage transport is selected
     pub fn with_lookup(config: TransportConfig, lookup: Arc<dyn HostLookup>) -> Result<Self> {
         Self::build(config, Some(lookup), None)
     }
@@ -274,6 +275,11 @@ impl Transport {
         emulator: Option<SocketAddr>,
     ) -> Result<Self> {
         config.gcs_transport.supported()?;
+        if lookup.is_some() && config.gcs_transport.grpc() {
+            return Err(eyre!(
+                "Transport::with_lookup does not support gRPC Cloud Storage transports"
+            ));
+        }
         Ok(Self {
             inner: Arc::new(Inner {
                 #[cfg(feature = "gcs-grpc")]
@@ -318,6 +324,11 @@ impl Transport {
             clients.insert(key, client.clone());
             client
         };
+        #[cfg(feature = "gcs-grpc")]
+        let grpc_auth = match &auth {
+            Auth::Bearer(source) if provider.is_some() => Some(source.clone()),
+            _ => None,
+        };
         let auth = if provider.is_some() {
             auth.clone()
         } else {
@@ -332,7 +343,7 @@ impl Transport {
                 .gcs_transport
                 .grpc()
                 .then(|| crate::gcs::grpc::Client {
-                    provider,
+                    auth: grpc_auth,
                     pool: self
                         .inner
                         .grpc

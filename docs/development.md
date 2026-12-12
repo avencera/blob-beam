@@ -47,7 +47,18 @@ Always escape a routing token.
 
 The opt-in tests require gcloud, `CLOUDSDK_CORE_PROJECT` and `BB_GCS_GRPC_BUCKET`.
 Use an empty regional STANDARD bucket named `bbgcs-<12 hex digits>-pr5` with
-soft delete disabled. Arrange to delete the objects and bucket on exit.
+uniform bucket-level access, public access prevention, soft delete disabled,
+Object Versioning disabled, and no retention policy, object retention, default
+event-based hold, Autoclass, customer-managed encryption, or hierarchical
+namespace (every check in `gcs_staging_compatible` must pass):
+
+```sh
+gcloud storage buckets create "gs://$BB_GCS_GRPC_BUCKET" \
+  --location=us-central1 --default-storage-class=STANDARD \
+  --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
+```
+
+Arrange to delete the objects and bucket on exit.
 
 ```sh
 cargo test --locked --test e2e gcs_grpc::live:: -- --ignored --nocapture --test-threads=1

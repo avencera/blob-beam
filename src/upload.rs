@@ -168,6 +168,8 @@ mod listing;
 mod metadata;
 mod plan;
 mod scheduler;
+#[cfg(feature = "gcs-grpc")]
+pub(crate) use scheduler::FailureSignal;
 mod session;
 mod streaming;
 mod target;

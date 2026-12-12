@@ -157,7 +157,7 @@ impl FailureSignal {
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
@@ -186,7 +186,7 @@ impl FailureSignal {
     }
 
     /// Resolves once [`FailureSignal::is_stopped`] becomes true
-    pub(super) async fn wait_stopped(&self) {
+    pub(crate) async fn wait_stopped(&self) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);

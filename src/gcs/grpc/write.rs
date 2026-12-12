@@ -21,11 +21,17 @@ use crate::checksum::Crc32c;
 use crate::gcs::{GcsBucketName, Generation};
 use crate::retry::AttemptError;
 use crate::source::GcsObject;
+use crate::upload::FailureSignal;
 
 pub(crate) enum Error {
-    Conflict,
+    Conflict {
+        // AlreadyExists identifies an existing destination under IfAbsent rather than a source guard
+        definite_destination: bool,
+    },
     // no publication was possible, even on a single-shot request
     Refused(String),
+    // QueryWriteStatus after an in-send token refresh was refused without proving publication
+    QueryRefused(eyre::Report),
     Attempt(AttemptError),
 }
 
@@ -67,7 +73,9 @@ fn classify(e: RpcError, guarded: bool) -> Error {
             || s.message().trim()
                 == "At least one of the pre-conditions you specified did not hold.")
     {
-        return Error::Conflict;
+        return Error::Conflict {
+            definite_destination: s.code() == Code::AlreadyExists,
+        };
     }
     Error::Attempt(failure(s.code()))
 }
@@ -286,14 +294,44 @@ impl Write {
         &mut self,
         window: &Window,
         count: Arc<dyn Fn(u64) + Send + Sync>,
-    ) -> Result<Progress, Error> {
+        stop: Option<&FailureSignal>,
+        retries: &mut u32,
+    ) -> Result<Option<Progress>, Error> {
         let client = self.client.clone();
         let mut token = client.token().await.map_err(before_send)?;
         let mut refreshed = false;
         let mut redirects = 0;
+        let mut dispatched = 0u32;
         loop {
-            let (mut grpc, permit) = client.pool.acquire(Lane::Data).await;
-            client.ready(&mut grpc).await.map_err(before_send)?;
+            if stop.is_some_and(FailureSignal::is_stopped) {
+                return Ok(None);
+            }
+            let (mut grpc, permit) = if let Some(stop) = stop {
+                tokio::select! {
+                    biased;
+                    () = stop.wait_stopped() => return Ok(None),
+                    acquired = client.pool.acquire(Lane::Data) => acquired,
+                }
+            } else {
+                client.pool.acquire(Lane::Data).await
+            };
+            let ready = if let Some(stop) = stop {
+                tokio::select! {
+                    biased;
+                    () = stop.wait_stopped() => return Ok(None),
+                    result = client.ready(&mut grpc) => result,
+                }
+            } else {
+                client.ready(&mut grpc).await
+            };
+            ready.map_err(before_send)?;
+            if stop.is_some_and(FailureSignal::is_stopped) {
+                return Ok(None);
+            }
+            if dispatched > 0 {
+                *retries += 1;
+            }
+            dispatched += 1;
             let route = params(&self.bucket, true, self.routing.as_deref());
             let progress = count.clone();
             let activity = Arc::new(Notify::new());
@@ -345,7 +383,7 @@ impl Write {
             drop(permit);
             match result {
                 Ok(()) => {
-                    return last.ok_or_else(|| {
+                    return last.map(Some).ok_or_else(|| {
                         Error::Attempt(AttemptError::transient("missing GCS write reply"))
                     });
                 }
@@ -354,15 +392,28 @@ impl Write {
                 }
                 Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated && !refreshed => {
                     let replacement = client.refresh(token.as_ref()).await;
-                    if last.is_some() {
-                        replacement?;
-                        return Err(AttemptError::transient(
-                            "GCS write authentication expired after checkpoint",
-                        )
-                        .into());
+                    if self.resumable() {
+                        token = replacement?;
+                        refreshed = true;
+                        // bytes may have persisted without a checkpoint reply; query before resending
+                        match self.query(window).await {
+                            Ok(Progress::Persisted(offset))
+                                if window.finish.is_none() && offset == window.end() =>
+                            {
+                                return Ok(Some(Progress::Persisted(offset)));
+                            }
+                            Ok(Progress::Persisted(_)) => {}
+                            Ok(progress) => return Ok(Some(progress)),
+                            Err(QueryError::Transient(e)) => return Err(Error::Attempt(e)),
+                            Err(QueryError::Refused(e)) => return Err(Error::QueryRefused(e)),
+                            Err(QueryError::Protocol(e)) => {
+                                return Err(Error::Attempt(AttemptError::Fatal(e)));
+                            }
+                        }
+                    } else {
+                        token = replacement.map_err(before_send)?;
+                        refreshed = true;
                     }
-                    token = Some(replacement.map_err(before_send)?);
-                    refreshed = true;
                 }
                 Err(RpcError::Status(s))
                     if s.code() == Code::Aborted
@@ -383,7 +434,7 @@ impl Write {
                     self.routing = r.routing_token;
                     redirects += 1;
                     if window.finish.is_none() && self.confirmed == window.end() {
-                        return Ok(Progress::Persisted(self.confirmed));
+                        return Ok(Some(Progress::Persisted(self.confirmed)));
                     }
                 }
                 Err(RpcError::Status(s))

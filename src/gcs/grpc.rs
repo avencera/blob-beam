@@ -18,7 +18,7 @@ use tonic_prost::ProstCodec;
 
 use super::{GcsBucketName, GcsSelection, GcsSnapshot, Generation};
 use crate::checksum::Crc32c;
-use crate::gcs_auth::GcsTokenProvider;
+use crate::gcs_auth::BearerAuth;
 use crate::retry::AttemptError;
 use crate::sigv4::encode_query_component;
 use crate::source::{BearerToken, GcsObject};
@@ -32,7 +32,7 @@ use wire::storage::{GetObjectRequest, ListObjectsRequest, ListObjectsResponse, O
 #[derive(Clone)]
 pub(crate) struct Client {
     pub(crate) pool: Arc<Pool>,
-    pub(crate) provider: Option<GcsTokenProvider>,
+    pub(crate) auth: Option<BearerAuth>,
 }
 
 fn bucket_name(bucket: &GcsBucketName) -> String {
@@ -111,20 +111,31 @@ fn detail<T: Message + Default>(status: &Status, name: &str) -> Option<T> {
 
 impl Client {
     async fn token(&self) -> Result<Option<BearerToken>, AttemptError> {
-        match &self.provider {
-            Some(provider) => Ok(Some(provider.token().await?)),
+        match &self.auth {
+            Some(source) => Ok(source.token().await?),
             None => Ok(None),
         }
     }
 
-    async fn refresh(&self, refused: Option<&BearerToken>) -> Result<BearerToken, AttemptError> {
-        if let (Some(provider), Some(refused)) = (&self.provider, refused)
-            && let Some(new) = provider.force_refresh(refused).await?
-            && new != *refused
-        {
-            return Ok(new);
+    async fn refresh(
+        &self,
+        refused: Option<&BearerToken>,
+    ) -> Result<Option<BearerToken>, AttemptError> {
+        let (Some(source), Some(refused)) = (&self.auth, refused) else {
+            return Err(failure(Code::Unauthenticated));
+        };
+        match source {
+            BearerAuth::Provider(provider) => match provider.force_refresh(refused).await? {
+                Some(new) if new != *refused => Ok(Some(new)),
+                _ => Err(failure(Code::Unauthenticated)),
+            },
+            BearerAuth::MetadataOrUnsigned(probe) => match probe.replace(refused).await? {
+                Some(new) if new != *refused => Ok(Some(new)),
+                Some(_) => Err(failure(Code::Unauthenticated)),
+                // optional metadata lost its service account; fall back to unsigned like HTTP
+                None => Ok(None),
+            },
         }
-        Err(failure(Code::Unauthenticated))
     }
 
     async fn timed<T>(&self, op: impl Future<Output = Result<T, Status>>) -> Result<T, Status> {
@@ -161,7 +172,7 @@ impl Client {
             match result {
                 Ok(reply) => return Ok(reply.into_inner()),
                 Err(e) if e.code() == Code::Unauthenticated && !refreshed => {
-                    token = Some(self.refresh(token.as_ref()).await?);
+                    token = self.refresh(token.as_ref()).await?;
                     refreshed = true;
                 }
                 Err(e) => return Err(RpcError::Status(e)),
@@ -368,5 +379,87 @@ mod tests {
         let debug = format!("{req:?}");
         assert!(!debug.contains("secret") && !debug.contains("credential"));
         assert!(req.metadata().get("authorization").unwrap().is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn optional_metadata_recovers_to_unsigned_on_unauthenticated() -> eyre::Result<()> {
+        use super::{Client, Pool};
+        use crate::TransportConfig;
+        use crate::gcs_auth::{BearerAuth, MetadataProbe, MetadataServer};
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tonic::{Status, body::Body};
+
+        let meta = TcpListener::bind("127.0.0.1:0").await?;
+        let meta_addr = meta.local_addr()?;
+        let meta_task = tokio::spawn(async move {
+            // first request returns a token; second returns 404 simulating removed default SA
+            for (status, body) in [
+                (
+                    "200 OK",
+                    r#"{"access_token":"old","token_type":"Bearer","expires_in":3600}"#,
+                ),
+                ("404 Not Found", "no service account"),
+            ] {
+                let (mut socket, _) = meta.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let storage = TcpListener::bind("127.0.0.1:0").await?;
+        let storage_addr = storage.local_addr()?;
+        let seen_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let seen = seen_auth.clone();
+        let storage_task = tokio::spawn(async move {
+            let (socket, _) = storage.accept().await.unwrap();
+            let service = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                let seen = seen.clone();
+                async move {
+                    let auth = req
+                        .headers()
+                        .get("authorization")
+                        .map(|v| v.to_str().unwrap().to_owned());
+                    let mut log = seen.lock().unwrap();
+                    let first = log.is_empty();
+                    log.push(auth);
+                    let status = if first {
+                        Status::unauthenticated("expired")
+                    } else {
+                        Status::not_found("unsigned reached storage")
+                    };
+                    Ok::<_, Infallible>(status.into_http::<Body>())
+                }
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+
+        let probe = MetadataProbe::new(MetadataServer::new(&format!("http://{meta_addr}"))?);
+        let client = Client {
+            pool: Arc::new(Pool::new(&TransportConfig::default(), Some(storage_addr))),
+            auth: Some(BearerAuth::MetadataOrUnsigned(probe)),
+        };
+        let bucket = "bucket".parse()?;
+        let err = client.bucket(&bucket).await.unwrap_err();
+        assert!(format!("{err:?}").contains("NotFound"));
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![Some("Bearer old".to_owned()), None]
+        );
+        meta_task.await?;
+        storage_task.abort();
+        Ok(())
     }
 }

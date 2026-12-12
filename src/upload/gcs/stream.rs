@@ -403,7 +403,7 @@ impl Stream {
         self.publish.stop_plan();
         #[cfg(feature = "gcs-grpc")]
         if let Route::Grpc(write) = &self.route
-            && write.cancel().await.is_err()
+            && self.publish.cancel_grpc(write).await.is_err()
         {
             return eyre!("{error:#}, GCS session cancellation failed");
         }
@@ -417,7 +417,7 @@ impl Stream {
     async fn interrupt(&self) -> SessionRun {
         #[cfg(feature = "gcs-grpc")]
         if let Route::Grpc(write) = &self.route {
-            let _ = write.cancel().await;
+            let _ = self.publish.cancel_grpc(write).await;
         }
         // the job that stopped the plan still owns its first error
         if let Route::Resumable(url) = &self.route {
