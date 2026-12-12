@@ -176,6 +176,33 @@ mod flow {
         }
     }
 
+    struct Location;
+
+    impl UnaryService<s::GetBucketRequest> for Location {
+        type Response = s::Bucket;
+        type Future = BoxFuture<'static, Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, req: Request<s::GetBucketRequest>) -> Self::Future {
+            Box::pin(async move {
+                if req
+                    .metadata()
+                    .get("x-goog-request-params")
+                    .and_then(|v| v.to_str().ok())
+                    != Some("bucket=projects%2F_%2Fbuckets%2Fbucket")
+                {
+                    return Err(Status::invalid_argument("missing bucket routing key"));
+                }
+                assert_eq!(req.get_ref().name, "projects/_/buckets/bucket");
+                Ok(Response::new(s::Bucket {
+                    name: req.into_inner().name,
+                    location: "US-CENTRAL1".into(),
+                    storage_class: "STANDARD".into(),
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
     struct Read;
     impl UnaryService<s::ReadObjectRequest> for Read {
         type Response = s::ReadObjectResponse;
@@ -289,6 +316,9 @@ mod flow {
                                 r::PATH => {
                                     Grpc::new(ProstCodec::default()).unary(Rls(log), req).await
                                 }
+                                "/google.storage.v2.Storage/GetBucket" => {
+                                    Grpc::new(ProstCodec::default()).unary(Location, req).await
+                                }
                                 _ => storage(req, log, false).await,
                             };
                             Ok::<_, Infallible>(response)
@@ -390,12 +420,9 @@ mod flow {
                 connections: Default::default(),
                 max_age: None,
             };
-            router.regions.lock().await.insert(
-                "bucket".parse().unwrap(),
-                (
-                    Instant::now() + Duration::from_secs(600),
-                    Some("us-central1".into()),
-                ),
+            assert_eq!(
+                control.region(&"bucket".parse().unwrap()).await.as_deref(),
+                Some("US-CENTRAL1")
             );
             router.connections.lock().await.insert(
                 ADDR.parse().unwrap(),

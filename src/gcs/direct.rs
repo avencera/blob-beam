@@ -69,25 +69,19 @@ impl Control {
     }
 
     async fn region(&self, bucket: &GcsBucketName) -> Option<String> {
-        use super::grpc::wire::storage::{Bucket, GetBucketRequest};
-        let name = format!("projects/_/buckets/{bucket}");
+        use super::grpc::{
+            bucket_name, params, path, route,
+            wire::storage::{Bucket, GetBucketRequest},
+        };
+        let name = bucket_name(bucket);
         let mut req = self
             .request(GetBucketRequest { name: name.clone() })
             .await?;
-        let mut header = tonic::metadata::MetadataValue::try_from(format!(
-            "name=projects%2F_%2Fbuckets%2F{bucket}"
-        ))
-        .ok()?;
-        header.set_sensitive(true);
-        req.metadata_mut().insert("x-goog-request-params", header);
+        route(&mut req, &params(bucket, false, None));
         let mut grpc = tonic::client::Grpc::new(self.rls.clone());
         grpc.ready().await.ok()?;
         let reply: Bucket = grpc
-            .unary(
-                req,
-                http::uri::PathAndQuery::from_static("/google.storage.v2.Storage/GetBucket"),
-                tonic_prost::ProstCodec::default(),
-            )
+            .unary(req, path("GetBucket"), tonic_prost::ProstCodec::default())
             .await
             .inspect_err(|s| diagnostic!("region {}", s.code() as i32))
             .ok()?

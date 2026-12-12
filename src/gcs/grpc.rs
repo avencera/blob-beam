@@ -36,11 +36,11 @@ pub(crate) struct Client {
     pub(crate) auth: Option<BearerAuth>,
 }
 
-fn bucket_name(bucket: &GcsBucketName) -> String {
+pub(super) fn bucket_name(bucket: &GcsBucketName) -> String {
     format!("projects/_/buckets/{bucket}")
 }
 
-fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
+pub(super) fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
     let resource = bucket_name(bucket);
     let value = if bidi {
         resource
@@ -55,11 +55,15 @@ fn params(bucket: &GcsBucketName, bidi: bool, routing: Option<&str>) -> String {
     params
 }
 
-fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<T> {
-    let mut req = Request::new(message);
+pub(super) fn route<T>(req: &mut Request<T>, params: &str) {
     let mut routing = MetadataValue::try_from(params).expect("escaped routing header");
     routing.set_sensitive(true);
     req.metadata_mut().insert("x-goog-request-params", routing);
+}
+
+fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<T> {
+    let mut req = Request::new(message);
+    route(&mut req, params);
     if let Some(token) = token {
         let mut value =
             MetadataValue::try_from(token.header_value().as_bytes()).expect("checked token");
@@ -69,7 +73,7 @@ fn request<T>(message: T, params: &str, token: Option<&BearerToken>) -> Request<
     req
 }
 
-fn path(method: &'static str) -> PathAndQuery {
+pub(super) fn path(method: &'static str) -> PathAndQuery {
     format!("/google.storage.v2.Storage/{method}")
         .parse()
         .expect("static RPC path")
