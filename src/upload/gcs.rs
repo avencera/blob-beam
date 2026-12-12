@@ -1056,6 +1056,7 @@ impl Publication {
         if let Some(n) = self.plan.condition().wire() {
             headers.insert("x-goog-if-generation-match", n.into());
         }
+        let mut had_ambiguous = false;
         let response = loop {
             let mut req = WriteRequest::new(
                 WriteMethod::Put,
@@ -1078,10 +1079,19 @@ impl Publication {
                     }
                     continue;
                 }
-                Ok(Some((r, _permit)))
+                Ok(Some((r, permit)))
                     if r.status == StatusCode::PRECONDITION_FAILED
                         && self.plan.condition().wire().is_some() =>
                 {
+                    drop(permit);
+                    if had_ambiguous {
+                        // a prior ambiguous attempt may have committed between our HEAD and retry
+                        if let outcome @ UploadOutcome::GcsUploaded { .. } =
+                            self.settle(size, crc).await?
+                        {
+                            return Ok(Some(outcome));
+                        }
+                    }
                     return Ok(Some(UploadOutcome::Conflict));
                 }
                 Err(AttemptError::Transient {
@@ -1108,6 +1118,7 @@ impl Publication {
                     bail!("GCS PUT returned {}", r.status);
                 }
             };
+            had_ambiguous = true;
             match self.recover_put(size, crc).await? {
                 PutRecovery::Confirmed(outcome) => return Ok(Some(outcome)),
                 PutRecovery::Unknown => {

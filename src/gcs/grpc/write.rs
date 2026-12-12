@@ -113,6 +113,22 @@ pub(crate) struct StreamFrame {
     pub(crate) finish: Option<Crc32c>,
 }
 
+/// Per-shard retry/redirect counters carried across `Write::send_stream` attempts
+#[derive(Default)]
+pub(crate) struct StreamRetryState {
+    pub(crate) tls_refreshed: bool,
+    pub(crate) redirects: u32,
+    pub(crate) retries: u32,
+}
+
+/// Per-attempt coordination handles for `Write::send_stream`
+pub(crate) struct StreamControls<'a> {
+    pub(crate) sent_finish: Arc<AtomicBool>,
+    pub(crate) local_error: Arc<Notify>,
+    pub(crate) count: Arc<dyn Fn(u64) + Send + Sync>,
+    pub(crate) stop: Option<&'a FailureSignal>,
+}
+
 /// Outcome of one persistent `BidiWriteObject` streaming attempt
 pub(crate) enum StreamAttempt {
     /// Stream finished cleanly with a server progress or resource reply
@@ -382,20 +398,20 @@ impl Write {
     }
 
     /// Streams one continuous resumable `BidiWriteObject` attempt from pre-checksummed frames
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_stream(
         &mut self,
         size: u64,
         frames: mpsc::Receiver<StreamFrame>,
-        sent_finish: Arc<AtomicBool>,
-        local_error: Arc<Notify>,
-        count: Arc<dyn Fn(u64) + Send + Sync>,
-        stop: Option<&FailureSignal>,
-        tls_refreshed: &mut bool,
-        redirects: &mut u32,
-        retries: &mut u32,
+        controls: StreamControls<'_>,
+        state: &mut StreamRetryState,
     ) -> Result<StreamAttempt, Error> {
         debug_assert!(self.resumable());
+        let StreamControls {
+            sent_finish,
+            local_error,
+            count,
+            stop,
+        } = controls;
         if stop.is_some_and(FailureSignal::is_stopped) {
             return Ok(StreamAttempt::Interrupted);
         }
@@ -540,16 +556,16 @@ impl Write {
                     self.routing = None;
                     self.client.token().await?;
                 } else {
-                    if *tls_refreshed {
+                    if state.tls_refreshed {
                         return Err(classify(RpcError::Status(s), self.guarded));
                     }
-                    *tls_refreshed = true;
+                    state.tls_refreshed = true;
                     self.client.refresh(token.as_ref()).await?;
                 }
-                *retries += 1;
+                state.retries += 1;
                 Ok(StreamAttempt::Resume)
             }
-            Err(RpcError::Status(s)) if s.code() == Code::Aborted && *redirects < 3 => {
+            Err(RpcError::Status(s)) if s.code() == Code::Aborted && state.redirects < 3 => {
                 let Some(r) = detail::<BidiWriteObjectRedirectedError>(
                     &s,
                     "google.storage.v2.BidiWriteObjectRedirectedError",
@@ -562,8 +578,8 @@ impl Write {
                     return Err(failure(Code::Aborted).into());
                 };
                 self.routing = r.routing_token;
-                *redirects += 1;
-                *retries += 1;
+                state.redirects += 1;
+                state.retries += 1;
                 Ok(StreamAttempt::Resume)
             }
             Err(RpcError::Status(s)) if last.is_some() && s.code() == Code::ResourceExhausted => {

@@ -20,10 +20,11 @@ use crate::gcs::grpc::wire::storage::{
     WriteObjectSpec,
 };
 use crate::gcs::grpc::write::{
-    Error, PAYLOAD, Progress, QueryError, StreamAttempt, StreamFrame, Window, Write,
+    Error, PAYLOAD, Progress, QueryError, StreamAttempt, StreamControls, StreamFrame,
+    StreamRetryState, Window, Write,
 };
 use crate::gcs::{GcsKey, GcsSnapshot};
-use crate::pool::PoolBuffer;
+use crate::pool::{BufferPool, PoolBuffer};
 use crate::retry::{AttemptError, GaveUp, retry};
 use crate::source::Auth;
 use crate::transport::{ActiveGuard, RequestSlot};
@@ -289,18 +290,61 @@ impl Publication {
         }
         Err(Deferred::Retry("GCS write checkpoint could not be confirmed").into())
     }
+}
+
+/// Maximum frames held outside the read buffer (channel capacity 2 plus one in-flight frame)
+const STREAM_FRAME_RESERVE_COUNT: u64 = 3;
+
+/// Inputs for streaming one shard range over a persistent `BidiWriteObject` RPC
+pub(super) struct ShardStreamInput<'a> {
+    pub(super) file: &'a ActiveFile,
+    pub(super) range: Range<u64>,
+    pub(super) object: Option<Whole>,
+    pub(super) file_tree: Option<Whole>,
+    pub(super) hash_alloc: Option<&'a HashAllocation>,
+}
+
+/// Signals a waiter when dropped so a shard producer never stalls if `send_stream` exits early
+struct NotifyOnDrop {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Pre-computed slice metadata for one `StreamFrame` inside the reusable read buffer
+struct FrameSlice {
+    offset: u64,
+    start: usize,
+    end: usize,
+    crc: Crc32c,
+    finish: Option<Crc32c>,
+}
+
+impl Publication {
+    pub(super) fn shard_stream_budget(file: &ActiveFile, size: u64) -> (u64, u64) {
+        let buf_len = file.buffer_len(CHUNK.min(size));
+        let frame_reserve = (STREAM_FRAME_RESERVE_COUNT * PAYLOAD as u64).min(size);
+        (buf_len, frame_reserve)
+    }
+
+    pub(super) fn can_stream_shard(&self, file: &ActiveFile, size: u64) -> bool {
+        let (buf_len, frame_reserve) = Self::shard_stream_budget(file, size);
+        BufferPool::units_for(buf_len) + BufferPool::units_for(frame_reserve)
+            <= self.uploader.inner.pool.total_units()
+    }
 
     /// Streams a whole shard range over one persistent `BidiWriteObject` RPC per attempt,
     /// resuming from `QueryWriteStatus` on transient errors, redirects, or auth refresh
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stream_grpc_shard(
         &mut self,
         write: &mut Write,
-        file: &ActiveFile,
-        range: Range<u64>,
-        object: Option<Whole>,
-        file_tree: Option<Whole>,
-        hash_alloc: Option<&HashAllocation>,
+        input: ShardStreamInput<'_>,
     ) -> Result<(UploadOutcome, Crc32c, Option<Whole>, Option<Whole>)> {
         struct HashState {
             object: Option<Whole>,
@@ -314,17 +358,24 @@ impl Publication {
             Query,
         }
 
+        let ShardStreamInput {
+            file,
+            range,
+            object,
+            file_tree,
+            hash_alloc,
+        } = input;
         let size = range.end - range.start;
-        // acquire one reusable buffer before any Transport slot to preserve BufferPool -> Transport order
+        // acquire reusable read buffer + frame headroom atomically before Transport (`BufferPool -> Transport`)
         let cap = self.lane.as_ref().and_then(|l| l.buffers.as_ref());
-        let buf_len = file.buffer_len(CHUNK.min(size));
-        let mut buffer = Some(
-            self.uploader
-                .inner
-                .pool
-                .acquire_capped(buf_len, cap)
-                .await?,
-        );
+        let (buf_len, frame_reserve) = Self::shard_stream_budget(file, size);
+        let (buf, _frame_reservation) = self
+            .uploader
+            .inner
+            .pool
+            .acquire_with_reserve_capped(buf_len, frame_reserve, cap)
+            .await?;
+        let mut buffer = Some(buf);
         let mut hash_state = Some(HashState {
             object,
             file: file_tree,
@@ -335,8 +386,10 @@ impl Publication {
         let mut failures = 0u32;
         let mut floor = 0u64;
         let mut ambiguous = false;
-        let mut tls_refreshed = false;
-        let mut redirects = 0u32;
+        let mut retry_state = StreamRetryState {
+            retries: self.retries,
+            ..StreamRetryState::default()
+        };
 
         loop {
             if self.is_stopped() {
@@ -376,26 +429,64 @@ impl Publication {
                     let (tx, rx) = mpsc::channel::<StreamFrame>(2);
                     let local_error = Arc::new(Notify::new());
                     let error_notify = local_error.clone();
+                    let send_finished = Arc::new(AtomicBool::new(false));
+                    let send_done = Arc::new(Notify::new());
+                    let send_guard = NotifyOnDrop {
+                        flag: send_finished.clone(),
+                        notify: send_done.clone(),
+                    };
                     let stop_ref = self.stop.as_deref();
                     let range_start = range.start;
                     let producer = async move {
-                        let run = async move {
+                        let send_frame = |frame: StreamFrame| {
+                            let tx = &tx;
+                            let send_finished = &send_finished;
+                            let send_done = &send_done;
+                            async move {
+                                if send_finished.load(Ordering::Acquire)
+                                    || stop_ref.is_some_and(super::FailureSignal::is_stopped)
+                                {
+                                    return false;
+                                }
+                                let done_wait = send_done.notified();
+                                tokio::pin!(done_wait);
+                                if send_finished.load(Ordering::Acquire) {
+                                    return false;
+                                }
+                                if let Some(stop) = stop_ref {
+                                    tokio::select! {
+                                        biased;
+                                        () = done_wait => false,
+                                        () = stop.wait_stopped() => false,
+                                        res = tx.send(frame) => res.is_ok(),
+                                    }
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        () = done_wait => false,
+                                        res = tx.send(frame) => res.is_ok(),
+                                    }
+                                }
+                            }
+                        };
+                        let run = async {
                             let mut buf: PoolBuffer = buf;
                             let mut hash_state = state;
                             if start == size {
-                                let _ = tx
-                                    .send(StreamFrame {
-                                        offset: size,
-                                        content: Bytes::new(),
-                                        crc: Crc32c::default(),
-                                        finish: Some(hash_state.crc),
-                                    })
-                                    .await;
+                                let _ = send_frame(StreamFrame {
+                                    offset: size,
+                                    content: Bytes::new(),
+                                    crc: Crc32c::default(),
+                                    finish: Some(hash_state.crc),
+                                })
+                                .await;
                                 return Ok((buf, hash_state));
                             }
                             let mut pos = start;
                             while pos < size {
-                                if stop_ref.is_some_and(super::FailureSignal::is_stopped) {
+                                if send_finished.load(Ordering::Acquire)
+                                    || stop_ref.is_some_and(super::FailureSignal::is_stopped)
+                                {
                                     break;
                                 }
                                 // align reads down to CHUNK so O_DIRECT offsets stay valid after mid-shard resume
@@ -455,9 +546,10 @@ impl Publication {
                                             hash_state.hashed_up_to = frame_end;
                                         }
                                         let is_final = frame_end == size;
-                                        frames.push(StreamFrame {
+                                        frames.push(FrameSlice {
                                             offset: frame_offset,
-                                            content: Bytes::copy_from_slice(frame_slice),
+                                            start: cursor,
+                                            end,
                                             crc: frame_crc,
                                             finish: is_final.then_some(hash_state.crc),
                                         });
@@ -478,8 +570,18 @@ impl Publication {
                                 {
                                     alloc.release_part(newly_hashed);
                                 }
-                                for frame in frames {
-                                    if tx.send(frame).await.is_err() {
+                                for meta in frames {
+                                    let content = Bytes::copy_from_slice(
+                                        &buf.as_slice()[meta.start..meta.end],
+                                    );
+                                    if !send_frame(StreamFrame {
+                                        offset: meta.offset,
+                                        content,
+                                        crc: meta.crc,
+                                        finish: meta.finish,
+                                    })
+                                    .await
+                                    {
                                         return Ok((buf, hash_state));
                                     }
                                 }
@@ -503,21 +605,27 @@ impl Publication {
                     let uploader = self.uploader.clone();
                     let stop = self.stop.clone();
                     let sent_finish = Arc::new(AtomicBool::new(false));
-                    let send_fut = write.send_stream(
-                        size,
-                        rx,
-                        sent_finish.clone(),
-                        local_error,
-                        Arc::new(move |n| {
-                            sent.fetch_add(n, Ordering::Relaxed);
-                            uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
-                        }),
-                        stop.as_deref(),
-                        &mut tls_refreshed,
-                        &mut redirects,
-                        &mut self.retries,
-                    );
+                    let send_fut = async {
+                        let _guard = send_guard;
+                        write
+                            .send_stream(
+                                size,
+                                rx,
+                                StreamControls {
+                                    sent_finish: sent_finish.clone(),
+                                    local_error,
+                                    count: Arc::new(move |n| {
+                                        sent.fetch_add(n, Ordering::Relaxed);
+                                        uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
+                                    }),
+                                    stop: stop.as_deref(),
+                                },
+                                &mut retry_state,
+                            )
+                            .await
+                    };
                     let (produced, attempt) = tokio::join!(producer, send_fut);
+                    self.retries = retry_state.retries;
                     drop(_activity);
                     drop(_slot);
                     let (returned_buf, returned_hash) = produced?;

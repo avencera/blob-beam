@@ -54,6 +54,7 @@ struct Inner {
 struct FreeList {
     buffers: Vec<Allocation>,
     allocated: u64,
+    reserved: u64,
 }
 
 /// Memory owned like a `Box<[u8]>`, aligned for direct I/O, whose first `init` bytes have been
@@ -136,6 +137,7 @@ impl BufferPool {
                 free: Mutex::new(FreeList {
                     buffers: Vec::new(),
                     allocated: 0,
+                    reserved: 0,
                 }),
                 lent_units: AtomicU64::new(0),
                 peak_units: AtomicU64::new(0),
@@ -242,7 +244,7 @@ impl BufferPool {
         // the caller holds `len` of the budget, so dropping free buffers always makes room
         let budget = self.inner.total_units * UNIT;
         let mut evicted = Vec::new();
-        while free.allocated + share > budget {
+        while free.allocated + free.reserved + share > budget {
             let Some(index) = (0..free.buffers.len()).max_by_key(|&i| free.buffers[i].capacity)
             else {
                 break;
@@ -256,6 +258,109 @@ impl BufferPool {
         // unmapping and allocating run outside the lock; allocating only reserves address space
         drop(evicted);
         Allocation::new(share as usize)
+    }
+
+    /// Atomically acquires a `buf_len`-byte [`PoolBuffer`] together with a `reserve_len`-byte
+    /// budget reservation (for non-pool bytes such as serialized gRPC frames), avoiding two-step
+    /// semaphore deadlocks between concurrent callers
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) async fn acquire_with_reserve_capped(
+        &self,
+        buf_len: u64,
+        reserve_len: u64,
+        cap: Option<&Arc<Semaphore>>,
+    ) -> Result<(PoolBuffer, PoolReservation)> {
+        let buf_units = units(buf_len);
+        let reserve_units = units(reserve_len);
+        let total_units = buf_units.saturating_add(reserve_units);
+        if total_units > self.inner.total_units {
+            bail!(
+                "a {buf_len}-byte buffer plus {reserve_len}-byte reservation exceeds the memory budget"
+            );
+        }
+        let total_permits = u32::try_from(total_units).map_err(|_| eyre!("buffer too large"))?;
+        let buf_permits = usize::try_from(buf_units).map_err(|_| eyre!("buffer too large"))?;
+        let mut cap_permit = match cap {
+            Some(cap) => Some(
+                cap.clone()
+                    .acquire_many_owned(total_permits)
+                    .await
+                    .map_err(|_| eyre!("lane buffer cap closed"))?,
+            ),
+            None => None,
+        };
+        let mut mem_permit = self
+            .inner
+            .memory
+            .clone()
+            .acquire_many_owned(total_permits)
+            .await
+            .map_err(|_| eyre!("buffer pool closed"))?;
+        let buf_mem = mem_permit
+            .split(buf_permits)
+            .expect("split permits within total");
+        let buf_cap = cap_permit.as_mut().map(|p| {
+            p.split(buf_permits)
+                .expect("split cap permits within total")
+        });
+        let lent = self
+            .inner
+            .lent_units
+            .fetch_add(total_units, Ordering::Relaxed)
+            + total_units;
+        self.inner.peak_units.fetch_max(lent, Ordering::Relaxed);
+        let reserve_share = reserve_units * UNIT;
+        let budget = self.inner.total_units * UNIT;
+        let mut evicted = Vec::new();
+        {
+            let mut free = self.inner.free.lock().expect("pool lock");
+            while free.allocated + free.reserved + reserve_share > budget {
+                let Some(index) = (0..free.buffers.len()).max_by_key(|&i| free.buffers[i].capacity)
+                else {
+                    break;
+                };
+                let dropped = free.buffers.swap_remove(index);
+                free.allocated -= dropped.capacity as u64;
+                evicted.push(dropped);
+            }
+            free.reserved += reserve_share;
+        }
+        drop(evicted);
+        let len = usize::try_from(buf_len).map_err(|_| eyre!("buffer too large"))?;
+        let buffer = PoolBuffer {
+            memory: self.take(len),
+            len,
+            pool: self.inner.clone(),
+            charge: buf_units,
+            _permit: buf_mem,
+            _cap: buf_cap,
+        };
+        let reservation = PoolReservation {
+            pool: self.inner.clone(),
+            charge: reserve_units,
+            _permit: mem_permit,
+            _cap: cap_permit,
+        };
+        Ok((buffer, reservation))
+    }
+}
+
+/// A budget-only reservation held alongside non-pool allocations such as serialized gRPC frames
+#[cfg(feature = "gcs-grpc")]
+pub(crate) struct PoolReservation {
+    pool: Arc<Inner>,
+    charge: u64,
+    _permit: OwnedSemaphorePermit,
+    _cap: Option<OwnedSemaphorePermit>,
+}
+
+#[cfg(feature = "gcs-grpc")]
+impl Drop for PoolReservation {
+    fn drop(&mut self) {
+        self.pool
+            .lent_units
+            .fetch_sub(self.charge, Ordering::Relaxed);
+        self.pool.free.lock().expect("pool lock").reserved -= self.charge * UNIT;
     }
 }
 

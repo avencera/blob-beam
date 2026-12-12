@@ -1317,7 +1317,61 @@ async fn single_put_503_and_drop_retry_when_precondition_still_holds() {
         assert!(matches!(report.outcome, UploadOutcome::GcsUploaded { .. }));
     }
 
-    // 5. Exhausted retries on 503 + 404 returns Unknown without replaying past max_retries
+    // 5. IfAbsent drop + 404 readback + 412 on retry settles to our own committed write via HEAD
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"late-commit").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            let marker = first.headers["x-goog-meta-blob-beam-write"].clone();
+            assert_eq!(first.headers["x-goog-if-generation-match"], "0");
+            drop(first);
+            mock.next("GET").await.respond(404, "", "").await;
+            let second = mock.next("PUT").await;
+            assert_eq!(second.headers["x-goog-if-generation-match"], "0");
+            second.respond(412, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(200, "", &resource(b"late-commit", &marker).to_string())
+                .await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert!(matches!(
+            report.outcome,
+            UploadOutcome::GcsUploaded {
+                confirmed_by: Confirmation::Head,
+                ..
+            }
+        ));
+    }
+
+    // 6. IfAbsent drop + 404 readback + 412 on retry with foreign marker returns Conflict
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"real-conflict").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            drop(first);
+            mock.next("GET").await.respond(404, "", "").await;
+            mock.next("PUT").await.respond(412, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(
+                    200,
+                    "",
+                    &resource(b"competitor", "other-marker").to_string(),
+                )
+                .await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert_eq!(report.outcome, UploadOutcome::Conflict);
+    }
+
+    // 7. Exhausted retries on 503 + 404 returns Unknown without replaying past max_retries
     {
         let mut zero = mock.uploader.config().clone();
         zero.retry.max_retries = 0;

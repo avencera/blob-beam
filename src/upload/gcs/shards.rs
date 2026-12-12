@@ -7,14 +7,15 @@ use eyre::{Result, bail, ensure, eyre};
 use futures::{StreamExt, stream};
 
 use super::compose::StagingAllowed;
-use super::grpc::Sources;
+use super::grpc::{ShardStreamInput, Sources};
 use super::journal::{Binding, Proof, Saved, Shard, ShardDecision, ShardPhase, ShardRecord};
-use super::stream::{Initiation, Whole, compare_multipart, read};
+use super::stream::{Initiation, PushStep, Whole, compare_multipart, read};
 use super::{
     CHUNK, Crc32c, Credit, Deferred, FailureSignal, GcsObjectTarget, GcsReceipt, GcsWritePolicy,
     LargeLane, ObjectMetadata, ObjectReply, Origin, PreparedKind, Publication, SessionInit,
     SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head, object_url,
 };
+use crate::gcs::grpc::write::Window;
 use crate::upload::digest::PartTree;
 use crate::upload::file::ActiveFile;
 use crate::upload::journal::Journal;
@@ -117,28 +118,88 @@ impl Transfer<'_> {
                 .whole_tree
                 .map(|t| Whole::new(t, self.file.source().offset() + range.start));
             let (receipt, crc) = if let Some(write) = &mut write {
-                let (outcome, crc, next_object, next_file) = p
-                    .stream_grpc_shard(
-                        write,
-                        self.file,
-                        range.clone(),
-                        object,
-                        file,
-                        self.init.hash_alloc.as_ref(),
-                    )
-                    .await?;
-                object = next_object;
-                file = next_file;
-                let receipt = match outcome {
-                    UploadOutcome::GcsUploaded { receipt, .. } => receipt,
-                    UploadOutcome::Unknown { .. } => {
-                        return Err(
-                            Deferred::Retry("GCS shard completion could not be confirmed").into(),
-                        );
+                if p.can_stream_shard(self.file, size) {
+                    let (outcome, crc, next_object, next_file) = p
+                        .stream_grpc_shard(
+                            write,
+                            ShardStreamInput {
+                                file: self.file,
+                                range: range.clone(),
+                                object,
+                                file_tree: file,
+                                hash_alloc: self.init.hash_alloc.as_ref(),
+                            },
+                        )
+                        .await?;
+                    object = next_object;
+                    file = next_file;
+                    let receipt = match outcome {
+                        UploadOutcome::GcsUploaded { receipt, .. } => receipt,
+                        UploadOutcome::Unknown { .. } => {
+                            return Err(Deferred::Retry(
+                                "GCS shard completion could not be confirmed",
+                            )
+                            .into());
+                        }
+                        _ => bail!("GCS shard completion could not be verified"),
+                    };
+                    (receipt, crc)
+                } else {
+                    // fall back to zero-copy per-chunk windows when budget cannot hold extra frame headroom
+                    let mut crc = Crc32c::default();
+                    let mut first = 0;
+                    let mut receipt = None;
+                    while first < size {
+                        ensure!(!p.is_stopped(), "GCS shard interrupted");
+                        let len = CHUNK.min(size - first);
+                        let last = first + len == size;
+                        let bytes = read(&p, self.file, range.start + first, len).await?;
+                        if let Some(a) = &self.init.hash_alloc {
+                            a.release_part(len);
+                        }
+                        let (data, next_object, next_file, chunk_crc) =
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(tree) = &mut object {
+                                    tree.append(&bytes, last);
+                                }
+                                if let Some(tree) = &mut file {
+                                    tree.append(&bytes, last);
+                                }
+                                let chunk_crc = Crc32c::of(&bytes);
+                                (bytes, object, file, chunk_crc)
+                            })
+                            .await?;
+                        object = next_object;
+                        file = next_file;
+                        crc = crc.combine(chunk_crc, len);
+                        let window = Window {
+                            data,
+                            first,
+                            finish: last.then_some(crc),
+                        };
+                        match p.push_grpc(write, window).await? {
+                            PushStep::Continue if !last => {}
+                            PushStep::Done(UploadOutcome::GcsUploaded { receipt: r, .. })
+                                if last =>
+                            {
+                                receipt = Some(r);
+                            }
+                            PushStep::Interrupted => bail!("GCS shard interrupted"),
+                            PushStep::Done(UploadOutcome::Unknown { .. }) => {
+                                return Err(Deferred::Retry(
+                                    "GCS shard completion could not be confirmed",
+                                )
+                                .into());
+                            }
+                            _ => bail!("GCS shard completion could not be verified"),
+                        }
+                        first += len;
                     }
-                    _ => bail!("GCS shard completion could not be verified"),
-                };
-                (receipt, crc)
+                    (
+                        receipt.ok_or_else(|| eyre!("missing GCS shard receipt"))?,
+                        crc,
+                    )
+                }
             } else {
                 let mut crc = Crc32c::default();
                 let mut first = 0;

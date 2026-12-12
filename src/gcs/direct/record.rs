@@ -224,6 +224,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
                 open.incoming.reserve(read_cap);
                 let spare = open.incoming.spare_capacity_mut();
                 let limit = spare.len().min(read_cap);
+                let ptr = spare.as_ptr();
                 let mut buf = ReadBuf::uninit(&mut spare[..limit]);
                 ready!(Pin::new(&mut open.io).poll_read(cx, &mut buf))?;
                 let filled = buf.filled().len();
@@ -235,7 +236,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for AltsStream<S> {
                         Err(ErrorKind::UnexpectedEof.into())
                     });
                 }
-                // SAFETY: `poll_read` initialized the first `filled` bytes of `spare[..limit]`
+                assert_eq!(
+                    buf.filled().as_ptr().cast(),
+                    ptr,
+                    "inner AsyncRead replaced ReadBuf backing slice"
+                );
+                // SAFETY: `poll_read` initialized the first `filled` bytes at `ptr` within `spare[..limit]`
                 unsafe {
                     open.incoming.advance_mut(filled);
                 }
