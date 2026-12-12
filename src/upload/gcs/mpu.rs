@@ -275,6 +275,29 @@ impl Transfer<'_> {
         id: &UploadId,
         n: PartNumber,
     ) -> Result<ControlFlow<PartNumber, (Part, u32)>> {
+        // acquire a shared part-reader slot before BufferPool so open uploads cannot drain memory
+        let _part_slot = if let Some(slots) =
+            self.p.lane.as_ref().and_then(|l| l.part_slots.as_ref())
+        {
+            let acquire = slots.clone().acquire_owned();
+            let permit = if let Some(stop) = &self.p.stop {
+                if stop.is_stopped() {
+                    bail!("GCS upload stopped");
+                }
+                tokio::select! {
+                    biased;
+                    () = stop.wait_stopped() => bail!("GCS upload stopped"),
+                    permit = acquire => permit.map_err(|_| eyre!("part slot semaphore closed"))?,
+                }
+            } else {
+                acquire
+                    .await
+                    .map_err(|_| eyre!("part slot semaphore closed"))?
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let (offset, size) = self.layout.range(n);
         let bytes = super::stream::read(self.p, self.file, offset, size).await?;
         let tree = self.tree;

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use eyre::{Result, bail, ensure, eyre};
@@ -35,7 +35,7 @@ use super::{
 };
 use crate::checksum::Crc32c;
 use crate::gcs_auth::{BearerAuth, GcsAuth};
-use crate::retry::{AttemptError, GaveUp, retry};
+use crate::retry::{AttemptError, GaveUp, parse_retry_after, retry};
 use crate::sigv4::{encode_path, encode_query_component};
 use crate::source::{Auth, RemoteObject};
 use crate::state::{AtomicWrite, write_atomic};
@@ -381,15 +381,9 @@ pub(super) fn prepare(
         match layout {
             Ok(layout) if uploader.pool_fits(layout.part_size().min(len)) => {
                 let bytes = layout.part_size().min(len);
+                let conns = uploader.transport().config().connections.get();
                 workers = usize::from(layout.count())
-                    .min(
-                        uploader
-                            .transport()
-                            .config()
-                            .connections
-                            .get()
-                            .saturating_mul(2),
-                    )
+                    .min(conns.saturating_add(conns.div_ceil(4)))
                     .min(uploader.inner.pool.buffers_of(bytes) as usize)
                     .max(1);
                 let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
@@ -765,6 +759,12 @@ impl fmt::Display for Deferred {
 }
 impl std::error::Error for Deferred {}
 
+enum PutRecovery {
+    Confirmed(UploadOutcome),
+    Retry,
+    Unknown,
+}
+
 enum Credit {
     Destination,
     #[cfg(feature = "gcs-grpc")]
@@ -1002,6 +1002,52 @@ impl Publication {
         Ok(headers)
     }
 
+    async fn recover_put(&self, size: u64, crc: Crc32c) -> Result<PutRecovery> {
+        let reply = head(&self.uploader, &self.plan.target, None).await;
+        if let Ok(ObjectReply::Found(info)) = &reply
+            && info.metadata.get(WRITE_MARKER_NAME).map(String::as_str)
+                == Some(self.marker.as_str())
+            && let Ok(receipt) = info.receipt()
+        {
+            return Ok(PutRecovery::Confirmed(UploadOutcome::GcsUploaded {
+                receipt: receipt.verify(size, crc)?,
+                confirmed_by: Confirmation::Head,
+            }));
+        }
+        let safe_to_retry = match self.plan.condition() {
+            WritePrecondition::Unconditional => true,
+            WritePrecondition::IfAbsent => matches!(reply, Ok(ObjectReply::Missing(_))),
+            WritePrecondition::IfGenerationMatch(expected) => {
+                matches!(reply, Ok(ObjectReply::Found(info)) if info.generation == expected)
+            }
+        };
+        Ok(if safe_to_retry {
+            PutRecovery::Retry
+        } else {
+            PutRecovery::Unknown
+        })
+    }
+
+    async fn retry_put(
+        &mut self,
+        reason: String,
+        retry_after: Option<Duration>,
+    ) -> Result<Option<bool>> {
+        let retry = &self.uploader.config().retry;
+        if self.retries >= retry.max_retries {
+            return Ok(None);
+        }
+        self.retries += 1;
+        let delay = retry.delay(self.retries, retry_after);
+        self.uploader.emit(super::UploadEvent::Retrying {
+            target: object_url(&self.plan.target)?,
+            attempt: self.retries,
+            delay,
+            reason,
+        });
+        Ok(Some(self.wait_delay(delay).await))
+    }
+
     async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<Option<UploadOutcome>> {
         let url = self.endpoint.object(&self.plan.target)?;
         let size = body.len() as u64;
@@ -1018,7 +1064,7 @@ impl Publication {
                 WriteBody::unsigned(body.clone()),
             );
             req.headers = headers.clone();
-            match self.send(req).await {
+            let ambiguous = match self.send(req).await {
                 Ok(None) => return Ok(None),
                 Ok(Some((r, permit)))
                     if r.status == StatusCode::TOO_MANY_REQUESTS
@@ -1030,6 +1076,7 @@ impl Publication {
                     if !self.backoff().await? {
                         return Ok(None);
                     }
+                    continue;
                 }
                 Ok(Some((r, _permit)))
                     if r.status == StatusCode::PRECONDITION_FAILED
@@ -1037,15 +1084,20 @@ impl Publication {
                 {
                     return Ok(Some(UploadOutcome::Conflict));
                 }
-                Err(AttemptError::Transient { .. }) => {
-                    return self.settle(size, crc).await.map(Some);
-                }
+                Err(AttemptError::Transient {
+                    reason,
+                    retry_after,
+                }) => (reason, retry_after),
                 Err(AttemptError::Fatal(e)) => return Err(e),
                 Ok(Some((r, permit)))
                     if r.status.is_server_error() || r.status == StatusCode::REQUEST_TIMEOUT =>
                 {
+                    let status = r.status;
+                    let retry_after = r
+                        .header("retry-after")
+                        .and_then(|value| parse_retry_after(value, SystemTime::now()));
                     drop(permit);
-                    return self.settle(size, crc).await.map(Some);
+                    (format!("GCS PUT returned {status}"), retry_after)
                 }
                 Ok(Some((r, permit))) if r.status.is_success() => {
                     drop(permit);
@@ -1055,6 +1107,26 @@ impl Publication {
                     self.stop_plan();
                     bail!("GCS PUT returned {}", r.status);
                 }
+            };
+            match self.recover_put(size, crc).await? {
+                PutRecovery::Confirmed(outcome) => return Ok(Some(outcome)),
+                PutRecovery::Unknown => {
+                    return Ok(Some(UploadOutcome::Unknown {
+                        reason: "could not verify this write's generation, marker, size and CRC32C"
+                            .into(),
+                    }));
+                }
+                PutRecovery::Retry => match self.retry_put(ambiguous.0, ambiguous.1).await? {
+                    Some(true) => {}
+                    Some(false) => return Ok(None),
+                    None => {
+                        return Ok(Some(UploadOutcome::Unknown {
+                            reason:
+                                "could not verify this write's generation, marker, size and CRC32C"
+                                    .into(),
+                        }));
+                    }
+                },
             }
         };
         let hash = Crc32c::from_headers(&response.headers)?;
@@ -1098,6 +1170,10 @@ impl Publication {
 
     async fn wait_for_retry(&self, attempt: u32) -> bool {
         let delay = self.uploader.config().retry.delay(attempt, None);
+        self.wait_delay(delay).await
+    }
+
+    async fn wait_delay(&self, delay: Duration) -> bool {
         if let Some(stop) = &self.stop {
             tokio::select! {
                 biased;
