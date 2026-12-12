@@ -193,7 +193,7 @@ For `UploadJob`, `WriterJob` and `GrowingJob`, replace the old `target` and
 `overwrite` fields with one `UploadTarget::s3(target, overwrite)` or
 `UploadTarget::gcs(target, policy)`. The prepared and reported checksum is
 `UploadChecksum`. S3 keeps the JSON spellings `crc64nvme` and `none`.
-GCS uses `crc32c`. Handle `UploadMethod::Resumable` and both GCS outcomes
+GCS uses `crc32c`. Handle `UploadMethod::Resumable`, `UploadMethod::Composed` and both GCS outcomes
 in exhaustive matches. `holds_source()` covers both providers.
 
 ```rust
@@ -217,6 +217,18 @@ sets GCS content properties. Set `UploadConfig::gcs_sidecars` to a directory
 to save local JSON receipts with BLAKE3. A local write failure leaves the verified
 receipt in the report and sets `cleanup_pending`. `BulkUploadReport::has_unsettled()`
 includes these failures.
+
+`UploadMethod::Multipart` on GCS writes XML parts directly to the destination.
+`UploadMethod::Composed` uses the same part layout for one temporary source.
+Preparation selects a candidate. The uploader checks bucket policy before
+starting a guarded multipart upload. The report gives the method actually used.
+`CleanupRef::GcsJournal` identifies pending cleanup separately from the receipt.
+
+Use `uploader.list_gcs_uploads(&bucket, "data/", 100).await?` to list up to
+100 pages plus local obligations. Pass a selected entry to
+`uploader.abort_gcs_upload(&bucket, &entry, false).await?`. The final argument
+controls whether to include journaled work. A return value of `false` means
+the uploader kept the entry. A held lock returns an error.
 
 ## Inspecting and cleaning up objects
 

@@ -21,6 +21,7 @@ pub(crate) struct GcsClient {
     provider: Option<Weak<ProviderId>>,
     origin: String,
     http: HttpClient,
+    policies: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<bool>>>>,
 }
 
 impl GcsClient {
@@ -36,7 +37,17 @@ impl GcsClient {
                 |addr| format!("http://{addr}"),
             ),
             http,
+            policies: Default::default(),
         }
+    }
+
+    pub(crate) fn staging_policy(&self, bucket: &str) -> Arc<tokio::sync::OnceCell<bool>> {
+        self.policies
+            .lock()
+            .expect("policy cache")
+            .entry(bucket.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn in_use(&self) -> bool {

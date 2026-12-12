@@ -5,8 +5,49 @@ What `put`, `put -` and `put-tree` (and `Uploader`) do on the wire and on disk.
 ## Google Cloud Storage
 
 GCS accepts up to 5 TiB. Files up to 16 MiB use one XML PUT if they fit
-`--single-put-max` and the buffer budget. Larger objects use a JSON resumable
-session with ordered 8 MiB chunks and a possibly shorter final chunk. A stream
+`--single-put-max` and the buffer budget. Large closed files use XML multipart
+upload. The default part size is 64 MiB. Each part except the last must be at
+least 5 MiB. No part can exceed 5 GiB. The uploader increases the part size to
+stay within 10,000 parts. It checks each CRC32C and combines the checksums in
+byte order to verify the stored object, including objects without MD5.
+
+With a generation condition, the uploader checks bucket settings and permissions
+once per client and bucket. Staging needs STANDARD storage, explicit zero soft
+delete duration, and permission to create, inspect and delete objects. Versioning,
+Autoclass, holds, retention, a configured encryption key or an unknown cleanup
+policy prevent staging. The uploader never changes these settings.
+
+An eligible upload creates one temporary object at `.blob-beam-tmp/<uuid>/0`.
+The XML requests carry no generation condition. After the uploader checks the
+temporary object's marker, generation, length and CRC32C, a single compose pins
+that generation, applies the destination condition and requests source deletion.
+The uploader verifies the result and checks for leftover source data. It removes
+only the recorded generation with the matching marker. A confirmed receipt can
+include `cleanup_pending` if cleanup fails.
+
+When staging is unavailable, a guarded PUT can use the full configured limit
+within the memory budget. Otherwise a guarded resumable session checks the
+condition at finalization. If the budget cannot hold its 8 MiB window, the upload
+fails before sending data. Small files that exceed a reduced PUT limit but fit
+one replay window can also use this path.
+
+**Restart.** Run the same file upload with the same state directory. The journal
+binds the source file and range, metadata, digest, condition and layout. It stores
+a BLAKE3 fingerprint of the XML upload ID. Recovery requires permission to list
+multipart uploads and parts. It matches the fingerprint and resends any part
+without a matching saved checksum, size and ETag. A lost creation reply leaves an
+unclaimed upload. Inspect it with `uploads list` before explicit cleanup.
+An uncertain completion or compose checks the destination marker, generation,
+size and CRC32C. If the evidence is insufficient, the journal remains and the
+uploader reports `unknown` without repeating publication.
+
+An operator can set a bucket lifecycle rule with the
+`AbortIncompleteMultipartUpload` action to expire open XML uploads.
+It cannot remove a finalized staging object. Use `uploads abort --include-journaled`
+with the original state directory for that cleanup.
+
+**Streams.** A JSON resumable session uses ordered 8 MiB chunks and a possibly
+shorter final chunk. A stream
 holds a bounded window until another byte arrives or the producer finishes.
 The uploader keeps this window until GCS acknowledges it. A growing file
 supplies only flushed, committed bytes. A failed producer cancels its session.

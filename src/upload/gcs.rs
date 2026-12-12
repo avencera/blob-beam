@@ -1,6 +1,14 @@
 //! Cloud Storage publication, metadata and generation-specific receipts
 
+mod compose;
+mod journal;
+mod mpu;
+pub use mpu::{GcsUploadInfo, GcsUploadKind};
 mod stream;
+use super::PartPlan;
+use super::session::{SessionInit, SessionRun};
+use crate::gcs::GcsBucketTarget;
+use serde_json::json;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,7 +39,7 @@ use crate::transport::{
 };
 use crate::types::{Blake3Hex, RedactedUrl, parse_decimal};
 
-pub(super) use stream::{file, growing, writer};
+pub(super) use stream::{growing, writer};
 
 const CHUNK: u64 = 8 << 20;
 const SINGLE: u64 = 16 << 20;
@@ -39,7 +47,7 @@ const SINGLE: u64 = 16 << 20;
 const GUARDED_RESUMABLE: bool = true;
 
 /// The destination condition on a Cloud Storage publication
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WritePrecondition {
     /// Replace any live object
     Unconditional,
@@ -59,7 +67,7 @@ impl WritePrecondition {
 }
 
 /// How to publish a Cloud Storage object
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GcsWritePolicy {
     /// Apply the condition when publishing
     Write(WritePrecondition),
@@ -73,7 +81,7 @@ pub struct ConditionalWriteUnavailable;
 impl fmt::Display for ConditionalWriteUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "conditional GCS writes require a closed file that fits one PUT and the memory budget",
+            "guarded GCS upload unavailable: use a STANDARD bucket with readable policy, staging permissions and soft delete disabled, or enough memory for a guarded PUT or an 8 MiB resumable chunk",
         )
     }
 }
@@ -228,6 +236,12 @@ pub(super) struct Plan {
     single: u64,
 }
 impl Plan {
+    fn bucket(&self) -> GcsBucketTarget {
+        GcsBucketTarget::new(
+            self.target.identity().bucket.clone(),
+            self.target.auth().clone(),
+        )
+    }
     fn new(uploader: &Uploader, target: &UploadTarget) -> Result<Self> {
         let UploadTarget::Gcs(target, policy) = target else {
             unreachable!("GCS planner")
@@ -259,7 +273,9 @@ impl Plan {
         }
     }
     fn allow_resumable(&self, uploader: &Uploader) -> Result<()> {
-        if !GUARDED_RESUMABLE && self.condition() != WritePrecondition::Unconditional {
+        if (!GUARDED_RESUMABLE || !uploader.pool_fits(CHUNK))
+            && self.condition() != WritePrecondition::Unconditional
+        {
             return Err(ConditionalWriteUnavailable.into());
         }
         ensure!(
@@ -300,8 +316,46 @@ pub(super) fn prepare(
     let plan = Plan::new(uploader, &job.target)?;
     let len = job.source.len();
     check_size(len)?;
+    let mut workers = 1;
+    // after a forced single-PUT cutoff, keep a file that fits one replay window on the stream path
     let (method, reads) = if len <= plan.single && uploader.pool_fits(len) {
         (UploadMethod::Single, PartReads::Buffered)
+    } else if len > CHUNK || !uploader.pool_fits(CHUNK) {
+        let cfg = uploader.config();
+        let layout = match terms.part_size {
+            Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs)?,
+            None if job.digest.is_report() || cfg.gcs_sidecars.is_some() => {
+                PartPlan::power_of_two(len, cfg.budget.part_size(), Provider::Gcs)?
+            }
+            None => PartPlan::new(len, cfg.budget.part_size(), Provider::Gcs)?,
+        };
+        let bytes = layout.part_size().min(len);
+        ensure!(
+            uploader.pool_fits(bytes),
+            "GCS multipart upload needs {bytes} bytes per buffer within 10,000 parts"
+        );
+        workers = usize::from(layout.count())
+            .min(
+                uploader
+                    .transport()
+                    .config()
+                    .connections
+                    .get()
+                    .saturating_mul(2),
+            )
+            .min(uploader.inner.pool.buffers_of(bytes) as usize)
+            .max(1);
+        let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
+            PartReads::Buffered
+        } else {
+            job.source.part_reads(cfg.read_mode, layout.part_size())
+        };
+        let method = if plan.condition() == WritePrecondition::Unconditional {
+            UploadMethod::Multipart { plan: layout }
+        } else {
+            UploadMethod::Composed { plan: layout }
+        };
+        (method, reads)
     } else {
         plan.allow_resumable(uploader)?;
         let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
@@ -316,8 +370,74 @@ pub(super) fn prepare(
         kind: PreparedKind::Gcs(plan),
         method,
         reads,
-        workers: 1,
+        workers,
     })
+}
+
+// the lane must also fit the guarded fallback if policy rules out staging
+pub(super) fn buffer_size(uploader: &Uploader, job: &PreparedUpload, layout: PartPlan) -> u64 {
+    if matches!(job.method, UploadMethod::Composed { .. }) {
+        let size = job.job.source.len();
+        let fallback = if size <= uploader.config().single_put_max.get() && uploader.pool_fits(size)
+        {
+            size
+        } else {
+            CHUNK
+        };
+        layout
+            .part_size()
+            .min(size)
+            .max(fallback)
+            .min(uploader.config().budget.memory())
+    } else {
+        layout.part_size().min(layout.len())
+    }
+}
+
+pub(super) async fn file(
+    mut init: SessionInit,
+    lane: Option<Arc<LargeLane>>,
+    signal: Arc<FailureSignal>,
+) -> Result<SessionRun> {
+    let PreparedKind::Gcs(plan) = &mut init.prepared.kind else {
+        unreachable!()
+    };
+    let source = &init.prepared.job.source;
+    let dir = &init.uploader.config().state_dir;
+    let name = journal::job_name(&plan.target, source);
+    let path = dir.path().join(format!("{name}.json"));
+    let existing = path.try_exists()?;
+    match init.prepared.method {
+        UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
+            let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
+                compose::eligible(&init.uploader, &plan.target).await
+            } else {
+                None
+            };
+            if matches!(init.prepared.method, UploadMethod::Multipart { .. })
+                || permit.is_some()
+                || existing
+            {
+                return mpu::file(init, lane, signal, layout, permit, &name).await;
+            }
+            let len = source.len();
+            init.prepared.reads = PartReads::Buffered;
+            init.prepared.method = if len <= init.uploader.config().single_put_max.get()
+                && init.uploader.pool_fits(len)
+            {
+                plan.single = len;
+                UploadMethod::Single
+            } else {
+                plan.allow_resumable(&init.uploader)?;
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            };
+        }
+        _ => ensure!(
+            !existing,
+            "unresolved GCS multipart journal, retry with the original upload settings"
+        ),
+    }
+    stream::file(init, lane, signal).await
 }
 
 pub(super) fn prepare_growing(uploader: &Uploader, job: GrowingJob) -> Result<PreparedGrowing> {
@@ -522,7 +642,13 @@ impl Publication {
                 uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
             }));
         }
-        let chunk = req.headers.contains_key("content-range");
+        let chunk = req.headers.contains_key("content-range")
+            || data
+                && req
+                    .url
+                    .expose()
+                    .query()
+                    .is_some_and(|q| q.starts_with("partNumber="));
         let active = if chunk {
             &inner.active_parts
         } else {
@@ -573,15 +699,22 @@ impl Publication {
         })
     }
 
-    async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<Option<UploadOutcome>> {
-        let url = self.endpoint.object(&self.plan.target)?;
-        let size = body.len() as u64;
-        let mut headers = HeaderMap::new();
-        headers.insert("x-goog-hash", format!("crc32c={crc}").parse()?);
-        headers.insert("x-goog-meta-blob-beam-write", self.marker.as_str().parse()?);
-        if let Some(n) = self.plan.condition().wire() {
-            headers.insert("x-goog-if-generation-match", n.into());
+    fn destination(&self) -> serde_json::Value {
+        let mut metadata = json!({});
+        for (name, value) in self.metadata.iter() {
+            metadata[name] = json!(value);
         }
+        metadata[WRITE_MARKER_NAME] = json!(self.marker.as_str());
+        let mut body = json!({"metadata":metadata});
+        for (name, value) in &self.metadata.1 {
+            body[name.names().1] = json!(value);
+        }
+        body
+    }
+
+    fn xml_headers(&self) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-goog-meta-blob-beam-write", self.marker.as_str().parse()?);
         for (key, value) in self.metadata.iter() {
             headers.insert(
                 HeaderName::from_bytes(format!("x-goog-meta-{key}").as_bytes())?,
@@ -590,6 +723,17 @@ impl Publication {
         }
         for (key, value) in &self.metadata.1 {
             headers.insert(key.names().0, value.parse()?);
+        }
+        Ok(headers)
+    }
+
+    async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<Option<UploadOutcome>> {
+        let url = self.endpoint.object(&self.plan.target)?;
+        let size = body.len() as u64;
+        let mut headers = self.xml_headers()?;
+        headers.insert("x-goog-hash", format!("crc32c={crc}").parse()?);
+        if let Some(n) = self.plan.condition().wire() {
+            headers.insert("x-goog-if-generation-match", n.into());
         }
         let response = loop {
             let mut req = WriteRequest::new(

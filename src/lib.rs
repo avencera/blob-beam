@@ -14,7 +14,8 @@
 //!
 //! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
 //! [`upload::UploadPlan`] to S3 or GCS through one global two-lane scheduler. Cloud Storage uses
-//! XML PUT or ordered JSON resumable writes with CRC32C and generation conditions.
+//! XML PUT, journaled XML multipart or ordered JSON resumable writes. A conditional
+//! multipart upload publishes one verified staging generation with guarded compose.
 //! S3 uses LPT-ordered multipart
 //! sessions sharing an oldest-open-first part queue alongside an independent small-PUT lane,
 //! CRC-64/NVME checked end to end, optional single-pass or hash-ahead BLAKE3 (including split

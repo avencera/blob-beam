@@ -20,7 +20,10 @@
 //! another.
 //!
 //! GCS jobs use [`UploadTarget::gcs`] and a [`GcsWritePolicy`]. They verify the generation,
-//! length and CRC32C. Resumable sessions recover offsets during a run and have no journal.
+//! length and CRC32C. XML multipart uploads resume by matching a journal fingerprint against
+//! the open uploads in the bucket. Only a conditional compose publishes a staged generation.
+//! Use [`Uploader::list_gcs_uploads`] and [`Uploader::abort_gcs_upload`] for cleanup.
+//! JSON resumable sessions recover offsets during a run and have no journal.
 //!
 //! # S3 resume
 //!
@@ -173,7 +176,8 @@ use crate::gcs::{GcsObjectTarget, Generation};
 pub use digest::{ContentDigest, RangeChecksum, UploadChecksum};
 pub use file::{FileIdentity, LocalRange, ReadMode, UploadSource};
 pub use gcs::{
-    ConditionalWriteUnavailable, GcsInfo, GcsReceipt, GcsWritePolicy, WritePrecondition,
+    ConditionalWriteUnavailable, GcsInfo, GcsReceipt, GcsUploadInfo, GcsUploadKind, GcsWritePolicy,
+    WritePrecondition,
 };
 pub use growing::{GrowingFile, GrowingJob, GrowingLen, PreparedGrowing};
 pub use journal::{JournaledUpload, StateDir, endpoint_label};
@@ -373,6 +377,12 @@ pub enum UploadMethod {
         /// Maximum payload of a chunk
         chunk_size: u64,
     },
+    /// XML multipart upload to a temporary object followed by guarded GCS compose
+    Composed {
+        /// The XML parts of the single source
+        #[serde(flatten)]
+        plan: PartPlan,
+    },
     /// A multipart upload
     Multipart {
         /// The parts
@@ -496,6 +506,8 @@ impl UploadOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupRef {
+    /// A GCS journal with outstanding resource cleanup
+    GcsJournal(String),
     /// A generation-specific receipt that could not be saved
     Sidecar(String),
 }
@@ -937,7 +949,7 @@ impl Uploader {
             (UploadMethod::Multipart { plan }, plan.part_size())
         };
         let parts = match method {
-            UploadMethod::Resumable { .. } => unreachable!(),
+            UploadMethod::Resumable { .. } | UploadMethod::Composed { .. } => unreachable!(),
             UploadMethod::Single => 1,
             UploadMethod::Multipart { plan } => usize::from(plan.count()),
         };

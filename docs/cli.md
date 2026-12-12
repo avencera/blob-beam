@@ -236,7 +236,29 @@ to stderr every 10 s (`-q` silences them); `--json` prints the `BulkUploadReport
 those `--skip-existing checksum` found already stored. Splitting
 huge files into multiple range objects is a library `UploadPlan` feature, not a CLI flag.
 
-### Open uploads: `uploads`
+### Open uploads with `uploads`
+
+`uploads ls` is an alias for `uploads list`. Use the same `--state-dir` as the writer.
+
+```sh
+blob-beam uploads ls gs://my-bucket/data/ --json
+blob-beam uploads abort gs://my-bucket/data/ --older-than 24h
+blob-beam uploads abort gs://my-bucket/ --key data/x.parquet --include-journaled
+```
+
+GCS lists XML uploads and local cleanup work under the destination key.
+`remote_xml` has a matching fingerprint. `local_staged` includes temporary
+objects that need cleanup. `unclaimed` has no matching local fingerprint.
+`initiating` means the journal has no creation reply. `local_direct` has
+no matching open upload in this listing. `unknown` needs reconciliation.
+GCS rejects `--show-ids`. The output contains a fingerprint or journal name.
+
+A bucket root requires an exact `--key` for abort. Narrow the prefix and age
+to avoid stopping other users' open XML uploads. By default, abort keeps
+journaled work. Even with `--include-journaled`, a locked writer or uncertain
+destination commit is protected. See [recovery](uploads.md#google-cloud-storage).
+
+#### S3 multipart administration
 
 ```sh
 # open multipart uploads under a prefix; IDs are shown only with --show-ids

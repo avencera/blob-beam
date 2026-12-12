@@ -491,19 +491,24 @@ impl Journal {
     /// at once when another invocation holds it
     pub(crate) fn open(dir: &StateDir, prepared: &PreparedUpload) -> Result<Self> {
         let job = &prepared.job;
-        create_durably(dir.path())
-            .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
         let name = journal_name(&prepared.kind.s3().target, job);
-        let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
-        let lock_path = dir.path().join(format!("{name}{LOCK_SUFFIX}"));
-        let lock = open_locked(
-            &lock_path,
+        Self::named(
+            dir,
+            &name,
             &format!(
                 "upload of {} to {}",
                 job.source.path().display(),
                 job.target
             ),
-        )?;
+        )
+    }
+
+    pub(super) fn named(dir: &StateDir, name: &str, label: &str) -> Result<Self> {
+        create_durably(dir.path())
+            .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
+        let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
+        let lock_path = dir.path().join(format!("{name}{LOCK_SUFFIX}"));
+        let lock = open_locked(&lock_path, label)?;
         Ok(Self {
             path,
             lock_path,
@@ -523,7 +528,7 @@ impl Journal {
     /// Writes `record` durably (temp file, fsync, rename, directory fsync) on the blocking
     /// pool; the write holds the lock until it finishes, so a run started after this one was
     /// dropped never has its journal replaced by an old snapshot
-    pub(crate) async fn save(&self, record: &Record) -> Result<()> {
+    pub(crate) async fn save(&self, record: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(record)?;
         let path = self.path.clone();
         let lock = self.lock.clone();
@@ -565,7 +570,7 @@ fn create_durably(dir: &Path) -> io::Result<()> {
 }
 
 /// The digest a journal records a source path as
-fn source_digest(path: &Path) -> Blake3Hex {
+pub(super) fn source_digest(path: &Path) -> Blake3Hex {
     let mut hasher = blake3::Hasher::new_derive_key(SOURCE_CONTEXT);
     hasher.update(path.as_os_str().as_encoded_bytes());
     Blake3Hex::from_bytes(*hasher.finalize().as_bytes())

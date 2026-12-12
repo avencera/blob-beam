@@ -1,0 +1,727 @@
+//! XML multipart, guarded compose and durable recovery
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use blob_beam::Transport;
+use blob_beam::checksum::Crc32c;
+use blob_beam::gcs::GcsBucketTarget;
+use blob_beam::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider};
+use blob_beam::source::BearerToken;
+use blob_beam::upload::{
+    self, Confirmation, ContentDigest, ContentHeader, GcsUploadKind, GcsWritePolicy,
+    ObjectMetadata, PreparedUpload, ReadMode, StateDir, UploadJob, UploadMethod, UploadOutcome,
+    UploadSource, UploadTarget, Uploader, WritePrecondition,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use crate::support::transport_config;
+use crate::upload::{PART, config_in};
+
+const SIZE: u64 = 2 * PART + 17;
+const KEY: &str = "data/key";
+
+struct Request {
+    socket: TcpStream,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+impl Request {
+    async fn reply(mut self, status: u16, headers: &str, body: &str) {
+        self.socket.write_all(format!("HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    }
+    async fn ok(self, body: &str) {
+        self.reply(200, "", body).await;
+    }
+}
+
+struct Server(TcpListener);
+impl Server {
+    async fn new() -> Self {
+        Self(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+    fn addr(&self) -> SocketAddr {
+        self.0.local_addr().unwrap()
+    }
+    async fn request(&self, method: &str) -> Request {
+        timeout(Duration::from_secs(20), async {
+            let mut reader = BufReader::new(self.0.accept().await.unwrap().0);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut words = line.split_whitespace();
+            assert_eq!(words.next(), Some(method));
+            let path = words.next().unwrap().to_owned();
+            let mut headers = HashMap::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                headers.insert(name.to_lowercase(), value.trim().to_owned());
+            }
+            assert!(headers["authorization"].starts_with("Bearer "));
+            if method != "PUT" || path.contains('?') {
+                for h in ["x-goog-if-generation-match", "if-match", "if-none-match"] {
+                    assert!(!headers.contains_key(h));
+                }
+            }
+            let mut body = vec![
+                0;
+                headers
+                    .get("content-length")
+                    .map_or(0, |s| s.parse().unwrap())
+            ];
+            reader.read_exact(&mut body).await.unwrap();
+            Request {
+                socket: reader.into_inner(),
+                path,
+                headers,
+                body,
+            }
+        })
+        .await
+        .expect("missing GCS request")
+    }
+    async fn policy(&self) {
+        let get = self.request("GET").await;
+        assert_eq!(get.path, "/storage/v1/b/bucket");
+        get.ok(r#"{"name":"bucket","storageClass":"STANDARD","softDeletePolicy":{"retentionDurationSeconds":"0"}}"#).await;
+        let iam = self.request("GET").await;
+        assert!(
+            iam.path
+                .starts_with("/storage/v1/b/bucket/iam/testPermissions?")
+        );
+        iam.ok(r#"{"permissions":["storage.objects.get","storage.objects.create","storage.objects.delete"]}"#).await;
+    }
+    async fn create(&self, id: &str, stage: bool) -> String {
+        let req = self.request("POST").await;
+        let marker = req.headers["x-goog-meta-blob-beam-write"].clone();
+        let key = if stage {
+            assert_eq!(req.headers["x-goog-storage-class"], "STANDARD");
+            format!(".blob-beam-tmp/{marker}/0")
+        } else {
+            KEY.to_owned()
+        };
+        assert_eq!(req.path, format!("/bucket/{key}?uploads"));
+        assert_eq!(req.headers["x-goog-meta-label"], "abc");
+        req.ok(&format!("<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>")).await;
+        marker
+    }
+    async fn part(&self, n: u16) -> Crc32c {
+        let req = self.request("PUT").await;
+        assert!(req.path.contains(&format!("?partNumber={n}&uploadId=")));
+        let crc = Crc32c::of(&req.body);
+        assert_eq!(req.headers["x-goog-hash"], format!("crc32c={crc}"));
+        req.reply(
+            200,
+            &format!("ETag: \"a&amp{n}\"\r\nx-goog-hash: crc32c={crc}\r\n"),
+            "",
+        )
+        .await;
+        crc
+    }
+    async fn parts(&self) -> Request {
+        for n in 1..=3 {
+            self.part(n).await;
+        }
+        let req = self.request("POST").await;
+        assert!(req.path.contains("?uploadId="));
+        let xml = std::str::from_utf8(&req.body).unwrap();
+        assert!(xml.contains("&quot;a&amp;amp1&quot;"));
+        assert!(xml.find("<PartNumber>1").unwrap() < xml.find("<PartNumber>3").unwrap());
+        req
+    }
+    async fn metadata(&self, key: &str, marker: &str, g: u64) {
+        let req = self.request("GET").await;
+        assert!(req.path.contains(&key.replace('/', "%2F")));
+        req.ok(&object(key, marker, g, SIZE, Crc32c::of(&vec![0; SIZE as usize])).to_string())
+            .await;
+    }
+    async fn listing(&self, id: &str) {
+        let req = self.request("GET").await;
+        assert!(req.path.starts_with("/bucket?uploads&prefix="));
+        req.ok(&listing(id, false)).await;
+    }
+}
+
+fn object(key: &str, marker: &str, g: u64, size: u64, crc: Crc32c) -> Value {
+    json!({"name":key,"bucket":"bucket","generation":g.to_string(),"size":size.to_string(),"crc32c":crc,"metadata":{"blob-beam-write":marker}})
+}
+fn listing(id: &str, more: bool) -> String {
+    let marker = if more {
+        format!("<NextKeyMarker>{KEY}</NextKeyMarker><NextUploadIdMarker>{id}</NextUploadIdMarker>")
+    } else {
+        String::new()
+    };
+    format!(
+        "<ListMultipartUploadsResult><IsTruncated>{more}</IsTruncated>{marker}<Upload><Key>{KEY}</Key><UploadId>{id}</UploadId><Initiated>2026-01-01T00:00:00.000Z</Initiated></Upload></ListMultipartUploadsResult>"
+    )
+}
+
+fn setup(
+    addr: SocketAddr,
+    dir: &Path,
+    len: u64,
+    condition: WritePrecondition,
+) -> (Uploader, GcsBucketTarget, PreparedUpload) {
+    let provider = GcsTokenProvider::static_token(BearerToken::parse("test-provider").unwrap());
+    let mut config = transport_config();
+    config.connections = 1.try_into().unwrap();
+    let transport = Transport::with_gcs_write_emulator(config, addr, &provider).unwrap();
+    let bucket = GcsBucketTarget::new(
+        "bucket".parse().unwrap(),
+        GcsAuth::Bearer(BearerAuth::Provider(provider)),
+    );
+    let path = dir.join("source");
+    if !path.exists() {
+        fs::File::create(&path).unwrap().set_len(len).unwrap();
+    }
+    let mut cfg = config_in(StateDir::new(dir.join("state")).unwrap(), PART, 1);
+    cfg.read_mode = ReadMode::Buffered;
+    cfg.retry.max_retries = 0;
+    cfg.checkpoint_interval = Duration::from_secs(1);
+    let uploader = Uploader::with_transport(transport, cfg, upload::silent());
+    let mut metadata = ObjectMetadata::new();
+    metadata.insert("label", "abc").unwrap();
+    metadata
+        .set_content_header(ContentHeader::Type, "text/plain")
+        .unwrap();
+    let job = uploader
+        .prepare(UploadJob {
+            source: UploadSource::open(path).unwrap(),
+            target: UploadTarget::gcs(
+                bucket.object(KEY.parse().unwrap()),
+                GcsWritePolicy::Write(condition),
+            ),
+            metadata,
+            digest: ContentDigest::None,
+        })
+        .unwrap();
+    (uploader, bucket, job)
+}
+
+fn check_state(dir: &Path, secret: &str) -> usize {
+    let mut files = 0;
+    for entry in fs::read_dir(dir.join("state")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(path).unwrap();
+        assert!(!text.contains(secret) && !text.contains("test-provider"));
+        files += usize::from(!text.is_empty());
+    }
+    files
+}
+
+#[tokio::test]
+async fn lost_creation_is_unclaimed_and_locked_writers_survive_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, _, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let (admin, b, _) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        let req = server.request("POST").await;
+        let (rows, ()) = tokio::join!(admin.list_gcs_uploads(&b, "data/", 2), server.listing(&id));
+        let rows = rows.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(
+                admin
+                    .abort_gcs_upload(&b, &row, true)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("locked")
+            );
+        }
+        drop(req);
+    };
+    let (result, ()) = tokio::join!(u.upload(&j), serve);
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("unclaimed") && !err.contains(&id));
+    assert_eq!(check_state(dir.path(), &id), 1);
+    assert!(
+        u.upload(&j)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unclaimed")
+    );
+}
+
+#[tokio::test]
+async fn lost_complete_needs_the_attempt_marker_and_never_republishes() {
+    for found in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new().await;
+        let (u, _, j) = setup(
+            server.addr(),
+            dir.path(),
+            SIZE,
+            WritePrecondition::Unconditional,
+        );
+        let id = rand::random::<u128>().to_string();
+        let serve = async {
+            let marker = server.create(&id, false).await;
+            drop(server.parts().await);
+            server
+                .metadata(KEY, if found { &marker } else { "other" }, 17)
+                .await;
+            marker
+        };
+        let (report, marker) = tokio::join!(u.upload(&j), serve);
+        let report = report.unwrap();
+        if found {
+            assert!(matches!(
+                report.outcome,
+                UploadOutcome::GcsUploaded {
+                    confirmed_by: Confirmation::Head,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(report.outcome, UploadOutcome::Unknown { .. }));
+            assert_eq!(check_state(dir.path(), &id), 1);
+            let (retry, ()) = tokio::join!(u.upload(&j), server.metadata(KEY, &marker, 19));
+            assert!(
+                matches!(retry.unwrap().outcome,UploadOutcome::GcsUploaded{receipt,..} if receipt.generation().get()==19)
+            );
+        }
+        assert_eq!(check_state(dir.path(), &id), 0);
+    }
+}
+
+#[tokio::test]
+async fn guarded_compose_pins_one_source_and_cleans_only_that_generation() {
+    for case in ["lost", "unknown", "conflict", "replaced", "pending"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new().await;
+        let (u, b, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+        let id = rand::random::<u128>().to_string();
+        let serve = async {
+            server.policy().await;
+            let marker = server.create(&id, true).await;
+            let stage = format!(".blob-beam-tmp/{marker}/0");
+            server
+                .parts()
+                .await
+                .ok("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>")
+                .await;
+            server.metadata(&stage, &marker, 7).await;
+            let compose = server.request("POST").await;
+            assert_eq!(
+                compose.path,
+                "/storage/v1/b/bucket/o/data%2Fkey/compose?ifGenerationMatch=0"
+            );
+            let body: Value = serde_json::from_slice(&compose.body).unwrap();
+            assert_eq!(
+                body["sourceObjects"],
+                json!([{"name":stage,"generation":"7","objectPreconditions":{"ifGenerationMatch":"7"}}])
+            );
+            assert_eq!(body["deleteSourceObjects"], true);
+            assert_eq!(body["destination"]["metadata"]["blob-beam-write"], marker);
+            assert_eq!(body["destination"]["metadata"]["label"], "abc");
+            assert_eq!(body["destination"]["contentType"], "text/plain");
+            if matches!(case, "lost" | "unknown") {
+                drop(compose);
+                server
+                    .metadata(KEY, if case == "lost" { &marker } else { "winner" }, 9)
+                    .await;
+                if case == "lost" {
+                    server.request("GET").await.reply(404, "", "").await;
+                }
+            } else {
+                compose.reply(412, "", "").await;
+                server
+                    .metadata(&stage, &marker, if case == "replaced" { 8 } else { 7 })
+                    .await;
+                if case == "replaced" {
+                    server.request("GET").await.reply(404, "", "").await;
+                } else {
+                    server.metadata(&stage, &marker, 7).await;
+                    let del = server.request("DELETE").await;
+                    assert!(
+                        del.path.contains(".blob-beam-tmp%2F")
+                            && del.path.ends_with("?generation=7&ifGenerationMatch=7")
+                    );
+                    del.reply(if case == "pending" { 403 } else { 204 }, "", "")
+                        .await;
+                }
+            }
+            (stage, marker)
+        };
+        let (result, (stage, marker)) = tokio::join!(u.upload(&j), serve);
+        if case == "replaced" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("source generation")
+            );
+            continue;
+        }
+        let report = result.unwrap();
+        assert!(matches!(report.method, UploadMethod::Composed { .. }));
+        match case {
+            "lost" => assert!(matches!(
+                report.outcome,
+                UploadOutcome::GcsUploaded {
+                    confirmed_by: Confirmation::Head,
+                    ..
+                }
+            )),
+            "unknown" => assert!(matches!(report.outcome, UploadOutcome::Unknown { .. })),
+            _ => assert_eq!(report.outcome, UploadOutcome::Conflict),
+        }
+        assert_eq!(report.cleanup_pending.is_some(), case == "pending");
+        if matches!(case, "pending" | "unknown") {
+            let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 2), server.listing(&id));
+            let rows = rows.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(!serde_json::to_string(&rows).unwrap().contains(&id));
+            let local = rows.iter().find(|r| r.journaled).unwrap();
+            assert_eq!(local.key, KEY);
+            assert!(!u.abort_gcs_upload(&b, local, false).await.unwrap());
+            if case == "unknown" {
+                assert!(!u.abort_gcs_upload(&b, local, true).await.unwrap());
+            } else {
+                let (ok, ()) = tokio::join!(u.abort_gcs_upload(&b, local, true), async {
+                    server.metadata(&stage, &marker, 7).await;
+                    server.request("DELETE").await.reply(204, "", "").await;
+                });
+                assert!(ok.unwrap());
+                assert_eq!(check_state(dir.path(), &id), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
+    const LEN: u64 = PART * 1000 + 1;
+    if let Ok(addr) = std::env::var("BB_TEST_MPU_CHILD_ADDR") {
+        let dir = std::env::var_os("BB_TEST_MPU_CHILD_DIR").unwrap();
+        let (u, _, job) = setup(
+            addr.parse().unwrap(),
+            Path::new(&dir),
+            LEN,
+            WritePrecondition::Unconditional,
+        );
+        let result = u.upload(&job).await;
+        panic!("expected termination before the second response, got {result:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "gcs_mpu::restart_reconciles_1001_parts_without_saving_the_upload_id",
+            "--nocapture",
+        ])
+        .env("BB_TEST_MPU_CHILD_ADDR", server.addr().to_string())
+        .env("BB_TEST_MPU_CHILD_DIR", dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = rand::random::<u128>().to_string();
+    let marker = server.create(&id, false).await;
+    let first = server.part(1).await;
+    let interrupted = server.request("PUT").await;
+    child.kill().unwrap();
+    let logs = child.wait_with_output().unwrap();
+    assert!(!logs.status.success());
+    assert!(!String::from_utf8_lossy(&logs.stdout).contains(&id));
+    assert!(!String::from_utf8_lossy(&logs.stderr).contains(&id));
+    drop(interrupted);
+    assert_eq!(check_state(dir.path(), &id), 1);
+    let (u, b, j) = setup(
+        server.addr(),
+        dir.path(),
+        LEN,
+        WritePrecondition::Unconditional,
+    );
+    let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 2), server.listing(&id));
+    let rows = rows.unwrap();
+    assert_eq!(rows[0].kind, GcsUploadKind::RemoteXml);
+    assert!(!format!("{rows:?}").contains(&id));
+    let serve = async {
+        let other = rand::random::<u128>().to_string();
+        server.request("GET").await.ok(&listing(&other, true)).await;
+        let req = server.request("GET").await;
+        assert!(
+            req.path
+                .ends_with(&format!("&key-marker=data%2Fkey&upload-id-marker={other}"))
+        );
+        req.ok(&listing(&id, false)).await;
+        for page in 0..2 {
+            let req = server.request("GET").await;
+            assert!(req.path.contains(&format!("?uploadId={id}")));
+            let mut body = format!("<ListPartsResult><UploadId>{id}</UploadId>");
+            if page == 0 {
+                body.push_str("<IsTruncated>true</IsTruncated><NextPartNumberMarker>1000</NextPartNumberMarker>");
+                for n in 1..=1000 {
+                    body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>&quot;a&amp;amp{n}&quot;</ETag><Size>{PART}</Size></Part>"));
+                }
+            } else {
+                assert!(req.path.ends_with("&part-number-marker=1000"));
+                body.push_str("<IsTruncated>false</IsTruncated><Part><PartNumber>1001</PartNumber><ETag>x</ETag><Size>1</Size></Part>");
+            }
+            body.push_str("</ListPartsResult>");
+            req.ok(&body).await;
+        }
+        let mut crc = first;
+        for n in 2..=1001 {
+            let next = server.part(n).await;
+            crc = crc.combine(next, if n == 1001 { 1 } else { PART });
+        }
+        let req = server.request("POST").await;
+        let xml = std::str::from_utf8(&req.body).unwrap();
+        assert_eq!(xml.matches("<Part>").count(), 1001);
+        assert!(xml.contains("<PartNumber>1001</PartNumber>"));
+        req.ok(
+            "<CompleteMultipartUploadResult><ETag>opaque</ETag></CompleteMultipartUploadResult>",
+        )
+        .await;
+        server
+            .request("GET")
+            .await
+            .ok(&object(KEY, &marker, 37, LEN, crc).to_string())
+            .await;
+    };
+    let (result, ()) = tokio::join!(u.upload(&j), serve);
+    let report = result.unwrap();
+    assert_eq!(report.parts_resumed, 1);
+    assert_eq!(report.sent_bytes, LEN - PART);
+    assert_eq!(report.confirmed_bytes, LEN);
+    assert_eq!(check_state(dir.path(), &id), 0);
+}
+
+/// Uses an operator-provisioned, empty, temporary bucket with soft delete disabled
+#[tokio::test]
+#[ignore = "requires a temporary GCS bucket and Google access token"]
+async fn live_xml_compose_and_abort() {
+    let bucket = std::env::var("BB_GCS_MPU_BUCKET").unwrap();
+    let suffix = bucket
+        .strip_prefix("bbgcs-pr4-")
+        .unwrap()
+        .strip_suffix("-data")
+        .unwrap();
+    assert!(suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    let token = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN").unwrap();
+    let http = reqwest::Client::new();
+    let root = format!("https://storage.googleapis.com/storage/v1/b/{bucket}/o");
+    let get = |path: String| http.get(format!("{root}{path}")).bearer_auth(&token);
+    let target = GcsBucketTarget::new(
+        bucket.parse().unwrap(),
+        GcsAuth::static_token(BearerToken::parse(&token).unwrap()),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(
+        StateDir::new(dir.path().join("state")).unwrap(),
+        PART * 4,
+        1,
+    );
+    let u = Uploader::new(config, upload::silent()).unwrap();
+    let job = |key: &str, tag: u8, c| {
+        let path = dir.path().join(format!("source-{tag}"));
+        fs::write(&path, vec![tag; SIZE as usize]).unwrap();
+        u.prepare(UploadJob {
+            source: UploadSource::open(path).unwrap(),
+            target: UploadTarget::gcs(
+                target.object(key.parse().unwrap()),
+                GcsWritePolicy::Write(c),
+            ),
+            metadata: ObjectMetadata::new(),
+            digest: ContentDigest::None,
+        })
+        .unwrap()
+    };
+    let direct = u
+        .upload(&job("direct", 1, WritePrecondition::Unconditional))
+        .await
+        .unwrap();
+    assert!(matches!(direct.method,UploadMethod::Multipart{plan} if plan.count()==3));
+    let UploadOutcome::GcsUploaded { receipt, .. } = direct.outcome else {
+        panic!("direct upload failed")
+    };
+    let crc = Crc32c::of(&vec![1; SIZE as usize]);
+    assert_eq!(receipt.crc32c(), crc);
+    let info: Value = serde_json::from_slice(
+        &get("/direct".into())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(info.get("md5Hash").is_none());
+    assert_eq!(info["crc32c"], crc.to_string());
+    println!("Direct XML, three parts, CRC32C {crc}, no MD5");
+    let a = job("race", 2, WritePrecondition::IfAbsent);
+    let b = job("race", 3, WritePrecondition::IfAbsent);
+    let (a, b) = tokio::join!(u.upload(&a), u.upload(&b));
+    let reports = [a.unwrap(), b.unwrap()];
+    assert!(
+        reports
+            .iter()
+            .all(|r| matches!(r.method, UploadMethod::Composed { .. })
+                && r.cleanup_pending.is_none()),
+        "expected compose, methods {:?} {:?}",
+        reports[0].method,
+        reports[1].method
+    );
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|r| matches!(r.outcome, UploadOutcome::Conflict))
+            .count(),
+        1
+    );
+    let winner = reports
+        .iter()
+        .find_map(|r| match r.outcome {
+            UploadOutcome::GcsUploaded { receipt, .. } => Some(receipt),
+            _ => None,
+        })
+        .unwrap();
+    println!(
+        "Concurrent compose, one winner at generation {}, one conflict",
+        winner.generation()
+    );
+    let wrong = job(
+        "race",
+        4,
+        WritePrecondition::IfGenerationMatch("1".parse().unwrap()),
+    );
+    let report = u.upload(&wrong).await.unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Conflict);
+    assert!(report.cleanup_pending.is_none());
+    let info: Value = serde_json::from_slice(
+        &get("/race".into())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["generation"], winner.generation().to_string());
+    assert_eq!(info["crc32c"], winner.crc32c().to_string());
+    assert!(
+        u.list_objects(&target, ".blob-beam-tmp/", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    println!("Wrong generation conflict, winner unchanged, zero temporary objects");
+    let start = http
+        .post(format!(
+            "https://storage.googleapis.com/{bucket}/open?uploads"
+        ))
+        .bearer_auth(&token)
+        .header("Content-Length", "0")
+        .send()
+        .await
+        .unwrap();
+    assert!(start.status().is_success());
+    let listed = u.list_gcs_uploads(&target, "open", 2).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, GcsUploadKind::Unclaimed);
+    assert!(
+        u.abort_gcs_upload(&target, &listed[0], false)
+            .await
+            .unwrap()
+    );
+    assert!(u.list_gcs_uploads(&target, "", 2).await.unwrap().is_empty());
+    println!("One unclaimed upload listed and aborted, zero XML uploads remain");
+}
+
+#[tokio::test]
+async fn denied_bucket_policy_is_cached_and_falls_back_to_a_guarded_put() {
+    let server = Server::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _, job) = setup(
+        server.addr(),
+        dir.path(),
+        17 << 20,
+        WritePrecondition::IfAbsent,
+    );
+    let u = Uploader::with_transport(
+        base.transport().clone(),
+        config_in(base.config().state_dir.clone(), 20 << 20, 18 << 20),
+        upload::silent(),
+    );
+    let j = u.prepare(job.job().clone()).unwrap();
+    let serve = async {
+        server.request("GET").await.reply(403, "", "").await;
+        for _ in 0..2 {
+            let put = server.request("PUT").await;
+            assert_eq!(put.headers["x-goog-if-generation-match"], "0");
+            assert_eq!(put.body.len(), 17 << 20);
+            put.reply(412, "", "").await;
+        }
+    };
+    let ((), ()) = tokio::join!(
+        async {
+            for _ in 0..2 {
+                let report = u.upload(&j).await.unwrap();
+                assert_eq!(report.outcome, UploadOutcome::Conflict);
+                assert_eq!(report.method, UploadMethod::Single);
+            }
+        },
+        serve
+    );
+}
+
+#[tokio::test]
+async fn success_status_with_xml_error_aborts_only_the_owned_upload() {
+    let server = Server::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (u, _, job) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        server.create(&id, false).await;
+        server
+            .parts()
+            .await
+            .ok(&format!(
+                "<Error><Code>InvalidPart</Code><Message>{id}</Message></Error>"
+            ))
+            .await;
+        let req = server.request("DELETE").await;
+        assert!(req.path.ends_with(&format!("?uploadId={id}")));
+        req.reply(204, "", "").await;
+    };
+    let (result, ()) = tokio::join!(u.upload(&job), serve);
+    let message = format!("{:#}", result.unwrap_err());
+    assert!(message.contains("complete rejected") && !message.contains(&id));
+    assert_eq!(check_state(dir.path(), &id), 0);
+}
