@@ -460,7 +460,16 @@ impl Run<'_> {
         self.r.persist(&self.lock, Phase::Settling(commit)).await?;
         let outcome = match reply {
             Some(outcome) => outcome,
-            None => self.p.settle(len, crc).await?,
+            // a readback mismatch cannot establish what the missing publish reply contained
+            None => self
+                .p
+                .settle(len, crc)
+                .await
+                .unwrap_or_else(|_| UploadOutcome::Unknown {
+                    reason:
+                        "destination size or CRC32C differs after an unconfirmed GCS publication"
+                            .into(),
+                }),
         };
         let result = match outcome {
             UploadOutcome::GcsUploaded { receipt, .. } => Decision::Confirmed(receipt.generation()),
@@ -482,7 +491,11 @@ impl Run<'_> {
             .permit
             .as_ref()
             .ok_or_else(|| eyre!("GCS staging no longer allowed, guarded upload retained"))?;
-        self.file.source().check_unchanged()?;
+        if let Err(error) = self.file.source().check_unchanged() {
+            self.cleanup(Owned::Stage(g), Decision::Failed, None)
+                .await?;
+            return Err(error);
+        }
         ensure!(!self.p.is_stopped(), "GCS upload stopped");
         self.r.persist(&self.lock, Phase::Publishing(g)).await?;
         let outcome = match compose::publish(&self.p, permit, &self.target, g, &self.r).await? {

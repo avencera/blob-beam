@@ -725,3 +725,128 @@ async fn success_status_with_xml_error_aborts_only_the_owned_upload() {
     assert!(message.contains("complete rejected") && !message.contains(&id));
     assert_eq!(check_state(dir.path(), &id), 0);
 }
+#[tokio::test]
+async fn unavailable_staging_uses_only_verified_guarded_methods() {
+    for reason in ["denied", "soft delete", "no delete permission"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new().await;
+        let (small, _, job) = setup(
+            server.addr(),
+            dir.path(),
+            SIZE,
+            WritePrecondition::IfGenerationMatch("17".parse().unwrap()),
+        );
+        let policy = async {
+            let get = server.request("GET").await;
+            assert_eq!(get.path, "/storage/v1/b/bucket");
+            match reason {
+                "denied" => get.reply(403, "", "").await,
+                "soft delete" => get.ok(r#"{"name":"bucket","storageClass":"STANDARD","softDeletePolicy":{"retentionDurationSeconds":"604800"}}"#).await,
+                _ => {
+                    get.ok(r#"{"name":"bucket","storageClass":"STANDARD","softDeletePolicy":{"retentionDurationSeconds":"0"}}"#).await;
+                    server.request("GET").await.ok(r#"{"permissions":["storage.objects.create","storage.objects.get"]}"#).await;
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(small.upload(&job), policy);
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<upload::ConditionalWriteUnavailable>()
+                .is_some(),
+            "{error}"
+        );
+        assert!(!dir.path().join("state").exists());
+        let larger = Uploader::with_transport(
+            small.transport().clone(),
+            config_in(small.config().state_dir.clone(), 8 << 20, 1),
+            upload::silent(),
+        );
+        let j = larger.prepare(job.job().clone()).unwrap();
+        let serve = async {
+            let post = server.request("POST").await;
+            assert!(
+                post.path
+                    .starts_with("/upload/storage/v1/b/bucket/o?uploadType=resumable")
+            );
+            assert!(post.path.ends_with("&ifGenerationMatch=17"));
+            post.reply(412, "", "").await;
+        };
+        let (result, ()) = tokio::join!(larger.upload(&j), serve);
+        let report = result.unwrap();
+        assert!(matches!(report.method, UploadMethod::Resumable { .. }));
+        assert_eq!(report.outcome, UploadOutcome::Conflict);
+        assert_eq!(report.sent_bytes, 0);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_completion_with_wrong_checksum_keeps_an_unknown_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, b, j) = setup(
+        server.addr(),
+        dir.path(),
+        SIZE,
+        WritePrecondition::Unconditional,
+    );
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        let marker = server.create(&id, false).await;
+        drop(server.parts().await);
+        server
+            .request("GET")
+            .await
+            .ok(&object(KEY, &marker, 17, SIZE, Crc32c::of(b"other")).to_string())
+            .await;
+    };
+    let (result, ()) = tokio::join!(u.upload(&j), serve);
+    assert!(matches!(
+        result.unwrap().outcome,
+        UploadOutcome::Unknown { .. }
+    ));
+    let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 2), server.listing(&id));
+    let rows = rows.unwrap();
+    assert_eq!(rows[0].kind, GcsUploadKind::Unknown);
+    assert!(!u.abort_gcs_upload(&b, &rows[0], true).await.unwrap());
+    assert_eq!(check_state(dir.path(), &id), 1);
+}
+
+#[tokio::test]
+async fn source_change_after_stage_completion_releases_only_the_verified_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, _, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+    let id = rand::random::<u128>().to_string();
+    let serve = async {
+        server.policy().await;
+        let marker = server.create(&id, true).await;
+        let stage = format!(".blob-beam-tmp/{marker}/0");
+        let complete = server.parts().await;
+        fs::write(dir.path().join("source"), b"changed").unwrap();
+        complete
+            .reply(
+                200,
+                "x-goog-generation: 19\r\n",
+                "<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>",
+            )
+            .await;
+        server.metadata(&stage, &marker, 19).await;
+        server.metadata(&stage, &marker, 19).await;
+        let del = server.request("DELETE").await;
+        assert!(
+            del.path.contains(".blob-beam-tmp%2F")
+                && del.path.ends_with("?generation=19&ifGenerationMatch=19")
+        );
+        del.reply(204, "", "").await;
+    };
+    let (result, ()) = tokio::join!(
+        async {
+            let result = u.upload(&j).await;
+            assert_eq!(check_state(dir.path(), &id), 0);
+            result
+        },
+        serve
+    );
+    assert!(result.unwrap_err().to_string().contains("changed"));
+}

@@ -233,5 +233,9 @@ mod tests {
             assert!(!compatible("bucket", &p), "{key}");
         }
         assert!(!compatible("bucket", &Value::Null));
+        assert!(!compatible("bucket", &json!({"error":{"code":403}})));
+        let mut missing = policy.clone();
+        missing.as_object_mut().unwrap().remove("softDeletePolicy");
+        assert!(!compatible("bucket", &missing));
     }
 }
