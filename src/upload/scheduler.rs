@@ -641,7 +641,9 @@ pub(super) async fn run_single(
         return single_report(gcs::file(init, None, signal.clone()).await, &signal);
     }
     match prepared.method() {
-        UploadMethod::Resumable { .. } => unreachable!("GCS handled above"),
+        UploadMethod::Resumable { .. } | UploadMethod::Composed { .. } => {
+            unreachable!("GCS handled above")
+        }
         UploadMethod::Single => {
             let run = run_single_put(init, signal.clone()).await;
             single_report(run, &signal)
@@ -1051,6 +1053,12 @@ fn compute_lane_sizing(
                 min_large_part = min_large_part.min(part_size);
                 total_parts = total_parts.saturating_add(usize::from(plan.count()));
             }
+            UploadMethod::Composed { plan } => {
+                let part_size = gcs::buffer_size(uploader, job, plan);
+                max_large_units = max_large_units.max(BufferPool::units_for(part_size));
+                min_large_part = min_large_part.min(part_size);
+                total_parts = total_parts.saturating_add(usize::from(plan.count()));
+            }
         }
     }
 
@@ -1186,9 +1194,9 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob
         };
         match ready.prepared.method() {
             UploadMethod::Single => ready_small.push(ready),
-            UploadMethod::Multipart { .. } | UploadMethod::Resumable { .. } => {
-                ready_large.push(LargeJob::File(Box::new(ready)))
-            }
+            UploadMethod::Multipart { .. }
+            | UploadMethod::Composed { .. }
+            | UploadMethod::Resumable { .. } => ready_large.push(LargeJob::File(Box::new(ready))),
         }
     }
     for (offset, growing) in prepared.growing.iter().enumerate() {

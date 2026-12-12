@@ -16,6 +16,19 @@ just doc           # the docs.rs build, with rustdoc warnings as errors
 Run `cargo test --locked --test e2e gcs_write` for the loopback tests. They bind a
 test credential provider to the emulator. The ordinary read emulator stays unsigned.
 
+Run `cargo test --locked --test e2e gcs_mpu` for multipart recovery and compose.
+The restart test uses a sparse file and sends 1,001 parts over loopback.
+For the ignored live test, provision an empty regional STANDARD bucket named
+`bbgcs-pr4-<12 hex digits>-data` with uniform access, public access prevention
+and soft delete disabled. Set `BB_GCS_MPU_BUCKET` to its name and
+`GOOGLE_OAUTH_ACCESS_TOKEN` to a Google OAuth token. The test writes
+`direct`, `race`, `open` and temporary sources. Use an exit trap to abort
+remaining XML uploads and delete the objects and bucket.
+
+```sh
+cargo test --locked --test e2e gcs_mpu::live_xml_compose_and_abort -- --ignored --exact --nocapture
+```
+
 The ignored `live_resumable_finalization_barriers` test needs an authenticated
 gcloud CLI and a disposable bucket named `bbgcs-<12 hex digits>-data`.
 Set `CLOUDSDK_CORE_PROJECT` to the project ID, `BB_GCS_RACE_BUCKET` to the bucket

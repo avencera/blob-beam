@@ -3,15 +3,13 @@
 use bytes::Bytes;
 use eyre::{Result, bail, ensure, eyre};
 use http::StatusCode;
-use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
     CHUNK, Confirmation, Crc32c, GcsWritePolicy, ObjectReply, Origin, Plan, PreparedKind,
-    Publication, RedactedUrl, UploadMethod, UploadOutcome, UploadWriter, Uploader,
-    WRITE_MARKER_NAME, WriteBody, WriteMethod, WriteRequest, WriterJob, encode_query_component,
-    parse_decimal, resource,
+    Publication, RedactedUrl, UploadMethod, UploadOutcome, UploadWriter, Uploader, WriteBody,
+    WriteMethod, WriteRequest, WriterJob, encode_query_component, parse_decimal, resource,
 };
 use crate::retry::{AttemptError, GaveUp, is_retryable_status, retry};
 use crate::types::Blake3Hex;
@@ -88,16 +86,7 @@ impl Publication {
             encode_query_component(id.object.as_str()),
             condition
         ))?;
-        let mut metadata = json!({});
-        for (name, value) in self.metadata.iter() {
-            metadata[name] = json!(value);
-        }
-        metadata[WRITE_MARKER_NAME] = json!(self.marker.as_str());
-        let mut body = json!({"metadata":metadata});
-        for (name, value) in &self.metadata.1 {
-            body[name.names().1] = json!(value);
-        }
-        let body = Bytes::from(serde_json::to_vec(&body)?);
+        let body = Bytes::from(serde_json::to_vec(&self.destination())?);
         let reply = loop {
             let mut request = WriteRequest::new(
                 WriteMethod::Post,
@@ -666,7 +655,12 @@ pub(in crate::upload) async fn growing(
     }
 }
 
-async fn read(publish: &Publication, file: &ActiveFile, offset: u64, len: u64) -> Result<Bytes> {
+pub(super) async fn read(
+    publish: &Publication,
+    file: &ActiveFile,
+    offset: u64,
+    len: u64,
+) -> Result<Bytes> {
     let cap = publish.lane.as_ref().and_then(|l| l.buffers.as_ref());
     let mut buffer = publish
         .uploader
@@ -680,6 +674,59 @@ async fn read(publish: &Publication, file: &ActiveFile, offset: u64, len: u64) -
         Ok(buffer.freeze())
     })
     .await?
+}
+
+// the checksum comparison must also produce any file-relative hashes a skipped range owes
+pub(super) async fn compare_multipart(
+    init: &SessionInit,
+    publish: &mut Publication,
+    file: &ActiveFile,
+    layout: super::PartPlan,
+    receipt: super::GcsReceipt,
+) -> Result<Option<SessionOutput>> {
+    let report =
+        init.prepared.job.digest.is_report() || publish.uploader.config().gcs_sidecars.is_some();
+    let whole = init
+        .whole_tree
+        .map(|tree| Whole::new(tree, file.source().offset()));
+    let mut hashes = Hashes::new(report, whole);
+    let crc = if let Some(prior) = init.hashed_ahead.filter(|_| init.whole_tree.is_none()) {
+        let RangeChecksum::Castagnoli(crc) = prior.crc else {
+            bail!("missing precomputed GCS CRC32C")
+        };
+        crc
+    } else {
+        for n in layout.numbers() {
+            ensure!(!publish.is_stopped(), "GCS comparison stopped");
+            let (offset, len) = layout.range(n);
+            let bytes = read(publish, file, offset, len).await?;
+            hashes = tokio::task::spawn_blocking(move || {
+                hashes.update(&bytes, n.get() == layout.count());
+                hashes
+            })
+            .await?;
+        }
+        hashes.crc
+    };
+    file.source().check_unchanged()?;
+    if crc != receipt.crc32c() {
+        return Ok(None);
+    }
+    let digest = init
+        .hashed_ahead
+        .map(|d| d.blake3)
+        .or_else(|| hashes.digest());
+    let report = publish.report(
+        UploadOutcome::GcsSkipped { receipt },
+        init.prepared.method,
+        layout.len(),
+        digest,
+        Origin::File(file),
+    )?;
+    Ok(Some(SessionOutput {
+        report,
+        file_hashes: hashes.whole.map(|w| w.hashes),
+    }))
 }
 
 pub(in crate::upload) async fn file(

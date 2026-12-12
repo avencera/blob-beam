@@ -34,7 +34,7 @@ use crate::s3proto::{ETag, S3Timestamp};
 use crate::sigv4::{CredentialOrigin, S3Signer, load_credentials};
 use crate::source::{Addressing, BearerToken, ObjectSource, S3Auth, S3Endpoint, SourceResolver};
 use crate::stage::{PullStage, StageDomain, StagePrefix, StageRun, pull_stage, run_resource};
-use crate::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
+use crate::sync::{PrefixUrl, SyncFilter, list_objects, plan_sync, read_keys_file};
 use crate::transport::{Transport, TransportConfig};
 use crate::types::{Blake3Hex, ByteSize, DurationArg, ExpectedDigest, Sha256Hex};
 use crate::upload::{
@@ -214,7 +214,7 @@ enum Command {
         #[command(flatten)]
         s3: S3Args,
     },
-    /// List or abort open multipart uploads under an s3://bucket/prefix/
+    /// List or abort multipart uploads under an s3:// or gs:// prefix
     Uploads {
         #[command(subcommand)]
         action: UploadsAction,
@@ -300,10 +300,11 @@ enum Command {
 #[derive(Subcommand)]
 enum UploadsAction {
     /// List open multipart uploads under PREFIX, marking those a local journal will resume
+    #[command(visible_alias = "ls")]
     List {
         #[command(flatten)]
         scope: UploadsScope,
-        /// Print upload IDs, which can add parts to, complete or abort an upload
+        /// Print S3 upload IDs, which can add parts to, complete or abort an upload
         #[arg(long)]
         show_ids: bool,
     },
@@ -326,8 +327,8 @@ enum UploadsAction {
 
 #[derive(Args)]
 struct UploadsScope {
-    /// An s3://bucket/prefix/ URL
-    prefix: S3PrefixUrl,
+    /// An s3://bucket/prefix/ or gs://bucket/prefix/ URL
+    prefix: PrefixUrl,
     #[command(flatten)]
     state: StateDirArg,
     #[command(flatten)]
@@ -702,15 +703,19 @@ impl S3Args {
         program: &str,
         quiet: bool,
     ) -> Result<GcsAuth> {
+        if shared.provider.is_some() || shared.signed_payload || shared.checksum.is_some() {
+            bail!("S3 endpoint, signing, provider and checksum options cannot be used with gs://")
+        }
+        self.gcs_admin_auth(program, quiet).await
+    }
+
+    async fn gcs_admin_auth(&self, program: &str, quiet: bool) -> Result<GcsAuth> {
         if self.endpoint_url.is_some()
             || self.region.is_some()
             || self.profile.is_some()
             || self.path_style
-            || shared.provider.is_some()
-            || shared.signed_payload
-            || shared.checksum.is_some()
         {
-            bail!("S3 endpoint, signing, provider and checksum options cannot be used with gs://")
+            bail!("S3 endpoint and signing options cannot be used with gs://")
         }
         let GcsAuth::Bearer(source) = self.gcs_auth(program, quiet)? else {
             bail!("GCS writes require credentials")
@@ -933,6 +938,25 @@ fn print_report(report: &DownloadReport) {
     println!("{line}");
 }
 
+fn cleanup_message(outcome: &UploadOutcome, pending: &crate::upload::CleanupRef) -> String {
+    let status = match outcome {
+        UploadOutcome::Conflict => "the write condition failed",
+        UploadOutcome::Unknown { .. } => "the write outcome is unknown",
+        _ => "confirmed",
+    };
+    match pending {
+        crate::upload::CleanupRef::GcsJournal(name) => format!(
+            "{status}, GCS cleanup pending in {name}. Use uploads abort --include-journaled"
+        ),
+        crate::upload::CleanupRef::Sidecar(_) => {
+            format!("{status}, but the local receipt could not be saved")
+        }
+        crate::upload::CleanupRef::GcsJournalAndSidecar { journal, .. } => format!(
+            "{status}, GCS cleanup pending in {journal} (use uploads abort --include-journaled) and the local receipt could not be saved"
+        ),
+    }
+}
+
 fn print_upload(report: &UploadReport) {
     let object = format!(
         "{} ({:.1} MB) to {}",
@@ -950,6 +974,9 @@ fn print_upload(report: &UploadReport) {
             let parts = match report.method {
                 UploadMethod::Single => "one PUT".to_string(),
                 UploadMethod::Resumable { .. } => "resumable".to_string(),
+                UploadMethod::Composed { plan } => {
+                    format!("{} parts and guarded compose", plan.count())
+                }
                 UploadMethod::Multipart { plan } => format!("{} parts", plan.count()),
             };
             let crc = crc64nvme.map_or(String::new(), |crc| format!(", CRC64NVME {crc}"));
@@ -998,6 +1025,15 @@ fn print_upload(report: &UploadReport) {
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
     println!("{line}");
+    if let Some(
+        crate::upload::CleanupRef::GcsJournal(name)
+        | crate::upload::CleanupRef::GcsJournalAndSidecar { journal: name, .. },
+    ) = &report.cleanup_pending
+    {
+        eprintln!(
+            "GCS cleanup pending in {name}, use uploads list and uploads abort --include-journaled"
+        );
+    }
 }
 
 /// Streams stdin to `target` through an [`UploadWriter`] until stdin closes
@@ -1123,12 +1159,11 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
     let scope = match action {
         UploadsAction::List { scope, .. } | UploadsAction::Abort { scope, .. } => scope,
     };
-    let resolver = scope.s3.resolver(program, engine.quiet, Schemes::S3)?;
-    let bucket = S3BucketTarget {
-        endpoint: resolver.s3_endpoint,
-        bucket: scope.prefix.bucket.clone(),
-        auth: resolver.s3_auth,
-    };
+    if matches!(scope.prefix, PrefixUrl::Gcs(_))
+        && matches!(action, UploadsAction::List { show_ids: true, .. })
+    {
+        bail!("--show-ids is unavailable for GCS, use upload fingerprints")
+    }
     let state_dir = scope.state.resolve()?;
     let config = UploadConfig {
         retry: RetryPolicy {
@@ -1138,7 +1173,87 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
         ..UploadConfig::new(state_dir.clone())
     };
     let uploader = engine.uploader(program, config)?;
-    let prefix = scope.prefix.prefix.as_str();
+    let prefix = scope.prefix.prefix();
+    let bucket = match &scope.prefix {
+        PrefixUrl::Gcs(url) => {
+            if let UploadsAction::Abort { key, .. } = action {
+                match key {
+                    Some(key) if key.starts_with(prefix) => {
+                        key.parse::<crate::gcs::GcsKey>()?;
+                    }
+                    Some(_) => bail!("--key must be under the GCS prefix"),
+                    None if prefix.is_empty() => {
+                        bail!("aborting uploads across a whole bucket needs --key")
+                    }
+                    _ => {}
+                }
+            }
+            let bucket = GcsBucketTarget::new(
+                url.bucket().clone(),
+                scope.s3.gcs_admin_auth(program, engine.quiet).await?,
+            );
+            let filter = match action {
+                UploadsAction::Abort { key: Some(key), .. } => key,
+                _ => prefix,
+            };
+            let rows = uploader
+                .list_gcs_uploads(&bucket, filter, UPLOADS_MAX_PAGES)
+                .await?;
+            match action {
+                UploadsAction::List { .. } if engine.json => {
+                    println!("{}", serde_json::to_string_pretty(&rows)?)
+                }
+                UploadsAction::List { .. } => {
+                    for row in rows {
+                        println!(
+                            "{}  {}  {}  {:?}",
+                            row.initiated, row.upload, row.key, row.kind
+                        );
+                    }
+                }
+                UploadsAction::Abort {
+                    key,
+                    older_than,
+                    include_journaled,
+                    ..
+                } => {
+                    let cutoff = older_than.map(|age| S3Timestamp::now().saturating_sub(age.0));
+                    let (mut aborted, mut kept, mut failed) = (0, 0, 0);
+                    for row in rows {
+                        if key.as_ref().is_some_and(|k| *k != row.key)
+                            || cutoff.is_some_and(|c| row.initiated > c)
+                        {
+                            continue;
+                        }
+                        match uploader
+                            .abort_gcs_upload(&bucket, &row, *include_journaled)
+                            .await
+                        {
+                            Ok(true) => aborted += 1,
+                            Ok(false) => kept += 1,
+                            Err(e) => {
+                                failed += 1;
+                                eprintln!("{program}: aborting {} failed: {e:#}", row.key);
+                            }
+                        }
+                    }
+                    println!("{aborted} aborted, {kept} kept, {failed} failed");
+                    if failed != 0 {
+                        bail!("GCS multipart cleanup incomplete")
+                    }
+                }
+            }
+            return Ok(());
+        }
+        PrefixUrl::S3(url) => {
+            let resolver = scope.s3.resolver(program, engine.quiet, Schemes::S3)?;
+            S3BucketTarget {
+                endpoint: resolver.s3_endpoint,
+                bucket: url.bucket.clone(),
+                auth: resolver.s3_auth,
+            }
+        }
+    };
     let place = format!("s3://{}/{prefix}", bucket.bucket);
     match action {
         UploadsAction::List { show_ids, .. } => {
@@ -1472,8 +1587,8 @@ impl Cli {
                 } else {
                     print_upload(&report);
                 }
-                if report.cleanup_pending.is_some() {
-                    bail!("{display}: confirmed, but the local receipt could not be saved")
+                if let Some(pending) = &report.cleanup_pending {
+                    bail!("{display}: {}", cleanup_message(&report.outcome, pending))
                 }
                 match &report.outcome {
                     UploadOutcome::Uploaded { .. }
@@ -1607,7 +1722,7 @@ impl Cli {
                         .filter(|o| o.cleanup_pending.is_some())
                         .count();
                     bail!(
-                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects, {pending} local receipts pending",
+                        "{place}: {conflicts} conflicts and {unknown} unknown outcomes out of {} objects, {pending} objects need cleanup",
                         report.objects.len()
                     );
                 }
@@ -1745,6 +1860,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conflict_with_cleanup_never_claims_success() {
+        let message = cleanup_message(
+            &UploadOutcome::Conflict,
+            &crate::upload::CleanupRef::GcsJournal("gcs-test".into()),
+        );
+        assert!(
+            message.contains("condition failed")
+                && message.contains("cleanup")
+                && !message.contains("confirmed"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn put_help_documents_path_style_environment() {
         let help = Cli::try_parse_as("bb", ["bb", "put", "--help"])
             .err()
@@ -1813,7 +1942,27 @@ mod tests {
             .kind(),
             ErrorKind::UnknownArgument
         );
-        assert!(Cli::try_parse_as("bb", ["bb", "uploads", "list", "gs://bucket/"]).is_err());
+        for verb in ["list", "ls"] {
+            let cli = Cli::try_parse_as(
+                "bb",
+                [
+                    "bb",
+                    "uploads",
+                    verb,
+                    "gs://bucket/",
+                    "--show-ids",
+                    "--no-sign-request",
+                ],
+            )
+            .unwrap();
+            assert!(
+                cli.execute()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--show-ids")
+            );
+        }
         let cli = Cli::try_parse_as(
             "bb",
             [

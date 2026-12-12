@@ -8,6 +8,7 @@ mod crc64;
 mod dns_pool;
 mod download;
 mod gcs_auth;
+mod gcs_mpu;
 mod gcs_read;
 mod gcs_write;
 mod growing;

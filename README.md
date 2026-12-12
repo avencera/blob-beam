@@ -63,18 +63,20 @@ or the GCE/GKE metadata server, with tokens refreshed on demand
 ([details](docs/cli.md#gcs-credentials)). `--json` prints a machine-readable
 report. The [CLI reference](docs/cli.md) has every command and flag.
 
-Use `gs://` with `get`, `sync`, a mixed `manifest`, `put`, `put -` and `put-tree`. Each download checks the stored
+Use `gs://` with `get`, `sync`, a mixed `manifest`, `put`, `put -`, `put-tree` and `uploads`. Each download checks the stored
 object's generation and CRC32C before it publishes the file. Gzip objects stay compressed.
 GCS uploads require credentials and verify the stored generation, size and CRC32C.
 Use `--if-absent` to prevent replacement or `--skip-existing checksum` to avoid
-sending a matching file. Multipart administration remains S3-only.
+sending a matching file. Large files use parallel XML parts. A guarded upload can
+publish a temporary object with one conditional compose. See [GCS uploads](docs/uploads.md#google-cloud-storage)
+for bucket requirements and recovery.
 
 ## What it handles
 
-- **Resumes.** Kill a download or an S3 file upload and run it again: finished chunks and parts
-  are kept. If the remote object changed in between, the download starts over rather than
+- **Resumes.** Run a stopped download or multipart file upload again to reuse verified data. If the remote object changed in between, the download starts over rather than
   mixing two versions. GCS uses generation numbers. Other downloads need range support and
-  a strong `ETag` or a supplied digest. GCS uploads recover lost replies during a run. Stdin and GCS uploads have no restart journal.
+  a strong `ETag` or a supplied digest. GCS multipart uploads need list permission to resume.
+  Stdin and JSON resumable sessions have no restart journal.
 - **Verifies.** Downloads check SHA-256 or BLAKE3, and the destination appears only once the
   check passes. BLAKE3 is hashed as chunks land, so a fresh download isn't read back. On AWS,
   uploads send CRC-64/NVME for every part and the whole object, and S3 checks it; `--blake3`

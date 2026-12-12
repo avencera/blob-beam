@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
 use http::{HeaderMap, Method, StatusCode};
@@ -17,10 +18,13 @@ use crate::sigv4::encode_query_component;
 use crate::source::{Auth, GcsObject, RemoteObject, StoredCoding};
 use crate::types::{RedactedUrl, parse_decimal};
 
+pub(crate) type StagingPolicyCell = Arc<tokio::sync::Mutex<Option<(bool, Instant)>>>;
+
 pub(crate) struct GcsClient {
     provider: Option<Weak<ProviderId>>,
     origin: String,
     http: HttpClient,
+    policies: std::sync::Mutex<BTreeMap<String, StagingPolicyCell>>,
 }
 
 impl GcsClient {
@@ -36,7 +40,17 @@ impl GcsClient {
                 |addr| format!("http://{addr}"),
             ),
             http,
+            policies: Default::default(),
         }
+    }
+
+    pub(crate) fn staging_policy(&self, bucket: &str) -> StagingPolicyCell {
+        self.policies
+            .lock()
+            .expect("policy cache")
+            .entry(bucket.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn in_use(&self) -> bool {

@@ -463,13 +463,23 @@ fn group_report_part_size(
     let mut any_multipart = false;
     for &job_idx in job_indices {
         let job = &plan.jobs[job_idx];
-        let super::UploadTarget::S3(target, _) = &job.target else {
-            continue;
-        };
-        let provider = target.provider;
         let len = job.source.len();
-        let single_max = config.single_put_max.get().min(provider.max_request());
-        let is_multipart = !(len <= single_max && uploader.pool_fits(len));
+        let (provider, is_multipart) = match &job.target {
+            super::UploadTarget::S3(target, _) => {
+                let single_max = config
+                    .single_put_max
+                    .get()
+                    .min(target.provider.max_request());
+                (
+                    super::Provider::from(target.provider),
+                    !(len <= single_max && uploader.pool_fits(len)),
+                )
+            }
+            super::UploadTarget::Gcs(_, policy) => (
+                super::Provider::Gcs,
+                super::gcs::multipart_for_report(uploader, len, *policy),
+            ),
+        };
         if is_multipart {
             any_multipart = true;
             while len.div_ceil(part_size) > u64::from(MAX_PARTS) {
