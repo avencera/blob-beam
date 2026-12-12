@@ -1,6 +1,8 @@
 //! Cloud Storage object identity, version selection and transport selection
 
 #[cfg(feature = "gcs-grpc")]
+pub(crate) mod direct;
+#[cfg(feature = "gcs-grpc")]
 pub(crate) mod grpc;
 pub(crate) mod http;
 pub(crate) mod listing;

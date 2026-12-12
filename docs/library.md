@@ -11,7 +11,8 @@ blob-beam = { version = "0.5", default-features = false }
 
 This configuration omits the CLI and gRPC dependencies. Add `features = ["gcs-grpc"]`
 to use gRPC without the CLI. The wire definitions ship with the crate. No protobuf
-compiler is required.
+compiler is required. This feature also includes the private ALTS transport.
+Backend discovery is not active, so gRPC calls still use TLS.
 
 | Feature | Default | What it adds |
 |---|---|---|

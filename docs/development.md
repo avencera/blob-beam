@@ -11,6 +11,22 @@ just package       # the crate as crates.io receives it, built as a dependency w
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
 
+## Storage v2 transport tests
+
+`cargo test --locked --lib gcs::direct` checks ALTS admission, token isolation,
+the handshake relay and authenticated records. The record tests use synthetic
+keys and [grpc-go test vectors](https://github.com/grpc/grpc-go/tree/f3c26c55/credentials/alts/internal/conn).
+`cargo test --locked --test e2e gcs_alts::` runs a local handshaker and a
+fragmented HTTP/2 storage service. These tests need no cloud account.
+
+The private ALTS transport requires the attached VM account, the default GCE
+metadata service, a matching region and a trusted peer identity. A metadata
+host override makes the route ineligible. Storage calls on this transport use
+a separate token cache for `transport=alts`. If the token request fails, the
+caller must discard the route and acquire ordinary credentials for TLS.
+Backend discovery is not active. Live storage calls still use HTTP or gRPC
+over TLS.
+
 ## Storage v2 over TLS
 
 `PROTOC=/nonexistent just check` tests the checked-in wire types. The default

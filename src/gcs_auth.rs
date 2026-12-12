@@ -100,6 +100,119 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest token response read
 const TOKEN_RESPONSE_LIMIT: usize = 64 * 1024;
 
+#[cfg(feature = "gcs-grpc")]
+pub(crate) mod alts {
+    use super::{
+        GcsTokenProvider, METADATA_PROBE_TIMEOUT, MetadataServer, Provenance, ProviderKind,
+        Refreshing, TokenCache, TokenSource, metadata_token, read_token_body,
+    };
+    use http::{HeaderValue, StatusCode};
+    use std::sync::Arc;
+
+    // only the successful ADC probe can produce a provider with this provenance
+    pub(crate) struct DefaultGce {
+        source: Arc<Refreshing>,
+        server: MetadataServer,
+    }
+
+    impl DefaultGce {
+        pub(crate) fn selected(provider: &GcsTokenProvider) -> Option<Self> {
+            let ProviderKind::Refreshing(source) = &provider.inner else {
+                return None;
+            };
+            let TokenSource::Metadata(server) = &source.source else {
+                return None;
+            };
+            (provider.id.provenance == Provenance::DefaultGce).then(|| Self {
+                source: source.clone(),
+                server: server.clone(),
+            })
+        }
+
+        pub(crate) async fn metadata(&self, field: Field) -> Result<String, ()> {
+            let path = match field {
+                Field::Universe => "/computeMetadata/v1/universe/universe-domain",
+                Field::Zone => "/computeMetadata/v1/instance/zone",
+                Field::Ipv6 => "/computeMetadata/v1/instance/network-interfaces/0/ipv6s",
+            };
+            let url = self
+                .server
+                .token_url
+                .join(path)
+                .expect("static metadata path");
+            let response = self
+                .source
+                .http
+                .get(url)
+                .header("Metadata-Flavor", "Google")
+                .timeout(METADATA_PROBE_TIMEOUT)
+                .send()
+                .await
+                .map_err(|_| ())?;
+            if response
+                .headers()
+                .get("metadata-flavor")
+                .is_none_or(|v| v != "Google")
+            {
+                return Err(());
+            }
+            match (response.status(), field) {
+                (StatusCode::NOT_FOUND, Field::Ipv6) => Ok(String::new()),
+                (StatusCode::OK, _) => {
+                    let bytes = read_token_body(response, "instance metadata")
+                        .await
+                        .map_err(|_| ())?;
+                    String::from_utf8(bytes).map_err(|_| ())
+                }
+                _ => Err(()),
+            }
+        }
+
+        pub(crate) fn bound(mut self) -> AltsBound {
+            self.server.token_url.set_query(Some("transport=alts"));
+            AltsBound(self)
+        }
+    }
+
+    pub(crate) enum Field {
+        Universe,
+        Zone,
+        Ipv6,
+    }
+
+    pub(crate) struct AltsBound(DefaultGce);
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct ReacquireTls;
+
+    impl AltsBound {
+        pub(crate) async fn authorization(&self) -> Result<HeaderValue, ReacquireTls> {
+            let source = &self.0.source;
+            source
+                .bound_cache
+                .get_or_init(TokenCache::default)
+                .get(None, || {
+                    metadata_token(&source.http, &self.0.server, METADATA_PROBE_TIMEOUT)
+                })
+                .await
+                .map(|token| token.header_value())
+                .map_err(|_| ReacquireTls)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) mod test_support {
+        use super::super::{MetadataProbe, MetadataServer, Provenance};
+        use std::net::SocketAddr;
+
+        pub(crate) fn attached(addr: SocketAddr) -> MetadataProbe {
+            assert!(addr.ip().is_loopback());
+            let server = MetadataServer::new(&format!("http://{addr}")).unwrap();
+            MetadataProbe::with_provenance(server, Provenance::DefaultGce)
+        }
+    }
+}
+
 /// Why a token could not be had; never quotes a secret or a raw response body
 #[derive(Clone, Debug)]
 pub struct TokenError {
@@ -645,6 +758,8 @@ impl TokenCache {
 
 /// A provider that fetches and caches tokens from one source
 struct Refreshing {
+    #[cfg(feature = "gcs-grpc")]
+    bound_cache: std::sync::OnceLock<TokenCache>,
     source: TokenSource,
     http: reqwest::Client,
     cache: TokenCache,
@@ -669,6 +784,8 @@ impl Refreshing {
             source,
             http,
             cache: TokenCache::default(),
+            #[cfg(feature = "gcs-grpc")]
+            bound_cache: std::sync::OnceLock::new(),
         })
     }
 

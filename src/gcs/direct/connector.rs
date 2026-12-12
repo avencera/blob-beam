@@ -1,0 +1,58 @@
+//! Keep the HTTP endpoint private to the authenticated connector
+
+use std::io;
+use std::net::SocketAddr;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use http::Uri;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+use tonic::transport::{Channel, Endpoint};
+use tower_service::Service;
+
+use super::{alts::AltsHandshakeConfig, record::AltsStream};
+
+const DIAL: &str = "http://storage.googleapis.com";
+
+pub(super) struct AltsConnector {
+    peer: SocketAddr,
+    handshake: AltsHandshakeConfig,
+}
+
+impl AltsConnector {
+    pub(super) async fn connect(
+        peer: SocketAddr,
+        handshake: AltsHandshakeConfig,
+    ) -> Result<Channel, tonic::transport::Error> {
+        Endpoint::from_static(DIAL)
+            .origin(Uri::from_static("https://storage.googleapis.com"))
+            .connect_timeout(Duration::from_secs(15))
+            .connect_with_connector(Self { peer, handshake })
+            .await
+    }
+}
+
+impl Service<Uri> for AltsConnector {
+    type Response = TokioIo<AltsStream<TcpStream>>;
+    type Error = io::Error;
+    type Future = BoxFuture<'static, io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let addr = self.peer;
+        let handshake = self.handshake.clone();
+        Box::pin(async move {
+            if uri != Uri::from_static(DIAL) {
+                return Err(io::Error::other("unexpected ALTS endpoint"));
+            }
+            let peer = TcpStream::connect(addr).await?;
+            peer.set_nodelay(true)?;
+            Ok(TokioIo::new(handshake.handshake(peer).await?))
+        })
+    }
+}
