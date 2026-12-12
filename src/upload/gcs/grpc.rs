@@ -286,7 +286,8 @@ impl Publication {
 impl Uploader {
     /// Checks bucket settings for temporary STANDARD objects over gRPC
     ///
-    /// This does not test the caller's object permissions
+    /// Returns false for a missing or unreadable bucket. This does not test the caller's
+    /// object permissions
     ///
     /// Requires the `gcs-grpc` feature
     pub async fn gcs_staging_compatible(&self, bucket: &GcsBucketTarget) -> Result<bool> {
@@ -297,7 +298,7 @@ impl Uploader {
             .map_err(|e| e.into_report(1))?
             .grpc
             .ok_or_else(|| eyre!("select a GCS gRPC transport"))?;
-        let b = retry(
+        let Some(b) = retry(
             &self.config().retry,
             |_| {},
             |_| async {
@@ -309,7 +310,10 @@ impl Uploader {
                 grpc.bucket(bucket.bucket()).await
             },
         )
-        .await?;
+        .await?
+        else {
+            return Ok(false);
+        };
         Ok(b.storage_class == "STANDARD"
             && !b.default_event_based_hold
             && b.encryption.is_none()

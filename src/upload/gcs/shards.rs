@@ -12,14 +12,14 @@ use super::stream::{Initiation, PushStep, Whole, compare_multipart, read};
 use super::{
     CHUNK, Crc32c, Credit, Deferred, FailureSignal, GcsObjectTarget, GcsReceipt, GcsWritePolicy,
     LargeLane, ObjectMetadata, ObjectReply, Origin, PreparedKind, Publication, SessionInit,
-    SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head,
+    SessionRun, ShardPlan, UploadOutcome, WRITE_MARKER_NAME, WritePrecondition, head, object_url,
 };
 use crate::gcs::grpc::write::Window;
-use crate::upload::CleanupRef;
 use crate::upload::digest::PartTree;
 use crate::upload::file::ActiveFile;
 use crate::upload::journal::Journal;
 use crate::upload::scheduler::SessionOutput;
+use crate::upload::{CleanupRef, UploadEvent};
 
 struct Transfer<'a> {
     parent: &'a Publication,
@@ -27,6 +27,16 @@ struct Transfer<'a> {
     init: &'a SessionInit,
     object_tree: Option<PartTree>,
     layout: ShardPlan,
+}
+
+enum ShardResult {
+    Verified(Proof, u32, bool),
+    MissingGeneration,
+}
+
+enum Next {
+    Compose,
+    Settle,
 }
 
 impl Transfer<'_> {
@@ -37,7 +47,7 @@ impl Transfer<'_> {
         shard: Shard,
         resume: bool,
         _permit: &StagingAllowed,
-    ) -> Result<(Proof, u32, bool)> {
+    ) -> Result<ShardResult> {
         let range = self.layout.range(index as u8).expect("planned shard");
         let size = range.end - range.start;
         let mut plan = self.parent.plan.clone();
@@ -57,10 +67,10 @@ impl Transfer<'_> {
         p.credit = Credit::Shard;
         let mut recovered = None;
         if resume {
-            match head(&p.uploader, &p.plan.target, None)
-                .await
-                .map_err(|e| e.wrap_err(Deferred::Retry("GCS shard inspection failed")))?
-            {
+            match head(&p.uploader, &p.plan.target, None).await? {
+                ObjectReply::Missing(_) if shard.proof.is_some() => {
+                    return Ok(ShardResult::MissingGeneration);
+                }
                 ObjectReply::Missing(_) => {}
                 reply => {
                     let info = reply.into_found()?;
@@ -79,7 +89,7 @@ impl Transfer<'_> {
                         if let Some(a) = &self.init.hash_alloc {
                             a.release_part(size);
                         }
-                        return Ok((proof, 0, true));
+                        return Ok(ShardResult::Verified(proof, 0, true));
                     }
                     // a crash between finish and fsync leaves no local proof, so hash the original bytes
                     recovered = Some(receipt);
@@ -164,7 +174,7 @@ impl Transfer<'_> {
                     .map(|(_, h)| h)
                     .collect()
             };
-            Ok((
+            Ok(ShardResult::Verified(
                 Proof {
                     generation: receipt.generation(),
                     crc,
@@ -196,7 +206,7 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    async fn transfer(&mut self, permit: &StagingAllowed, resume: bool) -> Result<()> {
+    async fn transfer(&mut self, permit: &StagingAllowed, resume: bool) -> Result<Next> {
         let bucket = self.p.plan.bucket();
         let layout = self.r.layout();
         let transfer = Transfer {
@@ -206,6 +216,7 @@ impl Run<'_> {
             object_tree: self.tree,
             layout,
         };
+        let complete = self.r.shards.iter().all(|s| s.proof.is_some());
         let work = self
             .r
             .shards
@@ -224,15 +235,24 @@ impl Run<'_> {
         let mut confirmed = 0;
         let mut retries = 0;
         while let Some((i, result)) = pending.next().await {
+            // a compose may have consumed a complete set. All outstanding calls are reads here
+            if complete && matches!(result, Ok(ShardResult::MissingGeneration)) {
+                return Ok(Next::Settle);
+            }
             let saved = async {
-                let (proof, count, resumed) = result?;
+                let ShardResult::Verified(proof, count, resumed) = result? else {
+                    bail!("verified GCS shard disappeared before publication")
+                };
                 retries += count;
                 self.resumed += u32::from(resumed);
                 let range = layout.range(i as u8).expect("planned shard");
                 confirmed += range.end - range.start;
                 self.p.confirm_up_to(confirmed);
-                self.r.shards[i].proof = Some(proof);
-                self.lock.save(&self.r).await
+                if self.r.shards[i].proof.is_none() {
+                    self.r.shards[i].proof = Some(proof);
+                    self.lock.save(&self.r).await?;
+                }
+                Ok::<_, eyre::Report>(())
             }
             .await;
             if let Err(e) = saved
@@ -251,7 +271,7 @@ impl Run<'_> {
         if self.p.is_stopped() {
             return Err(Deferred::Interrupted.into());
         }
-        Ok(())
+        Ok(Next::Compose)
     }
 
     async fn run(
@@ -264,11 +284,15 @@ impl Run<'_> {
             let permit = permit
                 .map_err(|e| e.wrap_err(Deferred::Retry("GCS staging check failed")))?
                 .ok_or_else(|| eyre!("GCS staging is no longer available"))?;
-            self.transfer(&permit, resume).await?;
-            self.r.phase = ShardPhase::Publishing;
-            self.lock.save(&self.r).await?;
-            self.file.source().check_unchanged()?;
-            return self.p.compose_sources(Sources::Staged(&self.r)).await;
+            match self.transfer(&permit, resume).await? {
+                Next::Compose => {
+                    self.r.phase = ShardPhase::Publishing;
+                    self.lock.save(&self.r).await?;
+                    self.file.source().check_unchanged()?;
+                    return self.p.compose_sources(Sources::Staged(&self.r)).await;
+                }
+                Next::Settle => self.r.phase = ShardPhase::Unknown,
+            }
         }
         if self.r.phase == ShardPhase::Cleanup(ShardDecision::Failed) {
             bail!("previous GCS shard upload failed");
@@ -388,10 +412,15 @@ pub(super) async fn file(
                 run.r.phase = ShardPhase::Sending;
                 run.lock.save(&run.r).await?;
             }
+            let message = format!("GCS upload retained for resume in {name}");
             if matches!(e.downcast_ref::<Deferred>(), Some(Deferred::Interrupted)) {
+                init.uploader.emit(UploadEvent::Notice {
+                    target: object_url(&plan.target)?,
+                    message,
+                });
                 return Ok(SessionRun::Interrupted);
             }
-            return Err(e.wrap_err("GCS upload retained for resume"));
+            return Err(e.wrap_err(message));
         }
         Err(e) => {
             run.p.stop_plan();

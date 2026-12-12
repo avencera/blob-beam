@@ -140,6 +140,17 @@ impl Window {
     }
 }
 
+// match the HTTP policy probe for a missing or unreadable bucket
+fn policy_reply<T>(reply: Result<T, RpcError>) -> Result<Option<T>, AttemptError> {
+    match reply {
+        Ok(value) => Ok(Some(value)),
+        Err(RpcError::Status(s)) if matches!(s.code(), Code::PermissionDenied | Code::NotFound) => {
+            Ok(None)
+        }
+        Err(e) => Err(e.attempt()),
+    }
+}
+
 impl Client {
     pub(crate) async fn begin(
         &self,
@@ -205,27 +216,34 @@ impl Client {
             resource: bucket_name(bucket),
             permissions: required.iter().map(|p| (*p).to_owned()).collect(),
         };
-        let reply: TestIamPermissionsResponse = self
-            .unary(bucket, "TestIamPermissions", Replay::Read, request)
-            .await
-            .map_err(RpcError::attempt)?;
-        Ok(required
-            .iter()
-            .all(|name| reply.permissions.iter().any(|p| p == name)))
+        let reply: Option<TestIamPermissionsResponse> = policy_reply(
+            self.unary(bucket, "TestIamPermissions", Replay::Read, request)
+                .await,
+        )?;
+        Ok(reply.is_some_and(|reply| {
+            required
+                .iter()
+                .all(|name| reply.permissions.iter().any(|p| p == name))
+        }))
     }
 
-    pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {
+    pub(crate) async fn bucket(
+        &self,
+        bucket: &GcsBucketName,
+    ) -> Result<Option<Bucket>, AttemptError> {
         let name = bucket_name(bucket);
-        let r: Bucket = self
-            .unary(
+        let r: Option<Bucket> = policy_reply(
+            self.unary(
                 bucket,
                 "GetBucket",
                 Replay::Read,
                 GetBucketRequest { name: name.clone() },
             )
-            .await
-            .map_err(RpcError::attempt)?;
-        if r.name != name || r.storage_class.is_empty() {
+            .await,
+        )?;
+        if r.as_ref()
+            .is_some_and(|b| b.name != name || b.storage_class.is_empty())
+        {
             return Err(AttemptError::fatal(eyre!("invalid GCS bucket metadata")));
         }
         Ok(r)

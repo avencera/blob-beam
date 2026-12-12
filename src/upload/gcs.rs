@@ -639,7 +639,10 @@ pub(super) async fn head(
             },
         )
         .await
-        .map_err(GaveUp::into_report);
+        .map_err(|error| match error {
+            GaveUp::Exhausted(e) => e.wrap_err(Deferred::Retry("GCS object inspection failed")),
+            GaveUp::Fatal(e) => e,
+        });
     }
     let pin_query = pin.map_or(String::new(), |g| format!("?generation={g}"));
     let url = RedactedUrl::parse(&format!(

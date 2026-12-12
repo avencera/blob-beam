@@ -48,6 +48,8 @@ enum Mode {
     Hold,
     Unsafe,
     Offline,
+    Denied,
+    IamDenied,
     Throttle,
     Busy,
     Cleanup,
@@ -80,6 +82,9 @@ async fn serve(
                 if s.mode == Mode::Offline {
                     return vec![Err(Status::unavailable("offline"))];
                 }
+                if s.mode == Mode::Denied {
+                    return vec![Err(Status::permission_denied("bucket"))];
+                }
                 vec![Ok(Bucket {
                     name: v[0].name.clone(),
                     storage_class: "STANDARD".into(),
@@ -95,7 +100,10 @@ async fn serve(
             .await
         }
         "TestIamPermissions" => {
-            rpc(req, |v: Vec<TestIamPermissionsRequest>| {
+            rpc(req, move |v: Vec<TestIamPermissionsRequest>| {
+                if state.lock().unwrap().mode == Mode::IamDenied {
+                    return vec![Err(Status::permission_denied("permissions"))];
+                }
                 assert_eq!(v[0].resource, BUCKET);
                 assert_eq!(v[0].permissions.len(), 3);
                 vec![Ok(TestIamPermissionsResponse {
@@ -111,7 +119,7 @@ async fn serve(
                 let obj = spec.resource.unwrap();
                 assert!(obj.metadata.contains_key("blob-beam-write"));
                 assert_eq!(spec.if_generation_match, Some(0));
-                if s.mode == Mode::Unsafe {
+                if matches!(s.mode, Mode::Unsafe | Mode::Denied | Mode::IamDenied) {
                     assert_eq!(obj.name, "dest");
                 } else {
                     assert!(obj.name.starts_with(".blob-beam-tmp/"));
@@ -470,7 +478,17 @@ async fn deferred_shard_or_compose_keeps_verified_progress() -> Result<()> {
             }
         };
         let (result, ()) = tokio::join!(u.upload(&j), release);
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        let journal = fs::read_dir(dir.path().join("state"))?
+            .flatten()
+            .map(|e| e.path())
+            .find(|path| path.extension().is_some_and(|e| e == "json"))
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(journal.file_stem().unwrap().to_str().unwrap())
+        );
         let saved = if mode == Mode::Throttle { 1 } else { 2 };
         {
             let mut s = state.lock().unwrap();
@@ -491,6 +509,48 @@ async fn deferred_shard_or_compose_keeps_verified_progress() -> Result<()> {
         assert_eq!(r.blake3, Some(Blake3Hex::digest(&bytes)));
         assert_eq!(state.lock().unwrap().deletes, 2);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_restart_cleans_up_before_single_stream_fallback() -> Result<()> {
+    for mode in [Mode::Denied, Mode::IamDenied] {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("file"), support::data(LEN, 11))?;
+        let (addr, state) = server(Mode::Busy).await;
+        let (first, job) = setup(addr, dir.path(), Mode::Busy)?;
+        assert!(first.upload(&job).await.is_err());
+        state.lock().unwrap().mode = mode;
+        let (u, j) = setup(addr, dir.path(), mode)?;
+        assert!(u.upload(&j).await.is_err());
+        assert_eq!(state.lock().unwrap().deletes, 2);
+        let report = u.upload(&j).await?;
+        assert!(matches!(report.method, UploadMethod::Resumable { .. }));
+        let s = state.lock().unwrap();
+        assert_eq!(s.probes, 2);
+        assert_eq!(s.objects.keys().collect::<Vec<_>>(), ["dest"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vanished_compose_source_requires_settlement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("file"), support::data(LEN, 31))?;
+    let (addr, state) = server(Mode::Busy).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Busy)?;
+    assert!(u.upload(&j).await.is_err());
+    {
+        let mut s = state.lock().unwrap();
+        assert_eq!(s.objects.len(), 2);
+        s.objects.clear();
+        s.mode = Mode::Lost;
+    }
+    let report = u.upload(&j).await?;
+    assert!(matches!(report.outcome, UploadOutcome::Unknown { .. }));
+    assert!(report.cleanup_pending.is_some());
+    let s = state.lock().unwrap();
+    assert_eq!((s.compose, s.starts.len()), (1, 2));
     Ok(())
 }
 

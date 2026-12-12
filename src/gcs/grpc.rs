@@ -548,8 +548,7 @@ mod tests {
             auth: Some(BearerAuth::MetadataOrUnsigned(probe)),
         };
         let bucket = "bucket".parse()?;
-        let err = client.bucket(&bucket).await.unwrap_err();
-        assert!(format!("{err:?}").contains("NotFound"));
+        assert!(client.bucket(&bucket).await.unwrap().is_none());
         assert_eq!(
             *seen_auth.lock().unwrap(),
             vec![Some("Bearer old".to_owned()), None]

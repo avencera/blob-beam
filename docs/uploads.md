@@ -67,9 +67,13 @@ Run the same command with the same file, state directory and settings after
 a process stops. The uploader checks saved shards and restarts incomplete
 streams. It keeps verified shards if the bucket check fails temporarily,
 a stream runs out of retries, another job stops the plan, or the service
-refuses compose before publication. If compose could have succeeded, it
-checks the destination marker,
-size and CRC32C before it reports success. If the result is unknown, it
+refuses compose before publication. If the bucket no longer permits staging,
+the client cleans up the saved shards and stops. Run the same command again
+to use the single stream fallback.
+
+If compose could have succeeded, the uploader checks the destination marker,
+size and CRC32C before it reports success. This also applies if a source in
+a complete set of saved generations disappears. If the result is unknown, it
 retains the journal and does not repeat the publication. After a confirmed
 write, cancellation or a lost race, cleanup only deletes owned generations.
 Use `uploads list` and `uploads abort --include-journaled` over HTTP to
