@@ -220,27 +220,34 @@ async fn list_parts(
     }
 }
 
+enum Initiate {
+    Created(UploadId),
+    Rejected(StatusCode),
+    Unsent(eyre::Report),
+}
+
 async fn initiate(
     p: &mut Publication,
     target: &GcsObjectTarget,
     staging: bool,
-) -> Result<Result<UploadId, StatusCode>> {
+) -> Result<Initiate> {
     let url = RedactedUrl::parse(&format!("{}?uploads", p.endpoint.object(target)?.expose()))?;
     let mut headers = p.xml_headers()?;
     if staging {
         headers.insert("x-goog-storage-class", "STANDARD".parse()?);
     }
     match p.post(&url, headers, WriteBody::empty()).await {
-        Post::Deferred(status) => return Ok(Err(status)),
+        Post::Deferred(status) => return Ok(Initiate::Rejected(status)),
+        Post::Unsent(err) => return Ok(Initiate::Unsent(err)),
         Post::Ambiguous => {}
         Post::Response(reply) => {
             if reply.status.is_client_error() && reply.status != StatusCode::REQUEST_TIMEOUT {
-                return Ok(Err(reply.status));
+                return Ok(Initiate::Rejected(reply.status));
             }
             if reply.status.is_success()
                 && let Ok(S3Reply::Success(id)) = parse_initiate_multipart_upload(&reply.body)
             {
-                return Ok(Ok(id));
+                return Ok(Initiate::Created(id));
             }
         }
     }
@@ -348,6 +355,7 @@ enum Finish {
     Ambiguous,
     Rejected,
     Deferred(StatusCode),
+    Unsent(eyre::Report),
 }
 
 async fn complete(
@@ -376,6 +384,7 @@ async fn complete(
     {
         Post::Response(reply) => reply,
         Post::Deferred(status) => return Ok(Finish::Deferred(status)),
+        Post::Unsent(err) => return Ok(Finish::Unsent(err)),
         Post::Ambiguous => return Ok(Finish::Ambiguous),
     };
     if reply.status.is_server_error() || reply.status == StatusCode::REQUEST_TIMEOUT {
@@ -421,6 +430,11 @@ impl Run<'_> {
     async fn send_parts(&mut self, id: &UploadId) -> Result<ControlFlow<PartNumber>> {
         let mut confirmed: u64 = self.r.parts.values().map(|part| part.size).sum();
         self.p.confirm_up_to(confirmed);
+        if confirmed > 0
+            && let Some(a) = &self.init.hash_alloc
+        {
+            a.release_part(confirmed);
+        }
         let transfer = Transfer {
             p: &self.p,
             target: &self.target,
@@ -524,7 +538,14 @@ impl Run<'_> {
         reply: Option<UploadOutcome>,
     ) -> Result<UploadOutcome> {
         let (len, crc) = self.r.proof()?;
-        self.r.persist(&self.lock, Phase::Settling(commit)).await?;
+        if let Err(err) = self.r.persist(&self.lock, Phase::Settling(commit)).await {
+            // keep a verified reply instead of dropping the published receipt on a disk error
+            if let Some(outcome) = reply {
+                self.pending = true;
+                return Ok(outcome);
+            }
+            return Err(err);
+        }
         let outcome = match reply {
             Some(outcome) => outcome,
             // a readback mismatch cannot establish what the missing publish reply contained
@@ -570,6 +591,10 @@ impl Run<'_> {
                 self.r.persist(&self.lock, Phase::Staged(g)).await?;
                 bail!("GCS compose deferred ({status}), verified stage retained for retry")
             }
+            compose::Reply::Unsent(err) => {
+                self.r.persist(&self.lock, Phase::Staged(g)).await?;
+                return Err(err);
+            }
             compose::Reply::Rejected(status) => {
                 let error = eyre!(
                     "GCS compose rejected ({status}), check the source generation and destination policy"
@@ -610,6 +635,10 @@ impl Run<'_> {
         if let Finish::Deferred(status) = result {
             self.r.persist(&self.lock, Phase::Sending(f)).await?;
             bail!("GCS complete deferred ({status}), parts retained for retry")
+        }
+        if let Finish::Unsent(err) = result {
+            self.r.persist(&self.lock, Phase::Sending(f)).await?;
+            return Err(err);
         }
         if matches!(result, Finish::Rejected) {
             return self
@@ -680,10 +709,14 @@ impl Run<'_> {
                 }
                 self.r.persist(&self.lock, Phase::Initiating).await?;
                 let id = match initiate(&mut self.p, &self.target, self.r.staged()).await? {
-                    Ok(id) => id,
-                    Err(status) => {
+                    Initiate::Created(id) => id,
+                    Initiate::Rejected(status) => {
                         self.r.close(&self.lock, Decision::Failed).await?;
                         bail!("GCS multipart initiation rejected ({status})")
+                    }
+                    Initiate::Unsent(err) => {
+                        self.r.close(&self.lock, Decision::Failed).await?;
+                        return Err(err);
                     }
                 };
                 let f = Fingerprint::of(&self.target, &id);
@@ -867,7 +900,13 @@ pub(super) async fn file(
     )?;
     report.parts_resumed = run.resumed;
     if run.pending {
-        report.cleanup_pending = Some(CleanupRef::GcsJournal(name.to_owned()));
+        report.cleanup_pending = match report.cleanup_pending.take() {
+            Some(CleanupRef::Sidecar(sidecar)) => Some(CleanupRef::GcsJournalAndSidecar {
+                journal: name.to_owned(),
+                sidecar,
+            }),
+            _ => Some(CleanupRef::GcsJournal(name.to_owned())),
+        };
     }
     Ok(SessionRun::Finished(Box::new(SessionOutput {
         report,
@@ -1072,6 +1111,16 @@ impl Uploader {
                             .await?;
                         }
                         compose::cleanup(self, &target, &r, g).await?;
+                    }
+                    Phase::Initiating if r.staged() => {
+                        let key = target.identity().object.as_str();
+                        for upload in list(self, bucket, key, 100)
+                            .await?
+                            .into_iter()
+                            .filter(|u| u.key == key)
+                        {
+                            abort(self, &target, &upload.upload_id).await?;
+                        }
                     }
                     Phase::Planned | Phase::Initiating | Phase::Closed(_) => {}
                 }

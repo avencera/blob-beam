@@ -12,8 +12,11 @@ stay within 10,000 parts. It checks each CRC32C and combines the checksums in
 byte order to verify the stored object, including objects without MD5.
 
 With a generation condition, the uploader caches bucket settings and permissions
-per client and bucket. It retries temporary errors and leaves the cache empty
-if the check fails. Staging needs STANDARD storage, explicit zero soft
+per client and bucket for 60 seconds. It retries temporary errors and leaves the
+cache unchanged if the probe fails. A definitive denial (such as `403` on bucket
+GET) is cached for that window and bypassed immediately when resuming a saved
+multipart journal, so restored access takes effect on retry without creating a
+new client. Staging needs STANDARD storage, explicit zero soft
 delete duration, and permission to create, inspect and delete objects. Versioning,
 Autoclass, hierarchical namespaces, holds, retention, a configured encryption
 key or an unknown cleanup policy prevent staging. The uploader never changes
@@ -39,7 +42,11 @@ binds the source file and range, metadata, digest, condition and layout. It stor
 a BLAKE3 fingerprint of the XML upload ID. Recovery requires permission to list
 multipart uploads and parts. It matches the fingerprint and resends any part
 without a matching saved checksum, size and ETag. A lost creation reply leaves an
-unclaimed upload. Inspect it with `uploads list` before explicit cleanup.
+unclaimed upload. Inspect it with `uploads list` before explicit cleanup. For a
+staged upload that lost its creation reply, `uploads abort --key <logical-key> --include-journaled`
+aborts any open temporary `.blob-beam-tmp/<uuid>/0` upload and retires the local
+`Initiating` journal; aborting the temporary key directly removes only the remote
+XML upload, leaving the logical `Initiating` journal until retired separately.
 If completion of a temporary object was interrupted, a restart checks for that
 object first. It can resume the exact open upload if the object is absent.
 An uncertain destination completion or compose checks the marker, generation,

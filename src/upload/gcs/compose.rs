@@ -1,5 +1,7 @@
 //! Bucket eligibility, single-source publication and owned generation cleanup
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use eyre::{Result, ensure, eyre};
 use http::{HeaderMap, StatusCode};
@@ -40,9 +42,12 @@ fn compatible(bucket: &str, p: &Value) -> bool {
             .all(|key| p.get(key).is_none())
 }
 
+const STAGING_POLICY_TTL: Duration = Duration::from_secs(60);
+
 pub(super) async fn eligible(
     uploader: &Uploader,
     target: &GcsObjectTarget,
+    reprobe_denied: bool,
 ) -> Option<StagingAllowed> {
     let read = uploader
         .transport()
@@ -51,6 +56,13 @@ pub(super) async fn eligible(
         .ok()?;
     let bucket = target.identity().bucket.as_str();
     let cell = read.client.staging_policy(bucket);
+    let mut cached = cell.lock().await;
+    if let Some((allowed, checked_at)) = *cached
+        && checked_at.elapsed() < STAGING_POLICY_TTL
+        && (allowed || !reprobe_denied)
+    {
+        return allowed.then_some(StagingAllowed(()));
+    }
     let read = &read;
     let get = |path: String| async move {
         let object = read.json(&path)?;
@@ -61,7 +73,7 @@ pub(super) async fn eligible(
             |_| uploader.transport().get_bytes(&object, &headers, 1 << 20),
         )
         .await?;
-        // denied or absent is definitive, a transient probe must leave the cache empty
+        // denied or absent is definitive, a transient probe must leave the cache unchanged
         match data {
             ObjectReply::Found(bytes) => {
                 Ok::<_, eyre::Report>(serde_json::from_slice::<Value>(&bytes)?)
@@ -69,21 +81,20 @@ pub(super) async fn eligible(
             ObjectReply::Forbidden(_) | ObjectReply::Missing(_) => Ok(Value::Null),
         }
     };
-    let allowed = cell
-        .get_or_try_init(|| async {
-            if !compatible(bucket, &get(bucket.to_owned()).await?) {
-                return Ok::<_, eyre::Report>(false);
-            }
-            let query = REQUIRED.map(|p| format!("permissions={p}")).join("&");
-            let reply = get(format!("{bucket}/iam/testPermissions?{query}")).await?;
-            Ok(reply["permissions"].as_array().is_some_and(|grants| {
-                REQUIRED
-                    .iter()
-                    .all(|wanted| grants.iter().any(|p| p == wanted))
-            }))
-        })
-        .await
-        .ok()?;
+    let probe = async {
+        if !compatible(bucket, &get(bucket.to_owned()).await?) {
+            return Ok::<_, eyre::Report>(false);
+        }
+        let query = REQUIRED.map(|p| format!("permissions={p}")).join("&");
+        let reply = get(format!("{bucket}/iam/testPermissions?{query}")).await?;
+        Ok(reply["permissions"].as_array().is_some_and(|grants| {
+            REQUIRED
+                .iter()
+                .all(|wanted| grants.iter().any(|p| p == wanted))
+        }))
+    };
+    let allowed = probe.await.ok()?;
+    *cached = Some((allowed, Instant::now()));
     allowed.then_some(StagingAllowed(()))
 }
 
@@ -163,6 +174,7 @@ pub(super) enum Reply {
     Ambiguous,
     Rejected(StatusCode),
     Deferred(StatusCode),
+    Unsent(eyre::Report),
 }
 
 pub(super) async fn publish(
@@ -201,6 +213,7 @@ pub(super) async fn publish(
     {
         Post::Response(reply) => reply,
         Post::Deferred(status) => return Ok(Reply::Deferred(status)),
+        Post::Unsent(err) => return Ok(Reply::Unsent(err)),
         Post::Ambiguous => return Ok(Reply::Ambiguous),
     };
     if reply.status.is_success() {

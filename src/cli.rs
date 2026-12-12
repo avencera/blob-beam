@@ -951,6 +951,9 @@ fn cleanup_message(outcome: &UploadOutcome, pending: &crate::upload::CleanupRef)
         crate::upload::CleanupRef::Sidecar(_) => {
             format!("{status}, but the local receipt could not be saved")
         }
+        crate::upload::CleanupRef::GcsJournalAndSidecar { journal, .. } => format!(
+            "{status}, GCS cleanup pending in {journal} (use uploads abort --include-journaled) and the local receipt could not be saved"
+        ),
     }
 }
 
@@ -1022,7 +1025,11 @@ fn print_upload(report: &UploadReport) {
         UploadOutcome::Unknown { reason } => format!("unknown: {object}: {reason}"),
     };
     println!("{line}");
-    if let Some(crate::upload::CleanupRef::GcsJournal(name)) = &report.cleanup_pending {
+    if let Some(
+        crate::upload::CleanupRef::GcsJournal(name)
+        | crate::upload::CleanupRef::GcsJournalAndSidecar { journal: name, .. },
+    ) = &report.cleanup_pending
+    {
         eprintln!(
             "GCS cleanup pending in {name}, use uploads list and uploads abort --include-journaled"
         );

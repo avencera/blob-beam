@@ -224,11 +224,14 @@ Preparation selects a candidate. The uploader checks bucket policy before
 starting a guarded multipart upload. The report gives the method actually used.
 `CleanupRef::GcsJournal` identifies pending cleanup separately from the receipt.
 
-Use `uploader.list_gcs_uploads(&bucket, "data/", 100).await?` to list up to
-100 pages plus local obligations. Pass a selected entry to
-`uploader.abort_gcs_upload(&bucket, &entry, false).await?`. The final argument
-controls whether to include journaled work. A return value of `false` means
-the uploader kept the entry. A held lock returns an error.
+Use `uploader.list_gcs_uploads(&bucket, "data/", 100).await?` to scan up to
+100 remote listing pages and merge local obligations. `100` limits the remote
+scan rather than truncating the response: if page 100 still carries a
+continuation marker, the call returns an error (and returns neither partial
+pages nor local obligations); narrow the prefix or raise the page limit. Pass
+a selected entry to `uploader.abort_gcs_upload(&bucket, &entry, false).await?`.
+The final argument controls whether to include journaled work. A return value
+of `false` means the uploader kept the entry. A held lock returns an error.
 
 ## Inspecting and cleaning up objects
 

@@ -454,6 +454,22 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
     assert!(!String::from_utf8_lossy(&logs.stderr).contains(&id));
     drop(interrupted);
     assert_eq!(check_state(dir.path(), &id), 1);
+    // seed parts 2..=1000 in the saved journal so the 1,001-part pagination check stays fast
+    let state_file = fs::read_dir(dir.path().join("state"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    let part1 = saved["parts"]["1"].clone();
+    let parts_map = saved["parts"].as_object_mut().unwrap();
+    for n in 2..=1000u16 {
+        let mut entry = part1.clone();
+        entry["number"] = json!(n);
+        entry["etag"] = json!(format!("\"a&amp{n}\""));
+        parts_map.insert(n.to_string(), entry);
+    }
+    fs::write(&state_file, serde_json::to_vec(&saved).unwrap()).unwrap();
     let (u, b, j) = setup(
         server.addr(),
         dir.path(),
@@ -490,10 +506,11 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
             req.ok(&body).await;
         }
         let mut crc = first;
-        for n in 2..=1001 {
-            let next = server.part(n).await;
-            crc = crc.combine(next, if n == 1001 { 1 } else { PART });
+        for _ in 2..=1000 {
+            crc = crc.combine(first, PART);
         }
+        let last = server.part(1001).await;
+        crc = crc.combine(last, 1);
         let req = server.request("POST").await;
         let xml = std::str::from_utf8(&req.body).unwrap();
         assert_eq!(xml.matches("<Part>").count(), 1001);
@@ -510,8 +527,8 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
     };
     let (result, ()) = tokio::join!(u.upload(&j), serve);
     let report = result.unwrap();
-    assert_eq!(report.parts_resumed, 1);
-    assert_eq!(report.sent_bytes, LEN - PART);
+    assert_eq!(report.parts_resumed, 1000);
+    assert_eq!(report.sent_bytes, 1);
     assert_eq!(report.confirmed_bytes, LEN);
     assert_eq!(check_state(dir.path(), &id), 0);
 }
@@ -1174,4 +1191,225 @@ async fn source_change_while_checking_skip_has_no_obligation() {
     });
     assert!(result.unwrap_err().to_string().contains("changed"));
     assert_eq!(check_state(dir.path(), "unused"), 0);
+}
+
+#[tokio::test]
+async fn resumed_parts_release_hash_ahead_budget_for_following_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let id = rand::random::<u128>().to_string();
+    let provider = GcsTokenProvider::static_token(BearerToken::parse("tok").unwrap());
+    let transport =
+        Transport::with_gcs_write_emulator(transport_config(), server.addr(), &provider).unwrap();
+    let mut cfg = config_in(
+        StateDir::new(dir.path().join("state")).unwrap(),
+        PART * 4,
+        4096,
+    );
+    cfg.retry.max_retries = 1;
+    cfg.checkpoint_interval = Duration::from_millis(1);
+    let u = Uploader::with_transport(transport, cfg, upload::silent());
+    let bucket = GcsBucketTarget::new(
+        "bucket".parse().unwrap(),
+        GcsAuth::Bearer(BearerAuth::Provider(provider)),
+    );
+    let path_a = dir.path().join("a");
+    let path_b = dir.path().join("b");
+    fs::write(&path_a, vec![0x41; SIZE as usize]).unwrap();
+    fs::write(&path_b, vec![0x42; 1024]).unwrap();
+    let digest_key = upload::MetadataName::new("blake3").unwrap();
+    let job_a = UploadJob {
+        source: UploadSource::open(&path_a).unwrap(),
+        target: UploadTarget::gcs(
+            bucket.object(KEY.parse().unwrap()),
+            GcsWritePolicy::Write(WritePrecondition::Unconditional),
+        ),
+        metadata: ObjectMetadata::new(),
+        digest: ContentDigest::Metadata {
+            key: digest_key.clone(),
+        },
+    };
+    let job_b = UploadJob {
+        source: UploadSource::open(&path_b).unwrap(),
+        target: UploadTarget::gcs(
+            bucket.object("data/small".parse().unwrap()),
+            GcsWritePolicy::Write(WritePrecondition::Unconditional),
+        ),
+        metadata: ObjectMetadata::new(),
+        digest: ContentDigest::Metadata { key: digest_key },
+    };
+
+    // persist parts 1 and 2, then interrupt before part 3 finishes
+    let prep_a = u.prepare(job_a.clone()).unwrap();
+    let mut marker = String::new();
+    let mut p1 = None;
+    let mut p2 = None;
+    let (first_run, ()) = tokio::join!(u.upload(&prep_a), async {
+        let req = server.request("POST").await;
+        marker = req.headers["x-goog-meta-blob-beam-write"].clone();
+        req.ok(&format!(
+            "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+        ))
+        .await;
+        let mut p3 = None;
+        while p1.is_none() || p2.is_none() {
+            let req = server.request("PUT").await;
+            let crc = Crc32c::of(&req.body);
+            if req.path.contains("?partNumber=1&uploadId=") {
+                req.reply(
+                    200,
+                    &format!("ETag: \"a&amp1\"\r\nx-goog-hash: crc32c={crc}\r\n"),
+                    "",
+                )
+                .await;
+                p1 = Some(crc);
+            } else if req.path.contains("?partNumber=2&uploadId=") {
+                req.reply(
+                    200,
+                    &format!("ETag: \"a&amp2\"\r\nx-goog-hash: crc32c={crc}\r\n"),
+                    "",
+                )
+                .await;
+                p2 = Some(crc);
+            } else {
+                assert!(req.path.contains("?partNumber=3&uploadId="));
+                p3 = Some(req);
+            }
+        }
+        // fail part 3 so the journal keeps parts 1 and 2
+        let first_p3 = match p3 {
+            Some(req) => req,
+            None => server.request("PUT").await,
+        };
+        assert!(first_p3.path.contains("?partNumber=3&uploadId="));
+        first_p3.reply(500, "", "").await;
+        let second_p3 = server.request("PUT").await;
+        assert!(second_p3.path.contains("?partNumber=3&uploadId="));
+        second_p3.reply(500, "", "").await;
+    });
+    assert!(first_run.is_err());
+    let part_crcs = [p1.unwrap(), p2.unwrap()];
+
+    // second run: hash_ahead_bytes is smaller than SIZE so file B is blocked until file A
+    // releases its resumed 2 * PART bytes before part 3 finishes
+    let plan = upload::UploadPlan {
+        jobs: vec![job_a, job_b],
+        ..Default::default()
+    };
+    let options = upload::BulkUploadOptions {
+        hash_ahead_bytes: PART,
+        ..Default::default()
+    };
+    let (bulk, ()) = tokio::join!(u.upload_plan(&plan, options), async {
+        server.listing(&id).await;
+        let list_parts = server.request("GET").await;
+        assert!(list_parts.path.contains(&format!("?uploadId={id}")));
+        list_parts
+            .ok(&format!(
+                "<ListPartsResult><UploadId>{id}</UploadId><IsTruncated>false</IsTruncated>\
+                 <Part><PartNumber>1</PartNumber><ETag>&quot;a&amp;amp1&quot;</ETag><Size>{PART}</Size></Part>\
+                 <Part><PartNumber>2</PartNumber><ETag>&quot;a&amp;amp2&quot;</ETag><Size>{PART}</Size></Part>\
+                 </ListPartsResult>"
+            ))
+            .await;
+
+        // hold file A's part 3 while waiting for file B to start uploading
+        let first_put = server.request("PUT").await;
+        let second_put = server.request("PUT").await;
+        let (part3, small) = if first_put.path.contains("?partNumber=3&uploadId=") {
+            (first_put, second_put)
+        } else {
+            (second_put, first_put)
+        };
+        assert!(part3.path.contains(&format!("?partNumber=3&uploadId={id}")));
+        assert_eq!(small.path, "/bucket/data/small");
+
+        // finish file B before releasing file A's part 3
+        let small_crc = Crc32c::of(&small.body);
+        let small_len = small.body.len();
+        small
+            .reply(
+                200,
+                &format!(
+                    "x-goog-generation: 21\r\nx-goog-stored-content-length: {small_len}\r\nx-goog-hash: crc32c={small_crc}\r\n"
+                ),
+                "",
+            )
+            .await;
+
+        let part3_crc = Crc32c::of(&part3.body);
+        part3
+            .reply(
+                200,
+                &format!("ETag: \"a&amp3\"\r\nx-goog-hash: crc32c={part3_crc}\r\n"),
+                "",
+            )
+            .await;
+
+        let complete = server.request("POST").await;
+        complete
+            .ok("<CompleteMultipartUploadResult><ETag>opaque</ETag></CompleteMultipartUploadResult>")
+            .await;
+        let full_crc = part_crcs[0]
+            .combine(part_crcs[1], PART)
+            .combine(part3_crc, SIZE - 2 * PART);
+        server
+            .request("GET")
+            .await
+            .ok(&object(KEY, &marker, 22, SIZE, full_crc).to_string())
+            .await;
+    });
+    let report = bulk.unwrap();
+    assert_eq!(report.objects.len(), 2);
+    assert_eq!(report.objects[0].parts_resumed, 2);
+    assert_eq!(check_state(dir.path(), &id), 0);
+}
+
+#[tokio::test]
+async fn staged_initiating_abort_cleans_temporary_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new().await;
+    let (u, b, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+    let id = rand::random::<u128>().to_string();
+    let mut stage_key = String::new();
+    let (first, ()) = tokio::join!(u.upload(&j), async {
+        server.policy().await;
+        let req = server.request("POST").await;
+        let marker = req.headers["x-goog-meta-blob-beam-write"].clone();
+        stage_key = format!(".blob-beam-tmp/{marker}/0");
+        assert_eq!(req.path, format!("/bucket/{stage_key}?uploads"));
+        // drop the initiation reply so the journal stays in Phase::Initiating
+        drop(req);
+    });
+    assert!(first.is_err());
+    assert_eq!(check_state(dir.path(), &id), 1);
+
+    let (rows, ()) = tokio::join!(u.list_gcs_uploads(&b, "data/", 2), async {
+        server
+            .request("GET")
+            .await
+            .ok("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")
+            .await;
+    });
+    let rows = rows.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, GcsUploadKind::Initiating);
+    assert_eq!(rows[0].key, KEY);
+
+    let (aborted, ()) = tokio::join!(u.abort_gcs_upload(&b, &rows[0], true), async {
+        let list_req = server.request("GET").await;
+        assert!(list_req.path.contains(".blob-beam-tmp"));
+        list_req
+            .ok(&format!(
+                "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>\
+                 <Upload><Key>{stage_key}</Key><UploadId>{id}</UploadId>\
+                 <Initiated>2026-12-11T00:00:00Z</Initiated></Upload></ListMultipartUploadsResult>"
+            ))
+            .await;
+        let del = server.request("DELETE").await;
+        assert_eq!(del.path, format!("/bucket/{stage_key}?uploadId={id}"));
+        del.reply(204, "", "").await;
+    });
+    assert!(aborted.unwrap());
+    assert_eq!(check_state(dir.path(), &id), 0);
 }

@@ -308,9 +308,30 @@ impl Plan {
     }
 }
 
+fn resumable_allowed(uploader: &Uploader, policy: GcsWritePolicy) -> bool {
+    uploader.pool_fits(CHUNK)
+        && (GUARDED_RESUMABLE
+            || matches!(
+                policy,
+                GcsWritePolicy::SkipIfChecksumMatches
+                    | GcsWritePolicy::Write(WritePrecondition::Unconditional)
+            ))
+}
+
 pub(super) fn multipart(uploader: &Uploader, len: u64) -> bool {
     let single = uploader.config().single_put_max.get().min(SINGLE);
     !(len <= single && uploader.pool_fits(len) || len <= CHUNK && uploader.pool_fits(CHUNK))
+}
+
+pub(super) fn multipart_for_report(uploader: &Uploader, len: u64, policy: GcsWritePolicy) -> bool {
+    if !multipart(uploader, len) {
+        return false;
+    }
+    match PartPlan::power_of_two(len, uploader.config().budget.part_size(), Provider::Gcs) {
+        Ok(layout) if uploader.pool_fits(layout.part_size().min(len)) => true,
+        // fall back to 8 MiB resumable when XML multipart cannot fit within 10,000 parts in memory
+        _ => !resumable_allowed(uploader, policy),
+    }
 }
 
 pub(super) fn prepare(
@@ -328,39 +349,57 @@ pub(super) fn prepare(
     } else if multipart(uploader, len) {
         let cfg = uploader.config();
         let layout = match terms.part_size {
-            Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs)?,
+            Some(n) => PartPlan::with_exact_part_size(len, n, Provider::Gcs),
             None if job.digest.is_report() || cfg.gcs_sidecars.is_some() => {
-                PartPlan::power_of_two(len, cfg.budget.part_size(), Provider::Gcs)?
+                PartPlan::power_of_two(len, cfg.budget.part_size(), Provider::Gcs)
             }
-            None => PartPlan::new(len, cfg.budget.part_size(), Provider::Gcs)?,
+            None => PartPlan::new(len, cfg.budget.part_size(), Provider::Gcs),
         };
-        let bytes = layout.part_size().min(len);
-        ensure!(
-            uploader.pool_fits(bytes),
-            "GCS multipart upload needs {bytes} bytes per buffer within 10,000 parts"
-        );
-        workers = usize::from(layout.count())
-            .min(
-                uploader
-                    .transport()
-                    .config()
-                    .connections
-                    .get()
-                    .saturating_mul(2),
-            )
-            .min(uploader.inner.pool.buffers_of(bytes) as usize)
-            .max(1);
-        let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
-            PartReads::Buffered
-        } else {
-            job.source.part_reads(cfg.read_mode, layout.part_size())
-        };
-        let method = if plan.condition() == WritePrecondition::Unconditional {
-            UploadMethod::Multipart { plan: layout }
-        } else {
-            UploadMethod::Composed { plan: layout }
-        };
-        (method, reads)
+        match layout {
+            Ok(layout) if uploader.pool_fits(layout.part_size().min(len)) => {
+                let bytes = layout.part_size().min(len);
+                workers = usize::from(layout.count())
+                    .min(
+                        uploader
+                            .transport()
+                            .config()
+                            .connections
+                            .get()
+                            .saturating_mul(2),
+                    )
+                    .min(uploader.inner.pool.buffers_of(bytes) as usize)
+                    .max(1);
+                let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
+                    PartReads::Buffered
+                } else {
+                    job.source.part_reads(cfg.read_mode, layout.part_size())
+                };
+                let method = if plan.condition() == WritePrecondition::Unconditional {
+                    UploadMethod::Multipart { plan: layout }
+                } else {
+                    UploadMethod::Composed { plan: layout }
+                };
+                (method, reads)
+            }
+            outcome => {
+                if plan.allow_resumable(uploader).is_ok() {
+                    let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
+                        PartReads::Buffered
+                    } else {
+                        job.source.part_reads(cfg.read_mode, CHUNK)
+                    };
+                    (UploadMethod::Resumable { chunk_size: CHUNK }, reads)
+                } else if plan.condition() != WritePrecondition::Unconditional {
+                    return Err(ConditionalWriteUnavailable.into());
+                } else {
+                    let layout = outcome?;
+                    let bytes = layout.part_size().min(len);
+                    bail!(
+                        "GCS multipart upload needs {bytes} bytes per buffer within 10,000 parts"
+                    );
+                }
+            }
+        }
     } else {
         plan.allow_resumable(uploader)?;
         let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
@@ -391,11 +430,10 @@ pub(super) fn buffer_size(uploader: &Uploader, job: &PreparedUpload, layout: Par
         };
         layout
             .part_size()
-            .min(size)
             .max(fallback)
             .min(uploader.config().budget.memory())
     } else {
-        layout.part_size().min(layout.len())
+        layout.part_size()
     }
 }
 
@@ -415,18 +453,19 @@ pub(super) async fn file(
     let name = journal::job_name(&plan.target, source);
     match init.prepared.method {
         UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
+            let has_obligation = journal::Record::has_obligation(dir, &name)?;
             let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
                 tokio::select! {
                     biased;
                     () = signal.wait_stopped() => return Ok(SessionRun::Interrupted),
-                    eligible = compose::eligible(&init.uploader, &plan.target) => eligible,
+                    eligible = compose::eligible(&init.uploader, &plan.target, has_obligation) => eligible,
                 }
             } else {
                 None
             };
             if matches!(init.prepared.method, UploadMethod::Multipart { .. })
                 || permit.is_some()
-                || journal::Record::has_obligation(dir, &name)?
+                || has_obligation
             {
                 return mpu::file(init, lane, signal, layout, permit, &name).await;
             }
@@ -578,6 +617,7 @@ impl Origin<'_> {
 enum Post {
     Response(Box<WriteResponse>),
     Deferred(StatusCode),
+    Unsent(eyre::Report),
     Ambiguous,
 }
 
@@ -702,12 +742,32 @@ impl Publication {
     async fn post(&mut self, url: &RedactedUrl, headers: HeaderMap, body: WriteBody) -> Post {
         let policy = &self.uploader.config().retry;
         let mut attempt = 0;
+        let mut last_status = None;
         loop {
+            if self.is_stopped() {
+                return match last_status {
+                    Some(status) => Post::Deferred(status),
+                    None => Post::Unsent(eyre!("GCS upload stopped")),
+                };
+            }
+            if let Auth::Bearer(BearerAuth::Provider(provider)) = &self.endpoint.auth
+                && let Err(err) = provider.token().await
+            {
+                return Post::Unsent(err.into());
+            }
             let mut req =
                 WriteRequest::new(WriteMethod::Post, url, &self.endpoint.auth, body.clone());
             req.headers = headers.clone();
-            let Ok(reply) = self.send_unstoppable(req).await else {
-                return Post::Ambiguous;
+            // send() checks stop only while waiting for a request slot and drains admitted POSTs
+            let reply = match self.send(req).await {
+                Ok(Some((reply, _))) => reply,
+                Ok(None) => {
+                    return match last_status {
+                        Some(status) => Post::Deferred(status),
+                        None => Post::Unsent(eyre!("GCS upload stopped")),
+                    };
+                }
+                Err(_) => return Post::Ambiguous,
             };
             if !(reply.status == StatusCode::TOO_MANY_REQUESTS
                 || reply.has_transient_token_error()
@@ -716,6 +776,7 @@ impl Publication {
             {
                 return Post::Response(Box::new(reply));
             }
+            last_status = Some(reply.status);
             if attempt >= policy.max_retries {
                 return Post::Deferred(reply.status);
             }
@@ -1005,14 +1066,11 @@ mod tests {
                 signal.stop_only();
                 socket
             };
-            let (reply, _socket) = tokio::join!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    file(init, None, signal.clone())
-                ),
-                stopped
-            );
-            assert!(matches!(reply, Ok(Ok(SessionRun::Interrupted))));
+            let (reply, _socket) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(file(init, None, signal.clone()), stopped)
+            })
+            .await?;
+            assert!(matches!(reply, Ok(SessionRun::Interrupted)));
             assert!(!state.exists() || std::fs::read_dir(state)?.next().is_none());
         }
         Ok(())
@@ -1037,5 +1095,108 @@ mod tests {
         let target = UploadTarget::gcs(t, GcsWritePolicy::SkipIfChecksumMatches);
         assert_eq!(target.comparison(), UploadChecksum::Crc32c);
         assert_eq!(target.to_string(), "gs://bucket/key");
+    }
+
+    #[test]
+    fn large_file_falls_back_to_resumable_when_xml_parts_exceed_memory() -> Result<()> {
+        use crate::gcs_auth::GcsTokenProvider;
+        use crate::source::BearerToken;
+        use crate::upload::{
+            self, ContentDigest, PartSize, StateDir, UploadBudget, UploadConfig, UploadPlan,
+            UploadSource, WholeFileDigest, WholeFileDigestMode,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("huge");
+        std::fs::File::create(&path)?.set_len(80 << 30)?;
+        let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::Bearer(BearerAuth::Provider(provider)),
+        );
+
+        let mut cfg = UploadConfig::new(StateDir::new(dir.path().join("state"))?);
+        cfg.budget = UploadBudget::new(CHUNK, PartSize::new(CHUNK)?)?;
+        let uploader = Uploader::new(cfg, upload::silent())?;
+
+        for policy in [
+            GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+            GcsWritePolicy::Write(WritePrecondition::Unconditional),
+        ] {
+            let job = UploadJob {
+                target: UploadTarget::gcs(bucket.object("huge".parse()?), policy),
+                source: UploadSource::open(&path)?,
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            };
+            let prepared = uploader.prepare(job.clone())?;
+            assert_eq!(
+                prepared.method(),
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            );
+            let plan = UploadPlan {
+                jobs: vec![job],
+                whole_files: vec![WholeFileDigest {
+                    jobs: vec![0],
+                    mode: WholeFileDigestMode::Report,
+                }],
+                ..Default::default()
+            };
+            let prepared_plan = uploader.prepare_plan(&plan)?;
+            assert_eq!(
+                prepared_plan.jobs()[0].method(),
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            );
+        }
+
+        // 17 MiB guarded report upload with 9 MiB pool/part target falls back to 8 MiB resumable
+        let mid = dir.path().join("mid");
+        std::fs::File::create(&mid)?.set_len(17 << 20)?;
+        let mut nine = UploadConfig::new(StateDir::new(dir.path().join("nine"))?);
+        nine.budget = UploadBudget::new(9 << 20, PartSize::new(9 << 20)?)?;
+        let nine_uploader = Uploader::new(nine, upload::silent())?;
+        let mid_job = UploadJob {
+            target: UploadTarget::gcs(
+                bucket.object("mid".parse()?),
+                GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+            ),
+            source: UploadSource::open(&mid)?,
+            metadata: ObjectMetadata::new(),
+            digest: ContentDigest::Report,
+        };
+        assert_eq!(
+            nine_uploader.prepare(mid_job.clone())?.method(),
+            UploadMethod::Resumable { chunk_size: CHUNK }
+        );
+        let mid_plan = UploadPlan {
+            jobs: vec![mid_job],
+            whole_files: vec![WholeFileDigest {
+                jobs: vec![0],
+                mode: WholeFileDigestMode::Report,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            nine_uploader.prepare_plan(&mid_plan)?.jobs()[0].method(),
+            UploadMethod::Resumable { chunk_size: CHUNK }
+        );
+
+        // below 8 MiB neither XML multipart nor guarded resumable can fit
+        let mut tiny = UploadConfig::new(StateDir::new(dir.path().join("tiny"))?);
+        tiny.budget = UploadBudget::new(5 << 20, PartSize::new(5 << 20)?)?;
+        let tiny_uploader = Uploader::new(tiny, upload::silent())?;
+        let err = tiny_uploader
+            .prepare(UploadJob {
+                target: UploadTarget::gcs(
+                    bucket.object("huge".parse()?),
+                    GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+                ),
+                source: UploadSource::open(&path)?,
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            })
+            .unwrap_err();
+        assert!(err.downcast_ref::<ConditionalWriteUnavailable>().is_some());
+        Ok(())
     }
 }

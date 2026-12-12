@@ -510,6 +510,13 @@ pub enum CleanupRef {
     GcsJournal(String),
     /// A generation-specific receipt that could not be saved
     Sidecar(String),
+    /// Both a GCS journal cleanup and a local sidecar receipt write remain pending
+    GcsJournalAndSidecar {
+        /// Pending GCS journal name
+        journal: String,
+        /// Sidecar receipt filename that could not be saved
+        sidecar: String,
+    },
 }
 
 /// What one upload did
