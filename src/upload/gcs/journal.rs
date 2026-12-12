@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use eyre::{Result, ensure, eyre};
+use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -660,12 +661,26 @@ impl ShardRecord {
         uploader: &super::Uploader,
         bucket: &GcsBucketTarget,
     ) -> Result<()> {
-        let mut error = None;
-        for (i, shard) in self.shards.iter().enumerate() {
-            let result = async {
-                let target = self.stage(bucket, i)?;
-                let pin = shard.proof.as_ref().map(|p| p.generation);
-                let info = match super::head(uploader, &target, pin).await? {
+        let concurrency = uploader.transport().config().connections.get().clamp(1, 32);
+        let tasks = self
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(i, shard)| {
+                Ok((
+                    self.stage(bucket, i)?,
+                    shard.proof.as_ref().map(|p| p.generation),
+                    shard.marker.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut results = stream::iter(tasks)
+            .map(|(target, generation, marker)| async move {
+                // proven shards carry the exact generation created under IfAbsent for this unique path
+                if let Some(generation) = generation {
+                    return super::delete_generation(uploader, &target, generation, true).await;
+                }
+                let info = match super::head(uploader, &target, None).await? {
                     super::ObjectReply::Missing(_) => return Ok(()),
                     reply => reply.into_found()?,
                 };
@@ -673,16 +688,14 @@ impl ShardRecord {
                     info.metadata
                         .get(super::WRITE_MARKER_NAME)
                         .map(String::as_str)
-                        == Some(shard.marker.as_str()),
+                        == Some(marker.as_str()),
                     "GCS shard owner changed"
                 );
-                if let Some(proof) = &shard.proof {
-                    let range = self.layout().range(i as u8).expect("validated shard index");
-                    info.receipt()?.verify(range.end - range.start, proof.crc)?;
-                }
                 super::delete_generation(uploader, &target, info.generation, true).await
-            }
-            .await;
+            })
+            .buffer_unordered(concurrency);
+        let mut error = None;
+        while let Some(result) = results.next().await {
             if let Err(e) = result {
                 error.get_or_insert(e);
             }

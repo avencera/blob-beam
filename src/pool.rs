@@ -279,6 +279,24 @@ impl PoolBuffer {
         self.len
     }
 
+    /// Sets the logical length up to the backing allocation's capacity before refilling
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) fn set_len(&mut self, len: usize) {
+        assert!(
+            len <= self.memory.capacity,
+            "pool buffer length exceeds capacity"
+        );
+        self.len = len;
+    }
+
+    /// The initialized bytes currently in the buffer
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) fn as_slice(&mut self) -> &[u8] {
+        self.initialize();
+        // SAFETY: the first `len <= init` bytes are initialized and owned by this buffer
+        unsafe { std::slice::from_raw_parts(self.memory.ptr.as_ptr(), self.len) }
+    }
+
     /// The buffer, to fill by copying in; zeroes whatever was never written first
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         self.initialize();

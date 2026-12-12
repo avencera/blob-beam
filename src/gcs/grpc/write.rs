@@ -1,15 +1,18 @@
 //! Standard, non-appendable writes. A session ID never leaves the RPC owner
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use eyre::{ensure, eyre};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
 
-use super::pool::{Lane, PAYLOAD};
+use super::pool::Lane;
+pub(crate) use super::pool::PAYLOAD;
 use super::wire::status::{BidiWriteObjectRedirectedError, ErrorInfo};
 use super::wire::storage::{
     BidiWriteObjectRequest, Bucket, ChecksummedData, ComposeObjectRequest, DeleteObjectRequest,
@@ -100,6 +103,24 @@ pub(crate) struct Window {
     pub(crate) data: Bytes,
     pub(crate) first: u64,
     pub(crate) finish: Option<Crc32c>,
+}
+
+/// One pre-checksummed frame fed into a persistent resumable `BidiWriteObject` stream
+pub(crate) struct StreamFrame {
+    pub(crate) offset: u64,
+    pub(crate) content: Bytes,
+    pub(crate) crc: Crc32c,
+    pub(crate) finish: Option<Crc32c>,
+}
+
+/// Outcome of one persistent `BidiWriteObject` streaming attempt
+pub(crate) enum StreamAttempt {
+    /// Stream finished cleanly with a server progress or resource reply
+    Done(Progress),
+    /// Interrupted before dispatch or cancelled before `finish_write` was sent
+    Interrupted,
+    /// Auth refreshed, ALTS fell back to TLS, or server redirected; query status and resume
+    Resume,
 }
 
 impl Window {
@@ -266,6 +287,10 @@ impl Write {
         matches!(self.first, FirstMessage::UploadId(_))
     }
 
+    pub(crate) fn confirmed(&self) -> u64 {
+        self.confirmed
+    }
+
     pub(crate) async fn cancel(&self) -> Result<(), AttemptError> {
         let FirstMessage::UploadId(id) = &self.first else {
             return Ok(());
@@ -288,25 +313,38 @@ impl Write {
         }
     }
 
-    fn accept(&mut self, status: WriteStatus, window: &Window) -> eyre::Result<Progress> {
+    fn accept_until(
+        &mut self,
+        status: WriteStatus,
+        limit: u64,
+        allow_complete: bool,
+    ) -> eyre::Result<Progress> {
         match status {
             WriteStatus::PersistedSize(n) => {
                 let next = u64::try_from(n)?;
                 ensure!(
-                    (self.confirmed..=window.end()).contains(&next),
+                    (self.confirmed..=limit).contains(&next),
                     "GCS offset outside replay window"
                 );
                 self.confirmed = next;
                 Ok(Progress::Persisted(next))
             }
             WriteStatus::Resource(obj) => {
-                ensure!(window.finish.is_some(), "GCS published an incomplete write");
+                ensure!(allow_complete, "GCS published an incomplete write");
                 Ok(Progress::Complete(obj))
             }
         }
     }
 
-    pub(crate) async fn query(&mut self, window: &Window) -> Result<Progress, QueryError> {
+    fn accept(&mut self, status: WriteStatus, window: &Window) -> eyre::Result<Progress> {
+        self.accept_until(status, window.end(), window.finish.is_some())
+    }
+
+    pub(crate) async fn query_until(
+        &mut self,
+        limit: u64,
+        allow_complete: bool,
+    ) -> Result<Progress, QueryError> {
         let FirstMessage::UploadId(id) = &self.first else {
             unreachable!("only resumable writes have status")
         };
@@ -334,7 +372,205 @@ impl Write {
         let status = r
             .write_status
             .ok_or_else(|| QueryError::Protocol(eyre!("missing GCS write status")))?;
-        self.accept(status, window).map_err(QueryError::Protocol)
+        self.accept_until(status, limit, allow_complete)
+            .map_err(QueryError::Protocol)
+    }
+
+    pub(crate) async fn query(&mut self, window: &Window) -> Result<Progress, QueryError> {
+        self.query_until(window.end(), window.finish.is_some())
+            .await
+    }
+
+    /// Streams one continuous resumable `BidiWriteObject` attempt from pre-checksummed frames
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_stream(
+        &mut self,
+        size: u64,
+        frames: mpsc::Receiver<StreamFrame>,
+        sent_finish: Arc<AtomicBool>,
+        local_error: Arc<Notify>,
+        count: Arc<dyn Fn(u64) + Send + Sync>,
+        stop: Option<&FailureSignal>,
+        tls_refreshed: &mut bool,
+        redirects: &mut u32,
+        retries: &mut u32,
+    ) -> Result<StreamAttempt, Error> {
+        debug_assert!(self.resumable());
+        if stop.is_some_and(FailureSignal::is_stopped) {
+            return Ok(StreamAttempt::Interrupted);
+        }
+        let client = self.client.clone();
+        let token = client.token().await.map_err(before_send)?;
+        let route = params(&self.bucket, true, self.routing.as_deref());
+        let acquire = client.acquire(Lane::Data, &self.bucket, "BidiWriteObject", &route);
+        let mut call = if let Some(stop) = stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(StreamAttempt::Interrupted),
+                acquired = acquire => acquired,
+            }
+        } else {
+            acquire.await
+        }
+        .map_err(before_send)?;
+        let ready = if let Some(stop) = stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(StreamAttempt::Interrupted),
+                result = client.ready(&mut call.grpc) => result,
+            }
+        } else {
+            client.ready(&mut call.grpc).await
+        };
+        ready.map_err(before_send)?;
+        if stop.is_some_and(FailureSignal::is_stopped) {
+            return Ok(StreamAttempt::Interrupted);
+        }
+        call.start(true);
+        let actual = call.route();
+        let metrics = client.pool.metrics.clone();
+        let progress = count.clone();
+        let activity = Arc::new(Notify::new());
+        let sent = activity.clone();
+        let finish_flag = sent_finish.clone();
+        let mut first = Some(self.first.clone());
+        let messages = ReceiverStream::new(frames).map(move |frame| {
+            let len = frame.content.len() as u64;
+            if frame.finish.is_some() {
+                finish_flag.store(true, Ordering::Release);
+            }
+            metrics.write(actual, len);
+            progress(len);
+            sent.notify_one();
+            BidiWriteObjectRequest {
+                first_message: first.take(),
+                write_offset: frame.offset as i64,
+                checksummed_data: Some(ChecksummedData {
+                    content: frame.content,
+                    crc32c: Some(frame.crc.value()),
+                }),
+                object_checksums: frame.finish.map(|c| ObjectChecksums {
+                    crc32c: Some(c.value()),
+                }),
+                state_lookup: false,
+                flush: false,
+                finish_write: frame.finish.is_some(),
+            }
+        });
+        let req = request(messages, &route, token.as_ref());
+        let mut last = None;
+        let stopped_early = {
+            let transfer = async {
+                let mut replies = call
+                    .grpc
+                    .streaming(
+                        req,
+                        path("BidiWriteObject"),
+                        ProstCodec::<_, WriteResponse>::default(),
+                    )
+                    .await
+                    .map_err(RpcError::Status)?
+                    .into_inner();
+                while let Some(reply) = replies.message().await.map_err(RpcError::Status)? {
+                    if matches!(last, Some(Progress::Complete(_))) {
+                        return Err(AttemptError::fatal(eyre!("extra write reply")).into());
+                    }
+                    if let Some(status) = reply.write_status {
+                        let allow_complete = sent_finish.load(Ordering::Acquire);
+                        last = Some(
+                            self.accept_until(status, size, allow_complete)
+                                .map_err(AttemptError::Fatal)?,
+                        );
+                        activity.notify_one();
+                    }
+                }
+                if let Ok(Some(metadata)) = replies.trailers().await {
+                    call.report(&metadata)
+                }
+                Ok::<_, RpcError>(())
+            };
+            let stop_fut = async {
+                if let Some(stop) = stop {
+                    stop.wait_stopped().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(transfer, stop_fut);
+            loop {
+                tokio::select! {
+                    result = &mut transfer => break Ok(result),
+                    () = activity.notified() => continue,
+                    () = local_error.notified() => break Err(false),
+                    () = &mut stop_fut, if !sent_finish.load(Ordering::Acquire) => break Err(true),
+                    () = tokio::time::sleep(client.pool.timeout) =>
+                        break Ok(Err(RpcError::Status(Status::deadline_exceeded("GCS write stalled")))),
+                }
+            }
+        };
+        drop(call.permit);
+        let result = match stopped_early {
+            Ok(result) => result,
+            Err(_) => return Ok(StreamAttempt::Interrupted),
+        };
+        if call.backend.is_some()
+            && let Err(RpcError::Status(s)) = &result
+        {
+            log::debug!(target:"blob_beam::directpath","write {}",s.code() as i32);
+        }
+        if let Some(backend) = &call.backend
+            && let Err(RpcError::Status(s)) = &result
+            && (super::transient(s.code()) || s.code() == Code::Unauthenticated)
+        {
+            backend.failed(s.code())
+        }
+        match result {
+            Ok(()) => last
+                .map(StreamAttempt::Done)
+                .ok_or_else(|| Error::Attempt(AttemptError::transient("missing GCS write reply"))),
+            Err(RpcError::Status(_)) if matches!(last, Some(Progress::Complete(_))) => {
+                Err(AttemptError::transient("lost GCS write trailers").into())
+            }
+            Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated => {
+                if call.backend.is_some() {
+                    if client.pool.strict {
+                        return Err(classify(RpcError::Status(s), self.guarded));
+                    }
+                    self.client.direct = None;
+                    self.routing = None;
+                    self.client.token().await?;
+                } else {
+                    if *tls_refreshed {
+                        return Err(classify(RpcError::Status(s), self.guarded));
+                    }
+                    *tls_refreshed = true;
+                    self.client.refresh(token.as_ref()).await?;
+                }
+                *retries += 1;
+                Ok(StreamAttempt::Resume)
+            }
+            Err(RpcError::Status(s)) if s.code() == Code::Aborted && *redirects < 3 => {
+                let Some(r) = detail::<BidiWriteObjectRedirectedError>(
+                    &s,
+                    "google.storage.v2.BidiWriteObjectRedirectedError",
+                )
+                .filter(|r| {
+                    r.write_handle.is_none()
+                        && r.generation.is_none()
+                        && r.routing_token.as_ref().is_some_and(|t| !t.is_empty())
+                }) else {
+                    return Err(failure(Code::Aborted).into());
+                };
+                self.routing = r.routing_token;
+                *redirects += 1;
+                *retries += 1;
+                Ok(StreamAttempt::Resume)
+            }
+            Err(RpcError::Status(s)) if last.is_some() && s.code() == Code::ResourceExhausted => {
+                Err(failure(s.code()).into())
+            }
+            Err(e) => Err(classify(e, self.guarded)),
+        }
     }
 
     pub(crate) async fn send(

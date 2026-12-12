@@ -53,6 +53,7 @@ enum Mode {
     Throttle,
     Busy,
     Cleanup,
+    MidShardFault,
 }
 #[derive(Default)]
 struct State {
@@ -60,11 +61,15 @@ struct State {
     sessions: BTreeMap<String, (Object, Vec<u8>)>,
     objects: BTreeMap<String, Object>,
     starts: Vec<String>,
+    bidi_writes: usize,
+    queries: usize,
+    gets: usize,
     deletes: usize,
     cancels: usize,
     compose: usize,
     probes: usize,
     peak: usize,
+    faulted: bool,
     resume: Arc<Notify>,
 }
 
@@ -137,6 +142,7 @@ async fn serve(
             let gate = hold.clone();
             let response = rpc(req, move |v: Vec<BidiWriteObjectRequest>| {
                 let mut s = state.lock().unwrap();
+                s.bidi_writes += 1;
                 let Some(FirstMessage::UploadId(id)) = &v[0].first_message else {
                     panic!()
                 };
@@ -148,15 +154,24 @@ async fn serve(
                     data.extend_from_slice(&d.content);
                 }
                 let last = v.last().unwrap();
-                if !last.finish_write {
-                    if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
-                        *gate.lock().unwrap() = Some(s.resume.clone());
-                    }
-                    let end = data.len();
+                if s.mode == Mode::MidShardFault && obj.name.ends_with("/1") && !s.faulted {
+                    s.faulted = true;
+                    // persist only the first 4 MiB and drop the stream so QueryWriteStatus must resume
+                    data.truncate(4 << 20);
+                    s.sessions.insert(id.clone(), (obj, data));
+                    return vec![Err(Status::unavailable("mid-shard drop"))];
+                }
+                if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
+                    *gate.lock().unwrap() = Some(s.resume.clone());
                     s.sessions.insert(id.clone(), (obj, data));
                     if s.mode == Mode::Throttle {
                         return vec![Err(Status::resource_exhausted("busy"))];
                     }
+                    return vec![Err(Status::unavailable("held"))];
+                }
+                if !last.finish_write {
+                    let end = data.len();
+                    s.sessions.insert(id.clone(), (obj, data));
                     return vec![Ok(offset(end as i64))];
                 }
                 obj.generation = 101 + s.starts.iter().position(|n| *n == obj.name).unwrap() as i64;
@@ -175,9 +190,22 @@ async fn serve(
             pause = hold.lock().unwrap().take();
             response
         }
+        "QueryWriteStatus" => {
+            rpc(req, move |v: Vec<UploadId>| {
+                let mut s = state.lock().unwrap();
+                s.queries += 1;
+                let id = &v[0].upload_id;
+                let Some((_, data)) = s.sessions.get(id) else {
+                    return vec![Err(Status::not_found("expired"))];
+                };
+                vec![Ok(offset(data.len() as i64))]
+            })
+            .await
+        }
         "GetObject" => {
             rpc(req, move |v: Vec<GetObjectRequest>| {
-                let s = state.lock().unwrap();
+                let mut s = state.lock().unwrap();
+                s.gets += 1;
                 let r = &v[0];
                 let obj = s
                     .objects
@@ -373,6 +401,11 @@ async fn publish_settle_conflict_and_policy_fallback() -> Result<()> {
             assert_eq!(s.compose, 0);
         } else {
             assert_eq!((s.peak, s.deletes, s.compose), (2, 2, 1));
+            // each shard streams over one persistent BidiWriteObject RPC and skips HEAD during proven cleanup
+            assert_eq!(s.bidi_writes, 2);
+            if mode == Mode::Normal {
+                assert_eq!(s.gets, 0);
+            }
             assert!(!s.objects.keys().any(|k| k.starts_with(".blob-beam-tmp/")));
         }
         if mode == Mode::Conflict {
@@ -663,5 +696,27 @@ async fn split_ranges_preserve_object_and_file_relative_hashes() -> Result<()> {
     assert_eq!(r.confirmed_bytes(), bytes.len() as u64);
     assert!(u.counters().peak_buffered_bytes <= 16 << 20);
     assert_eq!(state.lock().unwrap().probes, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_shard_resumes_from_query_write_status_after_mid_stream_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bytes = support::data(LEN, 91);
+    fs::write(dir.path().join("file"), &bytes)?;
+    let (addr, state) = server(Mode::MidShardFault).await;
+    let (u, j) = setup(addr, dir.path(), Mode::MidShardFault)?;
+    let report = u.upload(&j).await?;
+    let UploadOutcome::GcsUploaded { receipt, .. } = report.outcome else {
+        panic!("expected uploaded receipt, got {:?}", report.outcome);
+    };
+    assert_eq!(receipt.crc32c(), Crc32c::of(&bytes));
+    assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
+    assert!(report.cleanup_pending.is_none());
+    let s = state.lock().unwrap();
+    assert_eq!(s.bidi_writes, 3);
+    assert_eq!(s.queries, 1);
+    assert_eq!(s.deletes, 2);
+    assert_eq!(s.gets, 0);
     Ok(())
 }
