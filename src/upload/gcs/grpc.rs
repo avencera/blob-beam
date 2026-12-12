@@ -17,7 +17,7 @@ use crate::gcs::grpc::wire::storage::{
     ComposeObjectRequest, Object, ObjectChecksums, ObjectPreconditions, SourceObject,
     WriteObjectSpec,
 };
-use crate::gcs::grpc::write::{Error, Progress, Window, Write};
+use crate::gcs::grpc::write::{Error, Progress, QueryError, Window, Write};
 use crate::retry::{AttemptError, retry};
 use crate::source::Auth;
 use crate::transport::{ActiveGuard, RequestSlot};
@@ -178,7 +178,15 @@ impl Publication {
             // the pool reserves capacity for status and cancellation even when all data slots are busy
             let result = match step {
                 Step::Send => self.grpc_data(write, &window).await,
-                Step::Query => write.query(&window).await.map(Some).map_err(Error::Attempt),
+                Step::Query => match write.query(&window).await {
+                    Ok(progress) => Ok(Some(progress)),
+                    Err(QueryError::Transient(error)) => Err(Error::Attempt(error)),
+                    Err(QueryError::Refused(_)) if ambiguous && window.finish.is_some() => break,
+                    Err(QueryError::Refused(error) | QueryError::Protocol(error)) => {
+                        self.stop_plan();
+                        return Err(error);
+                    }
+                },
             };
             match result {
                 Ok(None) => return Ok(PushStep::Interrupted),

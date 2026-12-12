@@ -29,6 +29,14 @@ pub(crate) enum Error {
     Attempt(AttemptError),
 }
 
+pub(crate) enum QueryError {
+    Transient(AttemptError),
+    // the status check was refused without proving whether an ambiguous final write published
+    Refused(eyre::Report),
+    // the service returned a malformed or out-of-window status reply
+    Protocol(eyre::Report),
+}
+
 impl From<AttemptError> for Error {
     fn from(e: AttemptError) -> Self {
         Self::Attempt(e)
@@ -244,7 +252,7 @@ impl Write {
         }
     }
 
-    pub(crate) async fn query(&mut self, window: &Window) -> Result<Progress, AttemptError> {
+    pub(crate) async fn query(&mut self, window: &Window) -> Result<Progress, QueryError> {
         let FirstMessage::UploadId(id) = &self.first else {
             unreachable!("only resumable writes have status")
         };
@@ -261,12 +269,17 @@ impl Write {
         let r: WriteResponse = match result {
             Ok(reply) => reply,
             Err(RpcError::Status(s)) if s.code() == Code::NotFound => return Ok(Progress::Expired),
-            Err(e) => return Err(e.attempt()),
+            Err(e) => {
+                return Err(match e.attempt() {
+                    error @ AttemptError::Transient { .. } => QueryError::Transient(error),
+                    AttemptError::Fatal(error) => QueryError::Refused(error),
+                });
+            }
         };
         let status = r
             .write_status
-            .ok_or_else(|| AttemptError::fatal(eyre!("missing GCS write status")))?;
-        self.accept(status, window).map_err(AttemptError::Fatal)
+            .ok_or_else(|| QueryError::Protocol(eyre!("missing GCS write status")))?;
+        self.accept(status, window).map_err(QueryError::Protocol)
     }
 
     pub(crate) async fn send(

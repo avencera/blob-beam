@@ -189,7 +189,15 @@ async fn serve(
                         }
                     }
                     "source" => assert_eq!((r.generation, r.if_generation_match), (0, Some(17))),
-                    "committed" => obj = state.lock().unwrap().composed.clone().unwrap(),
+                    "committed" | "query-denied-published" => {
+                        obj = state.lock().unwrap().composed.clone().unwrap()
+                    }
+                    "query-denied-unknown" => {
+                        return vec![Err(Status::permission_denied("SECRET"))];
+                    }
+                    "query-unauth" => {
+                        return vec![Err(Status::unauthenticated("SECRET"))];
+                    }
                     _ => {}
                 }
                 if r.object == "whole-crc" {
@@ -463,6 +471,18 @@ async fn serve(
                 if name == "gone" {
                     return vec![Err(Status::not_found("expired"))];
                 }
+                if matches!(
+                    name,
+                    "query-denied-published" | "query-denied-unknown" | "nonfinal-query-denied"
+                ) {
+                    return vec![Err(Status::permission_denied("SECRET"))];
+                }
+                if name == "query-unauth" {
+                    return vec![Err(Status::unauthenticated("SECRET"))];
+                }
+                if name == "query-missing-status" {
+                    return vec![Ok(WriteResponse::default())];
+                }
                 let n = if matches!(name, "regress" | "final-regress") {
                     0
                 } else {
@@ -581,7 +601,26 @@ async fn serve(
                             )),
                         ];
                     }
-                    if msg.finish_write && matches!(obj.name.as_str(), "final-regress" | "gone") {
+                    if msg.finish_write && obj.name == "query-denied-published" {
+                        obj.size = s.persisted.len() as i64;
+                        obj.generation = 19;
+                        obj.checksums = msg.object_checksums;
+                        s.composed = Some(obj);
+                        return vec![Err(Status::unavailable("reset"))];
+                    }
+                    if msg.finish_write
+                        && matches!(
+                            obj.name.as_str(),
+                            "final-regress"
+                                | "gone"
+                                | "query-denied-unknown"
+                                | "query-unauth"
+                                | "query-missing-status"
+                        )
+                    {
+                        return vec![Err(Status::unavailable("reset"))];
+                    }
+                    if obj.name == "nonfinal-query-denied" && s.offsets.len() == 1 {
                         return vec![Err(Status::unavailable("reset"))];
                     }
                     if obj.name == "expired" && s.offsets.len() == 1 {
@@ -1382,5 +1421,43 @@ async fn compose_checks_pinned_sources_on_conflict_and_settles_lost_replies() ->
             ["ComposeObject", "GetObject"]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_final_status_check_settles_while_protocol_and_nonfinal_fail() -> eyre::Result<()> {
+    let f = Fixture::new().await;
+    assert!(matches!(
+        f.file("query-denied-published").await?,
+        UploadOutcome::GcsUploaded {
+            confirmed_by: upload::Confirmation::Head,
+            ..
+        }
+    ));
+    let calls = f.state.lock().unwrap().calls.clone();
+    assert_eq!(&calls[calls.len() - 2..], ["QueryWriteStatus", "GetObject"]);
+
+    for key in ["query-denied-unknown", "query-unauth"] {
+        let f = Fixture::new().await;
+        assert!(matches!(f.file(key).await?, UploadOutcome::Unknown { .. }));
+        let calls = f.state.lock().unwrap().calls.clone();
+        assert_eq!(calls.last().unwrap(), "GetObject");
+    }
+
+    let f = Fixture::new().await;
+    let err = f.file("query-missing-status").await.unwrap_err();
+    assert!(err.to_string().contains("missing GCS write status"));
+    assert_eq!(
+        f.state.lock().unwrap().calls.last().unwrap(),
+        "CancelResumableWrite"
+    );
+
+    let f = Fixture::new().await;
+    let err = f.file("nonfinal-query-denied").await.unwrap_err();
+    assert!(err.to_string().contains("PermissionDenied"));
+    assert_eq!(
+        f.state.lock().unwrap().calls.last().unwrap(),
+        "CancelResumableWrite"
+    );
     Ok(())
 }
