@@ -831,6 +831,8 @@ mod tests {
     /// over 64 MiB, and a second run must write the same bytes
     #[test]
     fn manifest_matches_the_bytes_on_disk() {
+        use crate::download::{KeysArgs, keys};
+
         let dir = tempfile::tempdir().unwrap();
         let gen_args = |name: &str| GenArgs {
             root: dir.path().join(name),
@@ -908,6 +910,24 @@ mod tests {
             }
         }
         assert_eq!(split_files, 3);
+
+        // gcloud must copy the exact object boundaries that the native uploader uses
+        let stage = dir.path().join("stage");
+        let staging = KeysArgs {
+            manifest: args.manifest,
+            materialize_from: Some(args.root),
+            out: Some(stage.clone()),
+            files: FileSet::All,
+        };
+        let list = keys(&staging).unwrap();
+        assert_eq!(list.lines().count(), manifest.objects.len());
+        for (key, object) in list.lines().zip(&manifest.objects) {
+            assert_eq!(key, object.key);
+            let bytes = std::fs::read(stage.join(key)).unwrap();
+            assert_eq!(bytes.len() as u64, object.size);
+            assert_eq!(blake3::hash(&bytes).to_hex().as_str(), object.blake3);
+        }
+        assert!(keys(&staging).is_err());
 
         // same seed, same bytes; the tree's bytes depend on nothing but the seed and names
         let again = generate(&gen_args("b")).unwrap();

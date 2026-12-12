@@ -30,6 +30,8 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Changed
 
+- Cloud Storage now uses HTTP in `auto` mode on Compute Engine. Use
+  `--gcs-transport grpc` to select DirectPath with TLS fallback.
 - Include `gcs_shard_size` in `UploadConfig` literals and handle
   `UploadMethod::Sharded` in exhaustive matches. XML upload administration
   requires HTTP. Explicit gRPC modes return `gcs::HttpOnlyAdministration`.

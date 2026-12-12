@@ -16,7 +16,7 @@ pub use types::{
 /// Requested Cloud Storage transport
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum GcsTransportMode {
-    /// Use HTTP for Cloud Storage, including on Compute Engine
+    /// Follow the default policy, currently HTTP even on Compute Engine
     #[default]
     Auto,
     /// Require gRPC support
@@ -27,7 +27,7 @@ pub enum GcsTransportMode {
     GrpcTls,
     /// Require gRPC over TLS with bidirectional range reads
     GrpcBidi,
-    /// Require HTTP
+    /// Require HTTP regardless of future default policy changes
     Http,
 }
 

@@ -15,20 +15,21 @@ The separate forced HTTP run passed on the 100 Gbps VM.
 
 Rates are useful GiB/s, upload then download. A pair must pass both directions
 to enter the table. A single pair is a single observation. The median of two
-values is their arithmetic mean. Rates in each column use independent medians.
+values is their arithmetic mean. Parentheses give the number of pairs.
+Each median uses one host and one build, calculated separately by direction.
 
-| Set | Client | 50 Gbps up / down | Pairs | 100 Gbps up / down | Pairs |
-|---|---|---:|---:|---:|---:|
-| Large | blob-beam Auto, HTTP | 2.387 / 1.297 | 3 | 4.471 / 2.295 | 2 |
-| Large | Forced HTTP | 2.336 / 1.291 | 2 | 4.485 / 2.208 | 2 |
-| Large | DirectPath ALTS, shards | 1.917 / 1.284 | 1 | — | 0 |
-| Large | gRPC TLS, shards | 1.905 / 1.293 | 1 | — | 0 |
-| Large | gcloud storage | 2.092 / 1.258 | 1 | 3.101 / 2.448 | 2 |
-| Large | Auto, BLAKE3 report | 2.383 / 1.284 | 1 | — | 0 |
-| Large | Previous Auto, DirectPath | 0.517 / 1.283 | 1 | — | 0 |
-| Full | Auto | — | 0 | — | 0 |
-| Full | Forced HTTP | — | 0 | 4.346 / 2.319 | 1 |
-| Full | gcloud storage | 1.926 / 1.266 | 1 | 3.428 / 2.301 | 1 |
+| Set | Client | A, 50 Gbps | B, 50 Gbps | C, 100 Gbps |
+|---|---|---:|---:|---:|
+| Large | blob-beam Auto, HTTP | — | 2.387 / 1.297 (3) | 4.471 / 2.295 (2) |
+| Large | Forced HTTP | 2.340 / 1.295 (1) | 2.332 / 1.287 (1) | 4.485 / 2.208 (2) |
+| Large | DirectPath ALTS, shards | — | 1.917 / 1.284 (1) | — |
+| Large | gRPC TLS, shards | 1.905 / 1.293 (1) | — | — |
+| Large | gcloud storage | — | 2.092 / 1.258 (1) | 3.101 / 2.448 (2) |
+| Large | Auto, BLAKE3 report | — | 2.383 / 1.284 (1) | — |
+| Large | Previous Auto, DirectPath | — | 0.517 / 1.283 (1) | — |
+| Full | Auto | — | Failed | Failed |
+| Full | Forced HTTP | — | — | 4.346 / 2.319 (1) |
+| Full | gcloud storage | — | 1.926 / 1.266 (1) | 3.428 / 2.301 (1) |
 
 ### Comparison with S3
 
@@ -64,18 +65,19 @@ On host B the previous Auto upload took 298.18 s. The new Auto median was
 64.54 s on the same input, with the same CRC32C and BLAKE3 checks. HTTP
 used XML multipart for all large bytes. The successful full HTTP run used
 multipart for 165,630,439,136 bytes (99.59%) and single PUTs for 686,280,243.
-The HTTP upload beat both explicit gRPC modes end to end. The gRPC pool and
+Forced HTTP uploaded faster than TLS on A and DirectPath on B. The gRPC pool and
 scheduler settings stayed unchanged. Use `grpc` for DirectPath with TLS
 fallback, `grpc-direct` to require ALTS or `grpc-tls` to force TLS. The TLS
 tests also set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true`. All gRPC downloads
 used parallel `ReadObject`. This project did not have access to `BidiReadObject`.
 
-The 50 Gbps Auto download moved 1.297 GiB/s against a direct write baseline
-of 1.299 GiB/s. The RAID device was busy for 99% of elapsed time. With
-eight drives the median rose to 2.295 GiB/s at 99% busy. The short sequential
-write baseline on that VM was lower than the sustained download rate.
-Disk activity and the gap to rated bandwidth point to storage pressure.
-The tests did not isolate a network limit.
+The download bottleneck remains unknown. On B the Auto download rate of
+1.297 GiB/s was close to the direct write baseline of 1.299 GiB/s. On C
+both Auto (2.295 GiB/s) and gcloud (2.448 GiB/s) exceeded the short direct
+write test (1.581 GiB/s). That test cannot establish a throughput limit.
+The RAID device had I/O in progress for about 99% of the Auto download.
+This measures time with work outstanding. The faster gcloud download shows
+that the same disks could sustain a higher rate.
 
 ## Machines and input
 
@@ -178,6 +180,10 @@ delete counts were unavailable. No client logged a 429 in accepted samples.
   plan and transport. The successful C HTTP pair remains a separate sample.
 - Local checks with 9,217 single PUTs of 74 KiB and generation-pinned
   metadata reads confirmed all receipts at both 96 and 192 connections.
+  All receipts also passed when nine PUTs per run returned 503 after the
+  mock stored the data. If the first metadata GET also returns 503, the
+  client retries the GET and can confirm the original write by its marker,
+  length and CRC32C without sending another PUT.
   A separate mock returned 503 on one of two writes and 404 on readback.
   The client reported one unknown result and did not replay the write.
   This reproduces the rejection condition. The live logs do not establish
@@ -274,16 +280,14 @@ device's busy milliseconds divided by elapsed milliseconds.
 | C auto-large-2 | Down | 65.8 | 2.341 | 20.11 | 20.11 | 20.44 | 3 | 1734.9 | 0 | 2.346 | 98.6 |
 | C http-large-2 | Up | 34.34 | 4.485 | 38.53 | 38.53 | 48.61 | 4.02 | 49306.9 | 4.485 | 0.002 | 88.4 |
 | C http-large-2 | Down | 65.61 | 2.348 | 20.17 | 20.17 | 20.4 | 3.01 | 1709.2 | 0 | 2.353 | 98.2 |
-| 50 auto-large median | Down | 118.77 | 1.297 | 11.14 | 22.28 | 11.2 | 1.63 | 948.6 | 0 | 1.298 | 99.2 |
-| 50 auto-large median | Up | 64.54 | 2.387 | 20.5 | 41 | 22.13 | 1.75 | 24697.4 | 2.387 | 0 | 94 |
-| 50 http-large median | Down | 119.31 | 1.291 | 11.09 | 22.18 | 11.15 | 1.59 | 943.1 | 0 | 1.299 | 99.3 |
-| 50 http-large median | Up | 65.94 | 2.336 | 20.07 | 40.13 | 22.36 | 1.62 | 24757.3 | 2.336 | 0.002 | 92.1 |
-| 100 auto-large median | Down | 67.15 | 2.295 | 19.71 | 19.71 | 20 | 2.94 | 1752.3 | 0 | 2.3 | 98.5 |
-| 100 auto-large median | Up | 34.45 | 4.471 | 38.41 | 38.41 | 49.88 | 4 | 49332 | 4.471 | 0.002 | 88 |
-| 100 cloud-large median | Down | 62.91 | 2.448 | 21.03 | 21.03 | 24.89 | 10.36 | 93.8 | 0 | 2.452 | 93.3 |
-| 100 cloud-large median | Up | 49.79 | 3.101 | 26.64 | 26.64 | 38.21 | 16.87 | 94.6 | 3.101 | 0.003 | 59.3 |
-| 100 http-large median | Down | 70.05 | 2.208 | 18.97 | 18.97 | 19.19 | 2.81 | 1719.2 | 0 | 2.213 | 98.2 |
-| 100 http-large median | Up | 34.34 | 4.485 | 38.53 | 38.53 | 49.44 | 4.02 | 49344.6 | 4.485 | 0.001 | 88.3 |
+| B auto-large median | Down | 118.77 | 1.297 | 11.14 | 22.28 | 11.2 | 1.63 | 948.6 | 0 | 1.298 | 99.2 |
+| B auto-large median | Up | 64.54 | 2.387 | 20.5 | 41 | 22.13 | 1.75 | 24697.4 | 2.387 | 0 | 94 |
+| C auto-large median | Down | 67.15 | 2.295 | 19.71 | 19.71 | 20 | 2.94 | 1752.3 | 0 | 2.3 | 98.5 |
+| C auto-large median | Up | 34.45 | 4.471 | 38.41 | 38.41 | 49.88 | 4 | 49332 | 4.471 | 0.002 | 88 |
+| C cloud-large median | Down | 62.91 | 2.448 | 21.03 | 21.03 | 24.89 | 10.36 | 93.8 | 0 | 2.452 | 93.3 |
+| C cloud-large median | Up | 49.79 | 3.101 | 26.64 | 26.64 | 38.21 | 16.87 | 94.6 | 3.101 | 0.003 | 59.3 |
+| C http-large median | Down | 70.05 | 2.208 | 18.97 | 18.97 | 19.19 | 2.81 | 1719.2 | 0 | 2.213 | 98.2 |
+| C http-large median | Up | 34.34 | 4.485 | 38.53 | 38.53 | 49.44 | 4.02 | 49344.6 | 4.485 | 0.001 | 88.3 |
 
 ### Network, retries and route evidence
 
@@ -367,13 +371,11 @@ do not give a count of active HTTP/2 streams on downloads.
 | C auto-large-2 | Down | Http | 163.038 | 0.266 | 154.473 | 10 | 197 | 130 | 11016 | 0 |
 | C http-large-2 | Up | Http | 1.255 | 154.432 | 154.257 | 144 | 194 | 58 | 2474 | 0 |
 | C http-large-2 | Down | Http | 163.04 | 0.27 | 154.474 | 10 | 197 | 125 | 11016 | 0 |
-| 50 auto-large median | Down | Http | 163.024 | 0.272 | 154.463 | 9 | 108 | 68 | 10631 | 0 |
-| 50 auto-large median | Up | Http | 1.287 | 154.435 | 154.257 | 235 | 104 | 45 | 2474 | 0 |
-| 50 http-large median | Down | Http | 163.027 | 0.269 | 154.45 | 9.5 | 111.5 | 68 | 10631 | 0 |
-| 50 http-large median | Up | Http | 1.262 | 154.427 | 154.257 | 189 | 99 | 59.5 | 2474 | 0 |
-| 100 auto-large median | Down | Http | 163.033 | 0.271 | 154.474 | 10.5 | 196 | 126 | 11016 | 0 |
-| 100 auto-large median | Up | Http | 1.191 | 154.433 | 154.257 | 147.5 | 198 | 92 | 2474 | 0 |
-| 100 cloud-large median | Down | gcloud | 163 | 0.237 | 154.453 | 17 | 68 | 40.5 | — | — |
-| 100 cloud-large median | Up | gcloud | 0.699 | 154.51 | 154.252 | 42 | 132 | 13 | — | — |
-| 100 http-large median | Down | Http | 163.044 | 0.27 | 154.474 | 10.5 | 196.5 | 121.5 | 11016 | 0 |
-| 100 http-large median | Up | Http | 1.137 | 154.438 | 154.257 | 144 | 195.5 | 94 | 2474 | 0 |
+| B auto-large median | Down | Http | 163.024 | 0.272 | 154.463 | 9 | 108 | 68 | 10631 | 0 |
+| B auto-large median | Up | Http | 1.287 | 154.435 | 154.257 | 235 | 104 | 45 | 2474 | 0 |
+| C auto-large median | Down | Http | 163.033 | 0.271 | 154.474 | 10.5 | 196 | 126 | 11016 | 0 |
+| C auto-large median | Up | Http | 1.191 | 154.433 | 154.257 | 147.5 | 198 | 92 | 2474 | 0 |
+| C cloud-large median | Down | gcloud | 163 | 0.237 | 154.453 | 17 | 68 | 40.5 | — | — |
+| C cloud-large median | Up | gcloud | 0.699 | 154.51 | 154.252 | 42 | 132 | 13 | — | — |
+| C http-large median | Down | Http | 163.044 | 0.27 | 154.474 | 10.5 | 196.5 | 121.5 | 11016 | 0 |
+| C http-large median | Up | Http | 1.137 | 154.438 | 154.257 | 144 | 195.5 | 94 | 2474 | 0 |

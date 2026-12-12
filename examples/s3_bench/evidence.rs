@@ -39,8 +39,10 @@ pub struct Evidence {
     flow: Flow,
     route: Route,
     rpcs: u64,
-    payload_bytes: u64,
-    retry_bytes: u64,
+    /// All bytes the transport handled, including repeated ranges
+    pub payload_bytes: u64,
+    /// Bytes in excess of the verified object lengths
+    pub retry_bytes: u64,
     peer: Option<String>,
     alts_record: Option<String>,
     ads_streams: u64,

@@ -581,8 +581,25 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
     Rate::measured(bytes, net.wall_secs, args.nic_gbps)
 }
 
-/// Reads a run's results and returns its steady phase
-pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
+/// Timing evidence available for a transfer
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Measurement {
+    /// The timeline identifies the steady interval
+    Timed(Box<Steady>),
+    /// Received bytes include repeated ranges at unknown positions
+    RepeatedRanges {
+        /// The run
+        label: String,
+        /// Rate over all verified bytes and the entire process time
+        useful: Rate,
+        /// Extra bytes received
+        retry_bytes: u64,
+    },
+}
+
+/// Reads a run's results and returns its available rates
+pub fn steady_of(args: &SteadyArgs) -> Result<Measurement> {
     let useful = args
         .verify
         .as_deref()
@@ -621,11 +638,14 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
                 "GCS requires --verify and --net"
             );
             if let Some(gcs) = &run.gcs {
-                ensure!(
-                    !gcs.has_retransmits(),
-                    "cannot infer unique progress from repeated range bytes"
-                );
-                complete(&run.timeline, run.total_bytes)?;
+                complete(&run.timeline, gcs.payload_bytes)?;
+                if gcs.has_retransmits() {
+                    return Ok(Measurement::RepeatedRanges {
+                        label: run.label,
+                        useful: useful.ok_or_else(|| eyre::eyre!("missing verified rate"))?,
+                        retry_bytes: gcs.retry_bytes,
+                    });
+                }
             }
             let net: NetTimeline = read_json(net)?;
             ensure!(
@@ -678,7 +698,7 @@ pub fn steady_of(args: &SteadyArgs) -> Result<Steady> {
         }
     }?;
     phase.useful = useful;
-    Ok(phase)
+    Ok(Measurement::Timed(Box::new(phase)))
 }
 
 fn complete(bytes: &[(u64, u64)], total: u64) -> Result<()> {
@@ -695,6 +715,98 @@ fn complete(bytes: &[(u64, u64)], total: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_gcs_rates_bind_receipts_and_count_repeated_bytes_once() {
+        use serde_json::{Value, json};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        let write = |name: &str, value: &Value| {
+            std::fs::write(path(name), serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        let hash = "a".repeat(64);
+        let generation = "b".repeat(64);
+        let receipt = json!({
+            "generations":generation,"flow":"Download","route":"Http","rpcs":3,
+            "payload_bytes":1100,"retry_bytes":100,"ads_streams":0,
+            "rls_requests":0,"alts_dials":0,"bound_calls":0
+        });
+        let mut transfer = json!({
+            "label":"sample","prefix":"p/","objects":2,"total_bytes":1000,
+            "wall_secs":0.9,"settings":{"connections":2},"mode":"stage","dest":"output",
+            "gcs":receipt,"timeline":[[100,100],[500,550],[900,1100]]
+        });
+        let mut timer = json!({
+            "label":"sample","direction":"receive","exit_code":0,"sync_dir":"output",
+            "command":["s3-bench","download"],"bytes":1200,"wall_secs":1.0,
+            "timeline":[[100,1,1,100],[500,1,1,600],[1000,1,1,500]]
+        });
+        let listing = json!({
+            "expected":2,"listed":2,"crc_ok":2,"expected_bytes":1000,"listed_bytes":1000,
+            "ok":true,"generations":generation,"manifest_hash":hash,"files":"large",
+            "prefix":"p/","bucket":"test-data","missing":0,"extra":0,"size_mismatches":0,"problems":[]
+        });
+        let disk = json!({
+            "expected":1,"found":1,"hashed":1,"blake3_ok":1,"expected_bytes":1000,
+            "found_bytes":1000,"hashed_bytes":1000,"ok":true,"manifest_hash":hash,
+            "files":"large","layout":"files","dir":"output","blake3":"all",
+            "missing":0,"extra":0,"size_mismatches":0,"problems":[]
+        });
+        write("net", &timer);
+        write("listing", &listing);
+        write("check", &disk);
+        write("transfer", &transfer);
+        let mut args = SteadyArgs {
+            upload: None,
+            download: Some(path("transfer")),
+            net: Some(path("net")),
+            verify: Some(path("listing")),
+            check_download: Some(path("check")),
+            nic_gbps: 50.0,
+        };
+        let out = serde_json::to_value(steady_of(&args).unwrap()).unwrap();
+        assert_eq!(out["useful"]["gib_per_sec"], 1000.0 / 1073741824.0);
+        assert_eq!(out["retry_bytes"], 100);
+        assert!(out["gbps"].is_null() && out["streams"].is_null());
+        for (pointer, value) in [
+            ("/label", json!("other")),
+            ("/prefix", json!("wrong/")),
+            ("/dest", json!("elsewhere")),
+            ("/gcs/generations", json!(hash)),
+            ("/mode", json!("get")),
+            ("/timeline/2/1", json!(1000)),
+            ("/gcs/retry_bytes", json!(0)),
+            ("/objects", json!(1)),
+        ] {
+            let mut bad = transfer.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            write("transfer", &bad);
+            assert!(steady_of(&args).is_err(), "{pointer}");
+        }
+
+        timer["direction"] = json!("send");
+        timer["sync_dir"] = Value::Null;
+        timer["command"] = json!(["s3-bench", "upload"]);
+        transfer["mode"] = Value::Null;
+        transfer["dest"] = Value::Null;
+        transfer["gcs"]["flow"] = json!("Upload");
+        transfer["timeline"] = json!([
+            [100, 1, 1, 100, 0],
+            [500, 1, 1, 500, 0],
+            [900, 0, 0, 1000, 0]
+        ]);
+        args.upload = args.download.take();
+        args.check_download = None;
+        write("net", &timer);
+        write("transfer", &transfer);
+        let out = serde_json::to_value(steady_of(&args).unwrap()).unwrap();
+        assert_eq!(out["useful"]["gib_per_sec"], 1000.0 / 1073741824.0);
+        assert_eq!(out["bytes"], 800);
+        transfer["gcs"]["generations"] = json!(hash);
+        write("transfer", &transfer);
+        assert!(steady_of(&args).is_err());
+    }
 
     /// A run's `[ms, bytes moved so far]` and `[ms, streams busy]` samples
     type Samples = (Vec<(u64, u64)>, Vec<(u64, usize)>);
@@ -796,7 +908,10 @@ mod tests {
             check_download: Some(disk.clone()),
             nic_gbps: 50.0,
         };
-        let rate = steady_of(&args).unwrap().useful.unwrap();
+        let Measurement::Timed(phase) = steady_of(&args).unwrap() else {
+            panic!("expected gcloud TCP timing");
+        };
+        let rate = phase.useful.unwrap();
         assert_eq!(rate.gib_per_sec, 1000.0 / 1073741824.0);
         check["dir"] = json!("out/other");
         write(&disk, &check);
@@ -861,7 +976,9 @@ mod tests {
             net: Some(net),
             nic_gbps: 100.0,
         };
-        let phase = steady_of(&args).unwrap();
+        let Measurement::Timed(phase) = steady_of(&args).unwrap() else {
+            panic!("expected TCP timing");
+        };
         assert_eq!(phase.label, "dl-s5cmd");
         assert_eq!(
             (phase.bytes_from, phase.streams_from),

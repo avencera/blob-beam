@@ -320,6 +320,35 @@ async fn xml_put_lookahead_condition_refresh_and_pinned_readback() {
 }
 
 #[tokio::test]
+async fn auto_retries_transient_settlement_reads_without_replaying_put() {
+    let mock = Mock::with_connections(CHUNK, 96).await;
+    let mut writer = mock.writer(WRITE);
+    writer.write_all(b"abc").await.unwrap();
+    let server = async {
+        let put = mock.next("PUT").await;
+        let marker = put.headers["x-goog-meta-blob-beam-write"].clone();
+        put.respond(503, "", "").await;
+        mock.next("GET").await.respond(503, "", "").await;
+        let readback = mock.next("GET").await;
+        assert_eq!(readback.path, "/storage/v1/b/bucket/o/dir%2Fkey");
+        readback
+            .respond(200, "", &resource(b"abc", &marker).to_string())
+            .await;
+    };
+    let (report, ()) = tokio::join!(writer.finish(), server);
+    let report = report.unwrap();
+    assert_eq!(report.confirmed_bytes, 3);
+    assert!(matches!(
+        report.outcome,
+        UploadOutcome::GcsUploaded {
+            confirmed_by: Confirmation::Head,
+            ..
+        }
+    ));
+    assert_eq!(mock.uploader.transport().gcs_routes().http.write_rpcs, 1);
+}
+
+#[tokio::test]
 async fn lost_put_requires_our_marker_and_complete_integrity() {
     let mock = Mock::new(CHUNK).await;
     for case in ["ours", "other", "corrupt", "conflict"] {

@@ -766,6 +766,66 @@ pub async fn delete(args: &DeleteArgs) -> Result<DeleteReport> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn gcs_receipts_require_complete_unique_versions_with_matching_crc() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote {
+            prefix: PrefixUrl::Gcs("gs://test-data/p/".parse().unwrap()),
+            resolver: SourceResolver::default(),
+            transport: Transport::with_gcs_emulator(
+                TransportConfig::default(),
+                listener.local_addr().unwrap(),
+            )
+            .unwrap(),
+        };
+        let crc = Crc32c::of(b"abcd");
+        let page = json!({"kind":"storage#objects","items":[{
+            "bucket":"test-data","name":"p/big.part-0001","size":"4",
+            "generation":"17","crc32c":crc
+        }]})
+        .to_string();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let reader = remote.reader();
+        let (list, ()) = tokio::join!(remote.list(&reader), serve);
+        let list = list.unwrap();
+        let mut object = part();
+        object.crc32c = Some(crc);
+        let mut versions = generations(&list, "p/", &[&object]).unwrap();
+        assert_eq!(
+            versions[&object.key],
+            (Generation::try_from(17).unwrap(), 4, crc)
+        );
+        let digest = fingerprint("test-data", "p/", &versions).unwrap();
+        assert_ne!(digest, fingerprint("test-data", "q/", &versions).unwrap());
+        assert_ne!(digest, fingerprint("other", "p/", &versions).unwrap());
+        versions.get_mut(&object.key).unwrap().0 = Generation::try_from(18).unwrap();
+        assert_ne!(digest, fingerprint("test-data", "p/", &versions).unwrap());
+
+        let mut other = part();
+        other.key = "other".into();
+        other.crc32c = Some(crc);
+        let duplicate = [list[0].clone(), list[0].clone()];
+        assert!(generations(&list, "p/", &[&object, &other]).is_err());
+        assert!(generations(&duplicate, "p/", &[&object]).is_err());
+        assert!(generations(&duplicate, "p/", &[&object, &other]).is_err());
+        assert!(generations(&list, "p/", &[&other]).is_err());
+        object.crc32c = Some(Crc32c::of(b"abce"));
+        assert!(generations(&list, "p/", &[&object]).is_err());
+    }
+
     fn part() -> ExpectedObject {
         ExpectedObject {
             key: "big.part-0001".to_string(),

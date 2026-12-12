@@ -112,8 +112,10 @@ empty directory with `mkdir "$dest"` before the download and run
 and check `"$dest/$id"`. Use `stage-all` for the full tree. Omit the
 `--upload` and `--download` arguments to `steady` for gcloud. Keep
 `--check-download` on the receive side. Only count a pair after all checks
-pass. Remove local output after verification.
-
+pass. For a verified download with repeated ranges, `steady` reports
+`useful` and `retry_bytes`. It omits the 10–90% interval because the
+samples cannot locate repeated bytes in time. Remove local output after
+verification.
 
 ## Upload runs
 
