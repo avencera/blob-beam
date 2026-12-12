@@ -191,6 +191,14 @@ async fn abort_finalizing_stage(
     Ok(())
 }
 
+// the XML listing can omit the HTTP entity-tag delimiters
+fn part_tag(etag: &ETag) -> &str {
+    let raw = etag.as_str();
+    raw.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw)
+}
+
 async fn list_parts(
     p: &Publication,
     target: &GcsObjectTarget,
@@ -692,7 +700,7 @@ impl Run<'_> {
         self.r.parts.retain(|n, local| {
             remote
                 .get(n)
-                .is_some_and(|r| r.size == local.size && r.etag == local.etag)
+                .is_some_and(|r| r.size == local.size && part_tag(&r.etag) == part_tag(&local.etag))
         });
         self.r.persist(&self.lock, Phase::Sending(f)).await?;
         self.transfer(id, f).await

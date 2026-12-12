@@ -496,7 +496,12 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
             if page == 0 {
                 body.push_str("<IsTruncated>true</IsTruncated><NextPartNumberMarker>1000</NextPartNumberMarker>");
                 for n in 1..=1000 {
-                    body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>&quot;a&amp;amp{n}&quot;</ETag><Size>{PART}</Size></Part>"));
+                    let tag = match n {
+                        1 => "a&amp;amp1".to_owned(),
+                        2 => "different".to_owned(),
+                        _ => format!("&quot;a&amp;amp{n}&quot;"),
+                    };
+                    body.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>{tag}</ETag><Size>{PART}</Size></Part>"));
                 }
             } else {
                 assert!(req.path.ends_with("&part-number-marker=1000"));
@@ -509,6 +514,7 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
         for _ in 2..=1000 {
             crc = crc.combine(first, PART);
         }
+        assert_eq!(server.part(2).await, first);
         let last = server.part(1001).await;
         crc = crc.combine(last, 1);
         let req = server.request("POST").await;
@@ -527,8 +533,8 @@ async fn restart_reconciles_1001_parts_without_saving_the_upload_id() {
     };
     let (result, ()) = tokio::join!(u.upload(&j), serve);
     let report = result.unwrap();
-    assert_eq!(report.parts_resumed, 1000);
-    assert_eq!(report.sent_bytes, 1);
+    assert_eq!(report.parts_resumed, 999);
+    assert_eq!(report.sent_bytes, PART + 1);
     assert_eq!(report.confirmed_bytes, LEN);
     assert_eq!(check_state(dir.path(), &id), 0);
 }
