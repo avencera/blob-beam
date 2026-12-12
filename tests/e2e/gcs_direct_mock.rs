@@ -119,6 +119,9 @@ mod flow {
         writes: AtomicUsize,
         stale: tokio::sync::Notify,
         reject_bound: AtomicBool,
+        reject_ordinary: AtomicBool,
+        locations: AtomicUsize,
+        compositions: AtomicUsize,
         fail_read: AtomicBool,
         lost: AtomicBool,
         miss: AtomicBool,
@@ -177,13 +180,14 @@ mod flow {
         }
     }
 
-    struct Location;
+    struct Location(Arc<Log>);
 
     impl UnaryService<s::GetBucketRequest> for Location {
         type Response = s::Bucket;
         type Future = BoxFuture<'static, Result<Response<Self::Response>, Status>>;
 
         fn call(&mut self, req: Request<s::GetBucketRequest>) -> Self::Future {
+            self.0.locations.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 if req
                     .metadata()
@@ -269,7 +273,14 @@ mod flow {
                 return Status::unavailable("read lost").into_http::<Body>();
             }
         } else {
-            assert_eq!(req.headers()["authorization"], "Bearer ordinary");
+            if log.reject_ordinary.load(Ordering::Relaxed) {
+                if req.headers()["authorization"] == "Bearer ordinary" {
+                    return Status::unauthenticated("expired").into_http::<Body>();
+                }
+                assert_eq!(req.headers()["authorization"], "Bearer replacement");
+            } else {
+                assert_eq!(req.headers()["authorization"], "Bearer ordinary");
+            }
             assert!(!req.headers().contains_key("x-google-rls-data"));
         }
         match method.as_str() {
@@ -278,6 +289,10 @@ mod flow {
                 Grpc::new(ProstCodec::default())
                     .streaming(Write(log), req)
                     .await
+            }
+            "ComposeObject" => {
+                log.compositions.fetch_add(1, Ordering::Relaxed);
+                Status::permission_denied("test").into_http::<Body>()
             }
             _ => panic!("unexpected storage method"),
         }
@@ -311,7 +326,9 @@ mod flow {
                     let svc = service_fn(move |req: http::Request<Incoming>| {
                         let (log, ads) = (log.clone(), ads.clone());
                         async move {
-                            assert_eq!(req.headers()["authorization"], "Bearer ordinary");
+                            if !log.reject_ordinary.load(Ordering::Relaxed) {
+                                assert_eq!(req.headers()["authorization"], "Bearer ordinary");
+                            }
                             assert!(!req.headers().contains_key("x-google-rls-data"));
                             let response = match req.uri().path() {
                                 x::PATH => {
@@ -321,7 +338,9 @@ mod flow {
                                     Grpc::new(ProstCodec::default()).unary(Rls(log), req).await
                                 }
                                 "/google.storage.v2.Storage/GetBucket" => {
-                                    Grpc::new(ProstCodec::default()).unary(Location, req).await
+                                    Grpc::new(ProstCodec::default())
+                                        .unary(Location(log), req)
+                                        .await
                                 }
                                 _ => storage(req, log, false).await,
                             };
@@ -579,6 +598,74 @@ mod flow {
         let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
         assert!(ok);
         assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 1);
+        assert_eq!(f.log.locations.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn strict_timeout_can_retry_without_tls_cooldown() {
+        let mut f = Fixture::new(true).await;
+        let router = f.client.direct.clone().unwrap();
+        let bucket = "bucket".parse().unwrap();
+        let pending = router.select(&bucket, "ReadObject", "unused", true);
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(100), &mut pending)
+                .await
+                .is_err()
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(13)).await;
+        assert!(pending.await.is_none());
+        tokio::time::resume();
+        f.setup().await;
+        let (ok, ()) = tokio::join!(write(f.client.clone()), async {
+            let _ = timeout(Duration::from_secs(2), f.resolve()).await;
+        });
+        assert!(ok);
+        assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 1);
+    }
+
+    #[tokio::test]
+    async fn credential_rejection_backs_off_even_after_eds_rotation() {
+        let mut f = Fixture::new(false).await;
+        f.setup().await;
+        f.log.reject_bound.store(true, Ordering::Relaxed);
+        let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
+        assert!(ok);
+        let mut update = reply(5);
+        update.nonce = "new".into();
+        assert!(f.update(update).await.error_detail.is_none());
+        assert!(write(f.client.clone()).await);
+        assert_eq!(f.metrics.snapshot().direct_path_alts.write_rpcs, 1);
+        assert_eq!(f.metrics.snapshot().grpc_tls.write_rpcs, 2);
+    }
+
+    #[tokio::test]
+    async fn tls_can_refresh_after_direct_credential_rejection() {
+        let mut f = Fixture::new(false).await;
+        f.setup().await;
+        f.log.reject_bound.store(true, Ordering::Relaxed);
+        f.log.reject_ordinary.store(true, Ordering::Relaxed);
+        let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
+        assert!(ok);
+        assert_eq!(f.metrics.snapshot().grpc_tls.write_rpcs, 2);
+        assert_eq!(f.log.writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn unguarded_compose_never_crosses_the_failover_boundary() {
+        let mut f = Fixture::new(false).await;
+        f.setup().await;
+        f.log.reject_bound.store(true, Ordering::Relaxed);
+        let client = f.client.clone();
+        let bucket = "bucket".parse().unwrap();
+        let (result, ()) = tokio::join!(
+            client.compose(&bucket, s::ComposeObjectRequest::default()),
+            f.resolve()
+        );
+        assert!(result.is_err());
+        assert_eq!(f.metrics.snapshot().bound_calls, 1);
+        assert_eq!(f.log.compositions.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

@@ -29,6 +29,27 @@ use pool::Lane;
 pub(crate) use pool::Pool;
 use wire::storage::{GetObjectRequest, ListObjectsRequest, ListObjectsResponse, Object};
 
+#[derive(Clone, Copy)]
+enum Replay {
+    Read,
+    Rejected,
+    Never,
+}
+
+impl Replay {
+    fn publication(guarded: bool) -> Self {
+        if guarded { Self::Rejected } else { Self::Never }
+    }
+
+    fn permits(self, code: Code) -> bool {
+        match self {
+            Self::Read => transient(code) || code == Code::Unauthenticated,
+            Self::Rejected => code == Code::Unauthenticated,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Client {
     pub(crate) pool: Arc<Pool>,
@@ -195,6 +216,7 @@ impl Client {
         &self,
         bucket: &GcsBucketName,
         method: &'static str,
+        replay: Replay,
         message: M,
     ) -> Result<R, RpcError> {
         let mut token = self.token().await?;
@@ -219,7 +241,7 @@ impl Client {
                     Err(s) => {
                         log::debug!(target:"blob_beam::directpath","unary {}",s.code() as i32);
                         if transient(s.code()) || s.code() == Code::Unauthenticated {
-                            backend.failed()
+                            backend.failed(s.code())
                         }
                     }
                 }
@@ -227,14 +249,7 @@ impl Client {
             match result {
                 Ok(reply) => return Ok(reply.into_inner()),
                 Err(e)
-                    if call.backend.is_some()
-                        && !self.pool.strict
-                        && (e.code() == Code::Unauthenticated
-                            || (transient(e.code())
-                                && matches!(
-                                    method,
-                                    "GetObject" | "ListObjects" | "GetBucket" | "QueryWriteStatus"
-                                ))) =>
+                    if call.backend.is_some() && !self.pool.strict && replay.permits(e.code()) =>
                 {
                     token = self.token().await?;
                     tls_only = true;
@@ -265,7 +280,7 @@ impl Client {
             generation,
             if_generation_match,
         };
-        let reply: Result<Object, _> = self.unary(&id.bucket, "GetObject", req).await;
+        let reply: Result<Object, _> = self.unary(&id.bucket, "GetObject", Replay::Read, req).await;
         let status = |code| {
             StatusError::new(
                 code,
@@ -329,7 +344,7 @@ impl Client {
             page_size: 100,
         };
         let page: ListObjectsResponse = self
-            .unary(bucket, "ListObjects", req)
+            .unary(bucket, "ListObjects", Replay::Read, req)
             .await
             .map_err(RpcError::attempt)?;
         let objects = page

@@ -1006,12 +1006,40 @@ impl WriteResponse {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "gcs-grpc")]
-    #[test]
-    fn directpath_setting_does_not_block_unrelated_transports() {
+    #[tokio::test]
+    async fn directpath_setting_does_not_block_unrelated_transports() {
         const CHILD: &str = "BB_TEST_DIRECT_SETTING";
         if std::env::var_os(CHILD).is_some() {
             let transport = Transport::new(TransportConfig::default()).unwrap();
             assert_eq!(transport.gcs_routes(), Default::default());
+            use crate::gcs_auth::{BearerAuth, alts::test_support::attached};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let probe = attached(listener.local_addr().unwrap());
+            let serve = tokio::spawn(async move {
+                let (mut io, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(io.read_u8().await.unwrap());
+                }
+                let body =
+                    r#"{"access_token":"temporary","expires_in":3600,"token_type":"Bearer"}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                io.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe));
+            let Err(AttemptError::Fatal(error)) = transport.gcs(&auth).await else {
+                panic!("expected a DirectPath setting error");
+            };
+            assert_eq!(
+                error.to_string(),
+                "GOOGLE_CLOUD_DISABLE_DIRECT_PATH must be true or false"
+            );
+            serve.await.unwrap();
             return;
         }
         let outcome = std::process::Command::new(std::env::current_exe().unwrap())

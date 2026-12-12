@@ -103,15 +103,38 @@ struct Connection {
 const CHANNELS: usize = 8;
 const BACKOFF: Duration = Duration::from_secs(30);
 
-enum BucketRoute {
-    Location(Arc<OnceCell<String>>),
-    TlsOnly,
+#[derive(Default)]
+enum Availability {
+    #[default]
+    Cold,
+    Ready(Instant),
+    TlsOnly(Instant),
+}
+
+#[derive(Default)]
+struct BucketRoute {
+    location: OnceCell<String>,
+    availability: std::sync::Mutex<Availability>,
+}
+
+impl BucketRoute {
+    fn available(&self, now: Instant) -> bool {
+        !matches!(*self.availability.lock().expect("route"), Availability::TlsOnly(until) if until > now)
+    }
+
+    fn backoff(&self, started: Instant) {
+        let mut state = self.availability.lock().expect("route");
+        // a slow discovery attempt must not override a newer successful selection
+        if !matches!(*state, Availability::Ready(at) if at > started) {
+            *state = Availability::TlsOnly(Instant::now() + BACKOFF);
+        }
+    }
 }
 
 pub(crate) struct Router {
     control: Control,
     live: OnceCell<Live>,
-    regions: Mutex<std::collections::HashMap<GcsBucketName, (Instant, BucketRoute)>>,
+    regions: Mutex<std::collections::HashMap<GcsBucketName, (Instant, Arc<BucketRoute>)>>,
     connections: Mutex<std::collections::HashMap<SocketAddr, Arc<Connection>>>,
     max_age: Option<Duration>,
 }
@@ -121,7 +144,7 @@ pub(crate) struct Selected {
     pub backend: Backend,
 }
 
-pub(crate) struct Backend(ads::Pick);
+pub(crate) struct Backend(ads::Pick, Arc<BucketRoute>);
 
 impl Backend {
     pub fn current(&self) -> bool {
@@ -130,8 +153,12 @@ impl Backend {
     pub fn class(&self) -> DirectPathPeer {
         peer_class(self.0.peer.addr).expect("validated backend")
     }
-    pub fn failed(&self) {
-        self.0.peer.failed()
+    pub fn failed(&self, code: tonic::Code) {
+        if code == tonic::Code::Unauthenticated {
+            self.1.backoff(Instant::now());
+        } else {
+            self.0.peer.failed()
+        }
     }
     pub fn report(&self, trailers: &tonic::metadata::MetadataMap) {
         self.0.peer.report(trailers)
@@ -155,20 +182,15 @@ impl Router {
         }
     }
 
-    async fn location(&self, bucket: &GcsBucketName) -> Option<Arc<OnceCell<String>>> {
+    async fn bucket_route(&self, bucket: &GcsBucketName) -> Arc<BucketRoute> {
         let mut regions = self.regions.lock().await;
         let now = Instant::now();
         regions.retain(|_, (deadline, _)| *deadline > now);
-        let (_, route) = regions.entry(bucket.clone()).or_insert_with(|| {
-            (
-                now + Duration::from_secs(300),
-                BucketRoute::Location(Arc::default()),
-            )
-        });
-        match route {
-            BucketRoute::Location(cell) => Some(cell.clone()),
-            BucketRoute::TlsOnly => None,
-        }
+        regions
+            .entry(bucket.clone())
+            .or_insert_with(|| (now + Duration::from_secs(300), Arc::default()))
+            .1
+            .clone()
     }
 
     async fn local(
@@ -254,9 +276,13 @@ impl Router {
         strict: bool,
     ) -> Option<Selected> {
         let wait = Duration::from_secs(if strict { 12 } else { 2 });
-        let location = self.location(bucket).await?;
+        let route = self.bucket_route(bucket).await;
+        let started = Instant::now();
+        if !strict && !route.available(started) {
+            return None;
+        }
         let result = timeout(wait, async {
-            let Some((live, discovery)) = self.local(bucket, &location).await? else {
+            let Some((live, discovery)) = self.local(bucket, &route.location).await? else {
                 return Ok(None);
             };
             for _ in 0..2 {
@@ -280,22 +306,27 @@ impl Router {
                 }
                 return Ok(Some(Selected {
                     payload,
-                    backend: Backend(pick),
+                    backend: Backend(pick, route.clone()),
                 }));
             }
             Err::<_, ()>(())
         })
         .await;
-        if let Ok(Ok(route)) = result {
-            return route;
+        match result {
+            Ok(Ok(selected)) => {
+                if selected.is_some() {
+                    *route.availability.lock().expect("route") =
+                        Availability::Ready(Instant::now());
+                }
+                selected
+            }
+            _ => {
+                if !strict {
+                    route.backoff(started);
+                }
+                None
+            }
         }
-        // remember stalled discovery even when the timeout cancelled a dial or a location request
-        let mut regions = self.regions.lock().await;
-        if let Some((deadline, route @ BucketRoute::Location(_))) = regions.get_mut(bucket) {
-            *deadline = Instant::now() + BACKOFF;
-            *route = BucketRoute::TlsOnly;
-        }
-        None
     }
 }
 
@@ -546,6 +577,9 @@ mod tests {
                     continue;
                 }
                 let body = match path {
+                    TOKEN if log.lock().unwrap().iter().filter(|p| *p == TOKEN).count() > 1 => {
+                        r#"{"access_token":"replacement","expires_in":3600,"token_type":"Bearer"}"#
+                    }
                     TOKEN => {
                         r#"{"access_token":"ordinary","expires_in":3600,"token_type":"Bearer"}"#
                     }

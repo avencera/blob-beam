@@ -16,7 +16,7 @@ use super::wire::storage::{
     FirstMessage, GetBucketRequest, Object, ObjectChecksums, StartResumableWriteRequest, UploadId,
     WriteObjectSpec, WriteResponse, WriteStatus,
 };
-use super::{Client, RpcError, bucket_name, detail, failure, params, path, request};
+use super::{Client, Replay, RpcError, bucket_name, detail, failure, params, path, request};
 use crate::checksum::Crc32c;
 use crate::gcs::{GcsBucketName, Generation};
 use crate::retry::AttemptError;
@@ -152,7 +152,7 @@ impl Client {
                 write_object_spec: Some(spec),
             };
             let id: UploadId = self
-                .unary(bucket, "StartResumableWrite", req)
+                .unary(bucket, "StartResumableWrite", Replay::Rejected, req)
                 .await
                 .map_err(|e| classify(e, guarded))?;
             if id.upload_id.is_empty() {
@@ -185,7 +185,10 @@ impl Client {
             // select the revision even if another generation is now live
             if_generation_match: None,
         };
-        match self.unary(&id.bucket, "DeleteObject", req).await {
+        match self
+            .unary(&id.bucket, "DeleteObject", Replay::Rejected, req)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(RpcError::Status(e)) if e.code() == Code::NotFound => Ok(()),
             Err(e) => Err(e.attempt()),
@@ -195,7 +198,12 @@ impl Client {
     pub(crate) async fn bucket(&self, bucket: &GcsBucketName) -> Result<Bucket, AttemptError> {
         let name = bucket_name(bucket);
         let r: Bucket = self
-            .unary(bucket, "GetBucket", GetBucketRequest { name: name.clone() })
+            .unary(
+                bucket,
+                "GetBucket",
+                Replay::Read,
+                GetBucketRequest { name: name.clone() },
+            )
             .await
             .map_err(RpcError::attempt)?;
         if r.name != name || r.storage_class.is_empty() {
@@ -210,7 +218,7 @@ impl Client {
         req: ComposeObjectRequest,
     ) -> Result<Object, Error> {
         let guarded = req.if_generation_match.is_some();
-        self.unary(bucket, "ComposeObject", req)
+        self.unary(bucket, "ComposeObject", Replay::publication(guarded), req)
             .await
             .map_err(|e| classify(e, guarded))
     }
@@ -230,6 +238,7 @@ impl Write {
             .unary(
                 &self.bucket,
                 "CancelResumableWrite",
+                Replay::Rejected,
                 UploadId {
                     upload_id: id.clone(),
                 },
@@ -269,6 +278,7 @@ impl Write {
             .unary(
                 &self.bucket,
                 "QueryWriteStatus",
+                Replay::Read,
                 UploadId {
                     upload_id: id.clone(),
                 },
@@ -400,7 +410,7 @@ impl Write {
                 && let Err(RpcError::Status(s)) = &result
                 && (super::transient(s.code()) || s.code() == Code::Unauthenticated)
             {
-                backend.failed()
+                backend.failed(s.code())
             }
             match result {
                 Ok(()) => {
@@ -411,25 +421,26 @@ impl Write {
                 Err(RpcError::Status(_)) if matches!(last, Some(Progress::Complete(_))) => {
                     return Err(AttemptError::transient("lost GCS write trailers").into());
                 }
-                Err(RpcError::Status(s))
-                    if s.code() == Code::Unauthenticated
-                        && !refreshed
-                        && (call.backend.is_none()
-                            || (!client.pool.strict
-                                && (self.resumable() || (self.guarded && last.is_none())))) =>
-                {
+                Err(RpcError::Status(s)) if s.code() == Code::Unauthenticated => {
                     let replacement = if call.backend.is_some() {
+                        let replay = Replay::publication(self.guarded && last.is_none());
+                        if client.pool.strict || (!self.resumable() && !replay.permits(s.code())) {
+                            return Err(classify(RpcError::Status(s), self.guarded));
+                        }
                         // retain the generation guard or reconcile the session before changing routes
                         self.client.direct = None;
                         client.direct = None;
                         self.routing = None;
                         client.token().await
                     } else {
+                        if refreshed {
+                            return Err(classify(RpcError::Status(s), self.guarded));
+                        }
+                        refreshed = true;
                         client.refresh(token.as_ref()).await
                     };
                     if self.resumable() {
-                        token = replacement?;
-                        refreshed = true;
+                        replacement?;
                         // bytes may have persisted without a checkpoint reply; query before resending
                         match self.query(window).await {
                             Ok(Progress::Persisted(offset))
@@ -437,7 +448,10 @@ impl Write {
                             {
                                 return Ok(Some(Progress::Persisted(offset)));
                             }
-                            Ok(Progress::Persisted(_)) => {}
+                            Ok(Progress::Persisted(_)) => {
+                                // the status request may itself have refreshed the TLS token
+                                token = client.token().await?;
+                            }
                             Ok(progress) => return Ok(Some(progress)),
                             Err(QueryError::Transient(e)) => return Err(Error::Attempt(e)),
                             Err(QueryError::Refused(e)) => return Err(Error::QueryRefused(e)),
@@ -447,7 +461,6 @@ impl Write {
                         }
                     } else {
                         token = replacement.map_err(before_send)?;
-                        refreshed = true;
                     }
                 }
                 Err(RpcError::Status(s))

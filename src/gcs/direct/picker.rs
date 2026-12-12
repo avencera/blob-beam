@@ -1,12 +1,12 @@
 //! Priority failover and smooth weighted round robin at both locality and socket level
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use prost::Message;
-use rand::seq::SliceRandom;
 use tokio::time::Instant;
 use tonic::metadata::MetadataMap;
 
@@ -212,8 +212,9 @@ impl Picker {
                 });
             }
             if !peers.is_empty() {
-                // sample without replacement once per assignment to spread clients across backends
-                peers.shuffle(&mut rand::rng());
+                // spread clients across peers but keep the same set on EDS reorder or resend
+                static ORDER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+                peers.sort_unstable_by_key(|p| ORDER.hash_one(p.value.addr));
                 let weight = f64::from(weight);
                 priorities.entry(group.priority).or_default().push(Member {
                     value: Group { weight, peers },
@@ -289,6 +290,14 @@ mod tests {
             peers.insert(peer.addr, peer);
         }
         assert_eq!(peers.len(), 8);
+        let rotated = Picker::parse(
+            vec![group(0, 1, &ports.into_iter().rev().collect::<Vec<_>>())],
+            false,
+        )
+        .unwrap();
+        for _ in 0..8 {
+            assert!(peers.contains_key(&rotated.pick(Algorithm::RoundRobin).unwrap().addr));
+        }
         for peer in peers.values() {
             peer.failed()
         }

@@ -237,7 +237,7 @@ impl Client {
             if let Some(backend) = &call.backend
                 && (transient(status.code()) || status.code() == Code::Unauthenticated)
             {
-                backend.failed();
+                backend.failed(status.code());
                 return ReadError::DirectUnavailable(status.code());
             }
             ReadError::Status(status)

@@ -14,7 +14,8 @@ dispatch, the client can use TLS. Use `grpc-directpath` to require ALTS.
 `grpc-tls` and `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` disable discovery.
 If the server rejects the ALTS credential, a guarded write can retry over TLS
 with the same generation condition. A resumable write first checks its offset.
-An unguarded single write fails on that rejection.
+An unguarded single write or compose fails on that rejection. Further requests
+to the same bucket in preferred modes use TLS for 30 seconds.
 A lost reply does not start a second upload over TLS. The client checks the
 session offset or the published object first. `Transport::gcs_routes()` counts
 the bytes sent on each route.
