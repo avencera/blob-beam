@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use blob_beam::types::ByteSize;
 use blob_beam::upload::{
-    BulkUploadOptions, BulkUploadReport, ContentDigest, LocalRange, ObjectMetadata, PartSize,
-    ReadMode, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
+    BulkUploadOptions, BulkUploadReport, CleanupRef, ContentDigest, LocalRange, ObjectMetadata,
+    PartSize, ReadMode, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
     UploadMethod, UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest,
     WholeFileDigestMode, walk_tree,
 };
@@ -293,6 +293,24 @@ fn reported(staged: &StagedPlan, report: &BulkUploadReport) -> Result<ReportedBl
     Ok(reported)
 }
 
+fn unsettled<'a>(
+    objects: impl Iterator<Item = (&'a UploadOutcome, Option<&'a CleanupRef>)>,
+) -> String {
+    // preserve the failure category without printing service errors or journal names
+    let (mut unknown, mut conflicts, mut pending) = (0, 0, 0);
+    for (outcome, cleanup) in objects {
+        match outcome {
+            UploadOutcome::Unknown { .. } => unknown += 1,
+            UploadOutcome::Conflict => conflicts += 1,
+            _ => {}
+        }
+        pending += usize::from(cleanup.is_some());
+    }
+    format!(
+        "unsettled upload (unknown={unknown}, conflicts={conflicts}, pending_cleanup={pending})"
+    )
+}
+
 /// Runs the upload and writes its result
 pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let remote = args.remote.connect(args.connections).await?;
@@ -415,7 +433,13 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         .collect();
     let report = outcome?;
     if report.has_unsettled() {
-        bail!("{}: some objects ended in Conflict or Unknown", args.label);
+        let detail = unsettled(
+            report
+                .objects
+                .iter()
+                .map(|o| (&o.outcome, o.cleanup_pending.as_ref())),
+        );
+        bail!("{}: {detail}", args.label);
     }
     let reported_blake3 = match args.digests {
         Digests::Report => Some(reported(&staged, &report)?),
@@ -504,4 +528,29 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     };
     std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_uploads_report_counts_without_private_details() {
+        let unknown = UploadOutcome::Unknown {
+            reason: "private".into(),
+        };
+        let pending = CleanupRef::GcsJournal("private".into());
+        let details = unsettled(
+            [
+                (&unknown, None),
+                (&unknown, Some(&pending)),
+                (&UploadOutcome::Conflict, None),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            details,
+            "unsettled upload (unknown=2, conflicts=1, pending_cleanup=1)"
+        );
+    }
 }
