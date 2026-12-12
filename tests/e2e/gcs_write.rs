@@ -913,3 +913,104 @@ async fn growing_conflict_reports_only_a_declared_final_size() {
         assert_eq!(report.blake3, None);
     }
 }
+
+#[tokio::test]
+async fn transient_token_refresh_errors_retry_across_gcs_write_paths() {
+    let mut mock = Mock::new(CHUNK).await;
+    let mut cfg = mock.uploader.config().clone();
+    cfg.retry.max_retries = 2;
+    cfg.retry.base_delay = std::time::Duration::from_millis(1);
+    mock.uploader =
+        Uploader::with_transport(mock.uploader.transport().clone(), cfg, upload::silent());
+
+    // 1. XML PUT retries after 401 + transient 503 token refresh outage
+    {
+        let mut writer = mock.writer(WRITE);
+        writer.write_all(b"put-retry").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            mock.auth
+                .state
+                .lock()
+                .unwrap()
+                .token_failures
+                .push((503, "busy".into()));
+            first.respond(401, "", "").await;
+            let retry = mock.next("PUT").await;
+            assert_eq!(retry.bytes, b"put-retry");
+            retry.stored().await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        assert!(matches!(
+            report.unwrap().outcome,
+            UploadOutcome::GcsUploaded { .. }
+        ));
+    }
+
+    // 2. Resumable initiation (POST) and chunk (PUT) both retry after 401 + 503 token outage
+    {
+        let bytes = vec![11; CHUNK + 3];
+        let producer = async {
+            let mut writer = mock.writer(WRITE);
+            writer.write_all(&bytes).await.unwrap();
+            writer.finish().await.unwrap()
+        };
+        let server = async {
+            let post1 = mock.next("POST").await;
+            mock.auth
+                .state
+                .lock()
+                .unwrap()
+                .token_failures
+                .push((503, "busy".into()));
+            post1.respond(401, "", "").await;
+            let marker = mock.start("").await;
+
+            let put1 = mock.next("PUT").await;
+            mock.auth
+                .state
+                .lock()
+                .unwrap()
+                .token_failures
+                .push((503, "busy".into()));
+            put1.respond(401, "", "").await;
+            let put1_retry = mock.next("PUT").await;
+            assert_eq!(put1_retry.bytes.len(), CHUNK);
+            put1_retry
+                .respond(308, "Range: bytes=0-8388607\r\n", "")
+                .await;
+
+            let last = mock.next("PUT").await;
+            assert_eq!(last.bytes, &bytes[CHUNK..]);
+            last.respond(200, "", &resource(&bytes, &marker).to_string())
+                .await;
+        };
+        let (report, ()) = tokio::join!(producer, server);
+        assert!(matches!(report.outcome, UploadOutcome::GcsUploaded { .. }));
+    }
+
+    // 3. Resumable session cancellation (DELETE) retries after 401 + 503 token outage
+    {
+        let producer = async {
+            let mut writer = mock.writer(WRITE);
+            writer.write_all(&vec![5; CHUNK + 1]).await.unwrap();
+            writer.abort().await
+        };
+        let server = async {
+            let _marker = mock.start("").await;
+            let put = mock.next("PUT").await;
+            put.respond(308, "Range: bytes=0-8388607\r\n", "").await;
+            let del1 = mock.next("DELETE").await;
+            mock.auth
+                .state
+                .lock()
+                .unwrap()
+                .token_failures
+                .push((503, "busy".into()));
+            del1.respond(401, "", "").await;
+            mock.next("DELETE").await.respond(499, "", "").await;
+        };
+        let (result, ()) = tokio::join!(producer, server);
+        result.unwrap();
+    }
+}

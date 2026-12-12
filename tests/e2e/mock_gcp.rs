@@ -270,7 +270,10 @@ fn respond(state: &mut GcpState, request: &GcpRequest, addr: SocketAddr) -> Repl
             if request.headers.get("metadata-flavor").map(String::as_str) != Some("Google") {
                 return Reply::new(403, "missing Metadata-Flavor");
             }
-            let reply = if state.metadata_status == 200 {
+            let reply = if !state.token_failures.is_empty() {
+                let (status, body) = state.token_failures.remove(0);
+                Reply::new(status, body)
+            } else if state.metadata_status == 200 {
                 issue(state, "meta")
             } else {
                 Reply::new(state.metadata_status, "metadata error")

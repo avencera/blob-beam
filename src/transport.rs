@@ -839,15 +839,23 @@ impl WriteResponse {
         S3Error::parse(&self.body)
     }
 
+    /// Whether this `401` response carries a transient bearer-token replacement error
+    pub(crate) fn has_transient_token_error(&self) -> bool {
+        self.status == StatusCode::UNAUTHORIZED
+            && self
+                .token_error
+                .as_ref()
+                .is_some_and(TokenError::is_transient)
+    }
+
     /// Classifies an unexpected status like the read path does: `408`, `429` and `5xx` are
     /// transient (honoring `Retry-After`), as is a `401` with a transient token replacement
     /// error. Other statuses are fatal. The status message carries only the
     /// S3 error code and safe request ID, since an error `Message` can quote the request's
     /// query (an upload ID) that the redacted URL hides
     pub fn into_error(self, context: &str) -> AttemptError {
-        if self.status == StatusCode::UNAUTHORIZED
+        if self.has_transient_token_error()
             && let Some(error) = &self.token_error
-            && error.is_transient()
         {
             return AttemptError::transient(error.to_string());
         }

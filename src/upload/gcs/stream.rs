@@ -13,7 +13,7 @@ use super::{
     WRITE_MARKER_NAME, WriteBody, WriteMethod, WriteRequest, WriterJob, encode_query_component,
     parse_decimal, resource,
 };
-use crate::retry::{AttemptError, is_retryable_status};
+use crate::retry::{AttemptError, GaveUp, is_retryable_status, retry};
 use crate::types::Blake3Hex;
 use crate::upload::digest::{PartHash, PartTree};
 use crate::upload::file::ActiveFile;
@@ -48,6 +48,13 @@ impl std::fmt::Debug for SessionUrl {
 enum Initiation {
     Open(SessionUrl),
     Conflict,
+    Interrupted,
+}
+
+enum PushStep {
+    Continue,
+    Done(UploadOutcome),
+    Interrupted,
 }
 
 enum Step {
@@ -102,15 +109,27 @@ impl Publication {
                 .headers
                 .insert("content-type", "application/json".parse()?);
             match self.send(request).await {
-                Ok(reply)
+                Ok(None) => return Ok(Initiation::Interrupted),
+                Ok(Some((reply, _permit)))
                     if reply.status == StatusCode::PRECONDITION_FAILED
                         && self.plan.condition().wire().is_some() =>
                 {
                     return Ok(Initiation::Conflict);
                 }
-                Ok(reply) if !is_retryable_status(reply.status) => break reply,
+                Ok(Some((reply, _permit)))
+                    if !is_retryable_status(reply.status) && !reply.has_transient_token_error() =>
+                {
+                    if !reply.status.is_success() {
+                        self.stop_plan();
+                    }
+                    break reply;
+                }
                 Err(AttemptError::Fatal(e)) => return Err(e),
-                _ => self.backoff().await?,
+                _ => {
+                    if !self.backoff().await? {
+                        return Ok(Initiation::Interrupted);
+                    }
+                }
             }
         };
         ensure!(
@@ -128,18 +147,35 @@ impl Publication {
     }
 
     async fn cancel(&self, url: &SessionUrl) -> Result<()> {
-        let req = WriteRequest::new(
-            WriteMethod::Delete,
-            &url.0,
-            &self.endpoint.auth,
-            WriteBody::empty(),
-        );
-        match self.send(req).await {
-            Ok(r) if r.status.is_success() || matches!(r.status.as_u16(), 404 | 410 | 499) => {
-                Ok(())
-            }
-            _ => bail!("GCS session cancellation failed"),
-        }
+        retry(
+            &self.uploader.config().retry,
+            |_| {},
+            |_| async {
+                let req = WriteRequest::new(
+                    WriteMethod::Delete,
+                    &url.0,
+                    &self.endpoint.auth,
+                    WriteBody::empty(),
+                );
+                let reply = self.send_unstoppable(req).await?;
+                if reply.status.is_success() || matches!(reply.status.as_u16(), 404 | 410 | 499) {
+                    Ok(())
+                } else if reply.has_transient_token_error() {
+                    Err(reply.into_error("GCS session cancel"))
+                } else if is_retryable_status(reply.status) {
+                    Err(AttemptError::transient(format!(
+                        "GCS session cancellation returned {}",
+                        reply.status
+                    )))
+                } else {
+                    Err(AttemptError::fatal(eyre!(
+                        "GCS session cancellation failed"
+                    )))
+                }
+            },
+        )
+        .await
+        .map_err(GaveUp::into_report)
     }
 
     async fn chunk(
@@ -148,7 +184,7 @@ impl Publication {
         bytes: Bytes,
         first: u64,
         final_crc: Option<Crc32c>,
-    ) -> Result<Option<UploadOutcome>> {
+    ) -> Result<PushStep> {
         let end = first + bytes.len() as u64;
         let total = if final_crc.is_some() {
             end.to_string()
@@ -179,19 +215,28 @@ impl Publication {
                     .insert("x-goog-hash", format!("crc32c={crc}").parse()?);
             }
             let reply = match self.send(req).await {
-                Ok(r) if !is_retryable_status(r.status) => Some(r),
+                Ok(None) => return Ok(PushStep::Interrupted),
+                Ok(Some((r, permit))) if r.has_transient_token_error() => {
+                    drop(permit);
+                    None
+                }
+                Ok(Some((r, permit))) if !is_retryable_status(r.status) => Some((r, permit)),
                 Err(AttemptError::Fatal(_)) => bail!("GCS session request failed"),
-                _ => None,
+                _ => {
+                    ambiguous = true;
+                    step = Step::Status;
+                    None
+                }
             };
             match reply {
-                Some(r) if r.status == StatusCode::PERMANENT_REDIRECT => {
+                Some((r, _permit)) if r.status == StatusCode::PERMANENT_REDIRECT => {
                     let next = acknowledged(r.header("range"))?;
                     ensure!(
                         (floor..=end).contains(&next),
                         "GCS acknowledged an offset outside the replay window"
                     );
                     if next == end && final_crc.is_none() {
-                        return Ok(None);
+                        return Ok(PushStep::Continue);
                     }
                     let progress = next > floor;
                     let probed = matches!(step, Step::Status);
@@ -209,48 +254,61 @@ impl Publication {
                         continue;
                     }
                 }
-                Some(r) if matches!(r.status, StatusCode::OK | StatusCode::CREATED) => {
+                Some((r, _permit)) if matches!(r.status, StatusCode::OK | StatusCode::CREATED) => {
                     let crc =
                         final_crc.ok_or_else(|| eyre!("GCS published an incomplete stream"))?;
                     let receipt = resource(&r.body, &self.plan.target, None)?
                         .receipt()?
                         .verify(end, crc)?;
-                    return Ok(Some(UploadOutcome::GcsUploaded {
+                    return Ok(PushStep::Done(UploadOutcome::GcsUploaded {
                         receipt,
                         confirmed_by: Confirmation::Reply,
                     }));
                 }
-                Some(r) if matches!(r.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
+                Some((r, _permit))
+                    if matches!(r.status, StatusCode::NOT_FOUND | StatusCode::GONE) =>
+                {
                     if let Some(crc) = final_crc {
-                        return self.settle(end, crc).await.map(Some);
+                        return self.settle(end, crc).await.map(PushStep::Done);
                     }
+                    self.stop_plan();
                     bail!("GCS resumable session expired before the final chunk")
                 }
-                Some(r)
+                Some((r, _permit))
                     if r.status == StatusCode::PRECONDITION_FAILED
                         && self.plan.condition().wire().is_some() =>
                 {
                     if ambiguous && let Some(crc) = final_crc {
-                        return self.settle(end, crc).await.map(Some);
+                        return self.settle(end, crc).await.map(PushStep::Done);
                     }
-                    return Ok(Some(UploadOutcome::Conflict));
+                    return Ok(PushStep::Done(UploadOutcome::Conflict));
                 }
-                Some(r) => bail!("GCS resumable PUT returned {}", r.status),
-                None => {
-                    ambiguous = true;
-                    step = Step::Status;
+                Some((r, _permit)) => {
+                    self.stop_plan();
+                    bail!("GCS resumable PUT returned {}", r.status);
                 }
+                None => {}
             }
             let retry = &self.uploader.config().retry;
             if failures >= retry.max_retries {
-                if let Some(crc) = final_crc {
-                    return self.settle(end, crc).await.map(Some);
+                if ambiguous && let Some(crc) = final_crc {
+                    return self.settle(end, crc).await.map(PushStep::Done);
                 }
+                self.stop_plan();
                 bail!("GCS resumable retry limit reached")
             }
             failures += 1;
             self.retries += 1;
-            tokio::time::sleep(retry.delay(failures, None)).await;
+            let delay = retry.delay(failures, None);
+            if let Some(stop) = &self.stop {
+                tokio::select! {
+                    biased;
+                    () = stop.wait_stopped() => return Ok(PushStep::Interrupted),
+                    () = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 }
@@ -375,25 +433,24 @@ impl Stream {
             Route::Lookahead => unreachable!("no request yet"),
         }
     }
-    async fn push(
-        &mut self,
-        mut bytes: Bytes,
-        last: bool,
-        origin: Origin<'_>,
-    ) -> Result<Option<UploadOutcome>> {
+    async fn push(&mut self, mut bytes: Bytes, last: bool, origin: Origin<'_>) -> Result<PushStep> {
         if matches!(self.route, Route::Lookahead) {
             if last && bytes.len() as u64 <= self.publish.plan.single {
                 self.route = Route::Single;
                 let bytes = self.hash(bytes, true).await?;
                 origin.before_publish()?;
-                return self.publish.put(bytes, self.hashes.crc).await.map(Some);
+                return Ok(match self.publish.put(bytes, self.hashes.crc).await? {
+                    Some(outcome) => PushStep::Done(outcome),
+                    None => PushStep::Interrupted,
+                });
             }
             self.route = match self.publish.start().await? {
                 Initiation::Open(url) => Route::Resumable(url),
                 Initiation::Conflict => {
                     self.route = Route::Rejected;
-                    return Ok(Some(UploadOutcome::Conflict));
+                    return Ok(PushStep::Done(UploadOutcome::Conflict));
                 }
+                Initiation::Interrupted => return Ok(PushStep::Interrupted),
             };
         }
         while !bytes.is_empty() {
@@ -407,16 +464,17 @@ impl Stream {
             let Route::Resumable(url) = &self.route else {
                 unreachable!("single and rejected writes are terminal")
             };
-            if let Some(outcome) = self
+            match self
                 .publish
                 .chunk(url, body, first, final_chunk.then_some(self.hashes.crc))
                 .await?
             {
-                return Ok(Some(outcome));
+                PushStep::Continue => {}
+                terminal => return Ok(terminal),
             }
         }
         ensure!(!last, "GCS omitted the final receipt");
-        Ok(None)
+        Ok(PushStep::Continue)
     }
 }
 
@@ -437,7 +495,7 @@ pub(in crate::upload) fn writer(uploader: &Uploader, job: WriterJob) -> Result<U
     let uploader = uploader.clone();
     tokio::runtime::Handle::try_current()?.spawn(async move {
         let run = async {
-            let publish = Publication::new(uploader, plan, job.metadata, None, None).await?;
+            let publish = Publication::new(uploader, plan, job.metadata, None, None, None).await?;
             let mut stream = Stream::new(publish, job.digest == StreamDigest::Report, None);
             let result = async {
                 loop {
@@ -463,17 +521,21 @@ pub(in crate::upload) fn writer(uploader: &Uploader, job: WriterJob) -> Result<U
                     } else {
                         0
                     };
-                    if let Some(outcome) = stream.push(bytes, last, Origin::Writer).await? {
-                        if !last {
-                            link.fail(&eyre!("GCS write condition failed"));
+                    match stream.push(bytes, last, Origin::Writer).await? {
+                        PushStep::Done(outcome) => {
+                            if !last {
+                                link.fail(&eyre!("GCS write condition failed"));
+                            }
+                            return stream.publish.report(
+                                outcome,
+                                stream.method(),
+                                total,
+                                stream.hashes.digest(),
+                                Origin::Writer,
+                            );
                         }
-                        return stream.publish.report(
-                            outcome,
-                            stream.method(),
-                            total,
-                            stream.hashes.digest(),
-                            Origin::Writer,
-                        );
+                        PushStep::Continue => {}
+                        PushStep::Interrupted => unreachable!("writer has no plan stop signal"),
                     }
                 }
             }
@@ -505,7 +567,15 @@ pub(in crate::upload) async fn growing(
     };
     let job = init.prepared.job;
     let layout = init.prepared.layout;
-    let publish = Publication::new(init.uploader, plan, job.metadata, lane, init.activity).await?;
+    let publish = Publication::new(
+        init.uploader,
+        plan,
+        job.metadata,
+        lane,
+        init.activity,
+        Some(signal.clone()),
+    )
+    .await?;
     let mut stream = Stream::new(publish, job.digest == StreamDigest::Report, None);
     let (mut growth, origin) = Growth::new(&job.source, layout.max_len());
     let result = async {
@@ -547,18 +617,22 @@ pub(in crate::upload) async fn growing(
             if signal.is_stopped() {
                 return Ok(stream.interrupt().await);
             }
-            if let Some(outcome) = stream.push(bytes, last, Origin::Growing(&origin)).await? {
-                let report = stream.publish.report(
-                    outcome,
-                    stream.method(),
-                    growth.final_len().unwrap_or(0),
-                    stream.hashes.digest(),
-                    Origin::Growing(&origin),
-                )?;
-                return Ok(SessionRun::Finished(Box::new(SessionOutput {
-                    report,
-                    file_hashes: None,
-                })));
+            match stream.push(bytes, last, Origin::Growing(&origin)).await? {
+                PushStep::Done(outcome) => {
+                    let report = stream.publish.report(
+                        outcome,
+                        stream.method(),
+                        growth.final_len().unwrap_or(0),
+                        stream.hashes.digest(),
+                        Origin::Growing(&origin),
+                    )?;
+                    return Ok(SessionRun::Finished(Box::new(SessionOutput {
+                        report,
+                        file_hashes: None,
+                    })));
+                }
+                PushStep::Interrupted => return Ok(stream.interrupt().await),
+                PushStep::Continue => {}
             }
         }
     }
@@ -607,7 +681,15 @@ pub(in crate::upload) async fn file(
         init.whole_tree
             .map(|tree| Whole::new(tree, source.offset()))
     };
-    let publish = Publication::new(init.uploader, plan, init.metadata, lane, init.activity).await?;
+    let publish = Publication::new(
+        init.uploader,
+        plan,
+        init.metadata,
+        lane,
+        init.activity,
+        Some(signal.clone()),
+    )
+    .await?;
     let report_digest = init.prepared.job.digest.is_report();
     let mut stream = Stream::new(publish, report_digest, whole());
     let result = async {
@@ -684,8 +766,10 @@ pub(in crate::upload) async fn file(
             if signal.is_stopped() {
                 return Ok(None);
             }
-            if let Some(outcome) = stream.push(bytes, last, Origin::File(&active)).await? {
-                return Ok(Some(outcome));
+            match stream.push(bytes, last, Origin::File(&active)).await? {
+                PushStep::Done(outcome) => return Ok(Some(outcome)),
+                PushStep::Interrupted => return Ok(None),
+                PushStep::Continue => {}
             }
         }
     }
@@ -837,6 +921,68 @@ mod tests {
         signal.stop_only();
         let run = timeout(Duration::from_secs(1), task).await???;
         assert!(matches!(run, SessionRun::Interrupted));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopping_a_plan_cancels_queued_gcs_write_before_sending() -> Result<()> {
+        use crate::gcs_auth::{BearerAuth, GcsTokenProvider};
+        use crate::transport::{Transport, TransportConfig};
+        use std::num::NonZeroUsize;
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source");
+        std::fs::write(&path, b"abc")?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+        let tcfg = TransportConfig {
+            connections: NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        };
+        let transport = Transport::with_gcs_write_emulator(tcfg, server.local_addr()?, &provider)?;
+        let held = transport.request_slot(None).await?;
+        let uploader = Uploader::with_transport(
+            transport,
+            UploadConfig::new(StateDir::new(dir.path())?),
+            upload::silent(),
+        );
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::Bearer(BearerAuth::Provider(provider)),
+        );
+        let init = SessionInit {
+            prepared: uploader.prepare(UploadJob {
+                source: UploadSource::open(&path)?,
+                target: UploadTarget::gcs(
+                    bucket.object("key".parse()?),
+                    GcsWritePolicy::Write(WritePrecondition::Unconditional),
+                ),
+                metadata: ObjectMetadata::new(),
+                digest: ContentDigest::None,
+            })?,
+            uploader,
+            metadata: ObjectMetadata::new(),
+            hashed_ahead: None,
+            whole_tree: None,
+            activity: None,
+            hash_alloc: None,
+        };
+        let signal = Arc::new(FailureSignal::new());
+        let task = tokio::spawn(file(init, None, signal.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        signal.stop_only();
+        drop(held);
+        let run = timeout(Duration::from_secs(1), task).await???;
+        assert!(matches!(run, SessionRun::Interrupted));
+        assert!(
+            timeout(Duration::from_millis(100), server.accept())
+                .await
+                .is_err(),
+            "stopped queued write must not send a request"
+        );
         Ok(())
     }
 

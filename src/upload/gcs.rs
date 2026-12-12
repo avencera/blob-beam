@@ -13,7 +13,7 @@ use eyre::{Result, bail, ensure, eyre};
 use http::{HeaderMap, HeaderName, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use super::scheduler::{LargeLane, PlanActivity};
+use super::scheduler::{FailureSignal, LargeLane, PlanActivity};
 use super::{
     Confirmation, ContentHeader, GcsObjectTarget, Generation, GrowingJob, ObjectMetadata,
     PartReads, PayloadSigning, PlanTerms, PreparedGrowing, PreparedKind, PreparedUpload, Provider,
@@ -26,7 +26,9 @@ use crate::retry::{AttemptError, GaveUp, retry};
 use crate::sigv4::{encode_path, encode_query_component};
 use crate::source::{Auth, RemoteObject};
 use crate::state::{AtomicWrite, write_atomic};
-use crate::transport::{ObjectReply, WriteBody, WriteMethod, WriteRequest, WriteResponse};
+use crate::transport::{
+    ObjectReply, RequestSlot, WriteBody, WriteMethod, WriteRequest, WriteResponse,
+};
 use crate::types::{Blake3Hex, RedactedUrl, parse_decimal};
 
 pub(super) use stream::{file, growing, writer};
@@ -413,6 +415,7 @@ pub(super) async fn delete(
             let reply = uploader.transport().send_write(request).await?;
             match reply.status {
                 StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+                _ if reply.has_transient_token_error() => Err(reply.into_error("GCS DELETE")),
                 status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
                     Err(AttemptError::transient(format!(
                         "GCS DELETE returned {status}"
@@ -450,6 +453,7 @@ struct Publication {
     metadata: ObjectMetadata,
     lane: Option<Arc<LargeLane>>,
     activity: Option<Arc<PlanActivity>>,
+    stop: Option<Arc<FailureSignal>>,
     sent: Arc<AtomicU64>,
     retries: u32,
     started: Instant,
@@ -462,6 +466,7 @@ impl Publication {
         metadata: ObjectMetadata,
         lane: Option<Arc<LargeLane>>,
         activity: Option<Arc<PlanActivity>>,
+        stop: Option<Arc<FailureSignal>>,
     ) -> Result<Self> {
         let endpoint = Endpoint::new(&uploader, &plan.target).await?;
         Ok(Self {
@@ -471,6 +476,7 @@ impl Publication {
             metadata,
             lane,
             activity,
+            stop,
             marker: WriteMarker::new(),
             sent: Arc::default(),
             retries: 0,
@@ -478,7 +484,17 @@ impl Publication {
         })
     }
 
-    async fn send(&self, mut req: WriteRequest<'_>) -> Result<WriteResponse, AttemptError> {
+    fn stop_plan(&self) {
+        if let Some(stop) = &self.stop {
+            stop.stop_only();
+        }
+    }
+
+    async fn send_request(
+        &self,
+        mut req: WriteRequest<'_>,
+        interruptible: bool,
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
         let inner = &self.uploader.inner;
         let data = req.method.as_method() == http::Method::PUT && !req.body.is_empty();
         if data {
@@ -500,9 +516,25 @@ impl Publication {
             .as_ref()
             .map(|a| if chunk { a.parts_pair() } else { a.puts_pair() });
         let lane = self.lane.as_ref().and_then(|l| l.requests.as_ref());
-        let (response, _) = inner
+        let stop = interruptible
+            .then(|| self.stop.as_deref().map(FailureSignal::stop_pair))
+            .flatten();
+        inner
             .transport
-            .send_write_tracked(req, lane, Some(active), plan_active, None)
+            .send_write_tracked(req, lane, Some(active), plan_active, stop)
+            .await
+    }
+
+    async fn send(
+        &self,
+        req: WriteRequest<'_>,
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
+        self.send_request(req, true).await
+    }
+
+    async fn send_unstoppable(&self, req: WriteRequest<'_>) -> Result<WriteResponse, AttemptError> {
+        let (response, _) = self
+            .send_request(req, false)
             .await?
             .expect("no stop signal");
         Ok(response)
@@ -524,7 +556,7 @@ impl Publication {
         })
     }
 
-    async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<UploadOutcome> {
+    async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<Option<UploadOutcome>> {
         let url = self.endpoint.object(&self.plan.target)?;
         let size = body.len() as u64;
         let mut headers = HeaderMap::new();
@@ -551,26 +583,38 @@ impl Publication {
             );
             req.headers = headers.clone();
             match self.send(req).await {
-                Ok(r)
+                Ok(None) => return Ok(None),
+                Ok(Some((r, permit)))
                     if r.status == StatusCode::TOO_MANY_REQUESTS
                         || r.status == StatusCode::CONFLICT
-                            && r.body.windows(16).any(|w| w == b"OperationAborted") =>
+                            && r.body.windows(16).any(|w| w == b"OperationAborted")
+                        || r.has_transient_token_error() =>
                 {
-                    self.backoff().await?
+                    drop(permit);
+                    if !self.backoff().await? {
+                        return Ok(None);
+                    }
                 }
-                Ok(r)
+                Ok(Some((r, _permit)))
                     if r.status == StatusCode::PRECONDITION_FAILED
                         && self.plan.condition().wire().is_some() =>
                 {
-                    return Ok(UploadOutcome::Conflict);
+                    return Ok(Some(UploadOutcome::Conflict));
                 }
-                Err(AttemptError::Transient { .. }) => return self.settle(size, crc).await,
+                Err(AttemptError::Transient { .. }) => {
+                    return self.settle(size, crc).await.map(Some);
+                }
                 Err(AttemptError::Fatal(e)) => return Err(e),
-                Ok(r) if r.status.is_server_error() || r.status == StatusCode::REQUEST_TIMEOUT => {
-                    return self.settle(size, crc).await;
+                Ok(Some((r, _permit)))
+                    if r.status.is_server_error() || r.status == StatusCode::REQUEST_TIMEOUT =>
+                {
+                    return self.settle(size, crc).await.map(Some);
                 }
-                Ok(r) if r.status.is_success() => break r,
-                Ok(r) => bail!("GCS PUT returned {}", r.status),
+                Ok(Some((r, _permit))) if r.status.is_success() => break r,
+                Ok(Some((r, _permit))) => {
+                    self.stop_plan();
+                    bail!("GCS PUT returned {}", r.status);
+                }
             }
         };
         let hash = Crc32c::from_headers(&response.headers)?;
@@ -583,7 +627,7 @@ impl Publication {
             .map(str::parse)
             .transpose()?
         else {
-            return self.settle(size, crc).await;
+            return self.settle(size, crc).await.map(Some);
         };
         let receipt = match (response.header("x-goog-stored-content-length"), hash) {
             (Some(len), Some(hash)) => GcsReceipt::new(
@@ -593,24 +637,33 @@ impl Publication {
             )?,
             _ => match head(&self.uploader, &self.plan.target, Some(generation)).await {
                 Ok(ObjectReply::Found(info)) => info.receipt()?,
-                _ => return self.settle(size, crc).await,
+                _ => return self.settle(size, crc).await.map(Some),
             },
         };
-        Ok(UploadOutcome::GcsUploaded {
+        Ok(Some(UploadOutcome::GcsUploaded {
             receipt: receipt.verify(size, crc)?,
             confirmed_by: Confirmation::Reply,
-        })
+        }))
     }
 
-    async fn backoff(&mut self) -> Result<()> {
+    async fn backoff(&mut self) -> Result<bool> {
         let retry = &self.uploader.config().retry;
-        ensure!(
-            self.retries < retry.max_retries,
-            "GCS upload retry limit reached"
-        );
+        if self.retries >= retry.max_retries {
+            self.stop_plan();
+            bail!("GCS upload retry limit reached");
+        }
         self.retries += 1;
-        tokio::time::sleep(retry.delay(self.retries, None)).await;
-        Ok(())
+        let delay = retry.delay(self.retries, None);
+        if let Some(stop) = &self.stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(false),
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(true)
     }
 
     fn report(
