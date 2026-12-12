@@ -14,6 +14,11 @@ s5cmd, 3.8× the AWS CLI) and uploaded the same files at 8.84 GiB/s
 ([download results](bench/RESULTS-DOWNLOAD.md#real-s3-at-100-gbps),
 [upload results](bench/RESULTS-UPLOAD.md#after-the-direct-read-change)).
 
+On a 100 Gbps Compute Engine VM, the same large files reached 4.47 GiB/s up
+and 2.30 GiB/s down with the default GCS transport. Stock `gcloud storage`
+reached 3.10 and 2.45 GiB/s. See the [GCS measurements](bench/RESULTS-GCS.md)
+for both VM sizes and the full-tree results.
+
 ## Install
 
 ```sh

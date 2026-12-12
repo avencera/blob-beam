@@ -1,15 +1,15 @@
-# Real-S3 benchmark
+# S3 and Google Cloud Storage benchmarks
 
-This directory benchmarks blob-beam's uploads and downloads against real S3 on a machine with
-an NVMe instance store and a 100 Gbps network baseline. Results:
+The same driver and fixed input measure uploads and downloads on both services.
 
+- [RESULTS-GCS.md](RESULTS-GCS.md) compares HTTP, gRPC TLS, DirectPath and gcloud
 - [RESULTS-UPLOAD.md](RESULTS-UPLOAD.md): uploads, against s5cmd and the AWS CLI
 - [RESULTS-DOWNLOAD.md](RESULTS-DOWNLOAD.md): downloads, against the same tools
 - [RESULTS-READ-PATH.md](RESULTS-READ-PATH.md): the upload read path, measured locally
 
 | File | What it is |
 | --- | --- |
-| `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `link`, `upload`, `download`, `check-download`, `keys`, `netsample`, `verify`, `steady`, `delete`, `drop-cache` |
+| `../examples/s3_bench/` | the `s3-bench` driver: `gen`, `link`, `upload`, `download`, `check-download`, `keys`, `netsample`, `verify`, `steady`, `delete`, `drop-cache`, `hash-rate` |
 | `Dockerfile.build`, `build-binaries.sh` | builds `s3-bench` against ubuntu:24.04's glibc |
 | `s3-job.sh` | the job on the benchmark machine: scratch disk, binary, tree, runs, verification, cleanup |
 | `sweep-run.sh` | the last step after a job: copies its results out, aborts open multipart uploads, empties the run and checks that nothing is left |
@@ -25,12 +25,95 @@ release:
 - 9,197 small files, median 74 KiB
 
 The bytes are pseudo-random, incompressible and fixed by `--seed`. Each block is generated,
-written and hashed by one thread, so the manifest's BLAKE3 and CRC-64/NVME for every object
+written and hashed by one thread, so the manifest's BLAKE3, CRC32C and CRC-64/NVME for every object
 come from the bytes as written, with no read-back.
 
 A file over 24 GiB is uploaded as `<name>.part-NNNN` objects of 24 GiB carrying `whole-parts`
 metadata; every other file is one object. The **large set** is the 16 largest files (20
 objects, 154.0 GiB), linked into a directory of their own.
+
+## Google Cloud Storage
+
+The [GCS results](RESULTS-GCS.md) cover 50 and 100 Gbps VMs. At 100 Gbps
+the large-set medians were 4.47 GiB/s up and 2.30 GiB/s down with Auto,
+and 3.10 up and 2.45 down with stock gcloud. Auto selects HTTP.
+
+Use `--gcs-transport` to select GCS. Without it the driver uses S3. GCS
+uses Application Default Credentials. Leave `BENCH_S3_ENDPOINT` unset.
+Use a new regional bucket with soft delete, retention and versioning off.
+Give the VM account access only to this bucket. Use a dedicated disposable
+VM for the system-wide cache drop and TCP sampling. Set `BUCKET` to the
+bucket name. Follow [input preparation](RESULTS-GCS.md#machines-and-input)
+first. Run this Bash example from the prepared directory with the binaries
+in `PATH`. Keep result files outside the input and download trees.
+
+```bash
+set -euo pipefail
+: "${BUCKET:?set the disposable bucket name}"
+nic=100
+n=192
+memory=48GiB
+mode=auto
+id=$(openssl rand -hex 10)
+dest="$PWD/dl-$id"
+remote=(--bucket "$BUCKET" --prefix "$id/")
+selection=(--manifest manifest.json --files large)
+net=(--port 0 --interval-ms 100)
+verify=("${remote[@]}" "${selection[@]}" --gcs-transport http --digests none)
+cleanup_pair() {
+  blob-beam uploads abort "gs://$BUCKET/$id/" --include-journaled \
+    --state-dir "$PWD/state" --gcs-transport http
+  s3-bench delete "${remote[@]}" --gcs-transport http
+}
+trap cleanup_pair EXIT
+cold_cache() {
+  sync -f .
+  echo 3 > /proc/sys/vm/drop_caches
+}
+cold_cache
+s3-bench netsample "${net[@]}" --direction send --label "$id-upload" \
+  --log "$id-up.log" --out "$id-up.net" -- \
+  /usr/bin/time -o "$id-up.time" -f '%U %S %M' \
+  s3-bench upload "${remote[@]}" --label "$id-upload" --out "$id-up.json" \
+  --dir large --state-dir "$PWD/state" --connections "$n" --memory "$memory" \
+  --part-size 64MiB --small-streams 64 --max-open-uploads 16 --split-bytes 24GiB \
+  --digests none --read-mode direct --gcs-transport "$mode" \
+  --gcs-shard-size 256MiB --sample-ms 100
+s3-bench verify "${verify[@]}" --out "$id-before"
+cold_cache
+s3-bench netsample "${net[@]}" --direction receive --label "$id-download" \
+  --log "$id-down.log" --out "$id-down.net" --sync-dir "$dest" -- \
+  /usr/bin/time -o "$id-down.time" -f '%U %S %M' \
+  s3-bench download "${remote[@]}" "${selection[@]}" --label "$id-download" \
+  --out "$id-down.json" --dest "$dest" --connections "$n" --chunk-size 16MiB \
+  --file-concurrency 32 --small-streams 64 --write-mode direct \
+  --gcs-transport "$mode" --mode get --sample-ms 100
+s3-bench check-download "${selection[@]}" --layout objects --blake3 all \
+  --dir "$dest" --out "$id-check"
+s3-bench verify "${verify[@]}" --out "$id-after"
+cmp "$id-before" "$id-after"
+s3-bench steady --verify "$id-before" --nic-gbps "$nic" --net "$id-up.net" \
+  --upload "$id-up.json"
+s3-bench steady --verify "$id-before" --nic-gbps "$nic" --net "$id-down.net" \
+  --download "$id-down.json" --check-download "$id-check"
+```
+
+Use 96 connections and 24 GiB of buffers at 50 Gbps. For the full tree,
+use `--files all`, `--dir input` and `--mode sync`. Use `--files probe` for
+the fixed file and prepare its link and staged directory with `link` and
+`keys` as for the large set. For a digest report, use `--digests report`
+on upload and on both listing checks. Add `--upload "$id-up.json"` to both
+checks. Run warm-ups under separate prefixes and alternate client order.
+
+For gcloud keep the timers and checks. Replace the measured upload with
+`gcloud storage cp --recursive stage-large "gs://$BUCKET/$id"`. Create the
+empty directory with `mkdir "$dest"` before the download and run
+`gcloud storage cp --recursive "gs://$BUCKET/$id" "$dest"`. Flush `"$dest"`
+and check `"$dest/$id"`. Use `stage-all` for the full tree. Omit the
+`--upload` and `--download` arguments to `steady` for gcloud. Keep
+`--check-download` on the receive side. Only count a pair after all checks
+pass. Remove local output after verification.
+
 
 ## Upload runs
 
