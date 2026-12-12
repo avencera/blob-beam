@@ -158,6 +158,7 @@ pub(super) struct Part {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Owned {
     Upload(Fingerprint),
+    FinalizingStage(Fingerprint),
     Stage(Generation),
 }
 
@@ -202,6 +203,7 @@ impl Phase {
             | Self::Finalizing(f)
             | Self::Settling(Commit::Direct(f))
             | Self::Unknown(Commit::Direct(f))
+            | Self::CleanupPending(Owned::FinalizingStage(f), _)
             | Self::CleanupPending(Owned::Upload(f), _) => Some(f),
             _ => None,
         }
@@ -326,6 +328,7 @@ impl Record {
                     Phase::VerifyingStage(_)
                     | Phase::Staged(_)
                     | Phase::Publishing(_)
+                    | Phase::CleanupPending(Owned::FinalizingStage(_), Decision::Failed)
                     | Phase::CleanupPending(Owned::Stage(_), _)
                     | Phase::Closed(Decision::Conflict) => r.staged(),
                     Phase::Settling(c) | Phase::Unknown(c) => {
@@ -354,6 +357,19 @@ impl Record {
             Err(e) => Err(e.into()),
         }
     }
+    pub(super) fn has_obligation(dir: &StateDir, name: &str) -> Result<bool> {
+        if !dir.path().join(format!("{name}.json")).try_exists()? {
+            return Ok(false);
+        }
+        // only a locked, unstarted plan can be discarded before switching methods
+        let lock = Journal::named(dir, name, "GCS multipart upload")?;
+        if Self::read(lock.path())?.is_some_and(|r| r.phase != Phase::Planned) {
+            return Ok(true);
+        }
+        lock.remove()?;
+        Ok(false)
+    }
+
     pub(super) fn list(dir: &StateDir, bucket: &GcsBucketName) -> Result<Vec<Self>> {
         let entries = match fs::read_dir(dir.path()) {
             Ok(entries) => entries,

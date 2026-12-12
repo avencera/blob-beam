@@ -413,8 +413,6 @@ pub(super) async fn file(
     let source = &init.prepared.job.source;
     let dir = &init.uploader.config().state_dir;
     let name = journal::job_name(&plan.target, source);
-    let path = dir.path().join(format!("{name}.json"));
-    let existing = path.try_exists()?;
     match init.prepared.method {
         UploadMethod::Multipart { plan: layout } | UploadMethod::Composed { plan: layout } => {
             let permit = if matches!(init.prepared.method, UploadMethod::Composed { .. }) {
@@ -428,7 +426,7 @@ pub(super) async fn file(
             };
             if matches!(init.prepared.method, UploadMethod::Multipart { .. })
                 || permit.is_some()
-                || existing
+                || journal::Record::has_obligation(dir, &name)?
             {
                 return mpu::file(init, lane, signal, layout, permit, &name).await;
             }
@@ -445,7 +443,7 @@ pub(super) async fn file(
             };
         }
         _ => ensure!(
-            !existing,
+            !journal::Record::has_obligation(dir, &name)?,
             "unresolved GCS multipart journal, retry with the original upload settings"
         ),
     }

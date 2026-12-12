@@ -660,6 +660,39 @@ async fn live_xml_compose_and_abort() {
 }
 
 #[tokio::test]
+async fn an_unstarted_plan_allows_guarded_fallback_after_restart() {
+    let server = Server::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (u, _, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+    let (result, ()) = tokio::join!(u.upload(&j), async {
+        server.policy().await;
+        drop(server.request("POST").await);
+    });
+    assert!(result.unwrap_err().to_string().contains("unclaimed"));
+    // reproduce a crash after the first journal write and before initiation
+    let path = fs::read_dir(dir.path().join("state"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| p.extension().unwrap() == "json")
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["phase"] = json!({"state":"planned"});
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let (retry, _, job) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
+    let (result, ()) = tokio::join!(retry.upload(&job), async {
+        server.request("GET").await.reply(403, "", "").await;
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .downcast_ref::<upload::ConditionalWriteUnavailable>()
+            .is_some()
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn denied_bucket_policy_is_cached_and_falls_back_to_a_guarded_put() {
     let server = Server::new().await;
     let dir = tempfile::tempdir().unwrap();
@@ -895,7 +928,7 @@ async fn transient_part_outage_keeps_proven_progress() {
 
 #[tokio::test]
 async fn staged_finalization_can_be_recovered_or_aborted() {
-    for cancel in [true, false] {
+    for action in ["late completion", "abort", "resume"] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::new().await;
         let (u, b, j) = setup(server.addr(), dir.path(), SIZE, WritePrecondition::IfAbsent);
@@ -922,14 +955,35 @@ async fn staged_finalization_can_be_recovered_or_aborted() {
             server.request("GET").await.reply(404, "", "").await;
             let req = server.request("GET").await;
             assert!(req.path.contains(".blob-beam-tmp%2F"));
-            req.ok(&listing(&id, false).replace(KEY, &stage)).await;
+            if action == "late completion" {
+                req.ok("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>").await;
+            } else {
+                req.ok(&listing(&id, false).replace(KEY, &stage)).await;
+            }
         };
-        if cancel {
+        if action == "late completion" {
+            let cleanup = async {
+                discover.await;
+                server.metadata(&stage, &marker, 7).await;
+                server.metadata(&stage, &marker, 7).await;
+                let req = server.request("DELETE").await;
+                assert!(req.path.contains(&stage.replace('/', "%2F")));
+                assert!(req.path.ends_with("?generation=7&ifGenerationMatch=7"));
+                req.reply(204, "", "").await;
+            };
+            let (ok, ()) = timeout(Duration::from_secs(4), async {
+                tokio::join!(u.abort_gcs_upload(&b, &rows[0], true), cleanup)
+            })
+            .await
+            .expect("abort must check for a stage that finished during discovery");
+            assert!(ok.unwrap());
+        } else if action == "abort" {
             let (ok, ()) = tokio::join!(u.abort_gcs_upload(&b, &rows[0], true), async {
                 discover.await;
                 let req = server.request("DELETE").await;
                 assert!(req.path.ends_with(&format!("?uploadId={id}")));
                 req.reply(204, "", "").await;
+                server.request("GET").await.reply(404, "", "").await;
             });
             assert!(ok.unwrap());
         } else {

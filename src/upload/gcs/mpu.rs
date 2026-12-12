@@ -159,6 +159,36 @@ async fn abort(uploader: &Uploader, target: &GcsObjectTarget, id: &UploadId) -> 
     .map_err(|_| eyre!("could not abort GCS multipart upload"))
 }
 
+async fn abort_finalizing_stage(
+    uploader: &Uploader,
+    bucket: &GcsBucketTarget,
+    target: &GcsObjectTarget,
+    lock: &Journal,
+    record: &mut Record,
+    f: Fingerprint,
+) -> Result<()> {
+    let stage = match compose::inspect(uploader, target, record).await? {
+        Some(g) => Some(g),
+        None => {
+            if let Some(id) = rediscover(uploader, bucket, target, f).await? {
+                abort(uploader, target, &id).await?;
+            }
+            // completion can win while discovery or abort is in flight
+            compose::inspect(uploader, target, record).await?
+        }
+    };
+    if let Some(g) = stage {
+        record
+            .persist(
+                lock,
+                Phase::CleanupPending(Owned::Stage(g), Decision::Failed),
+            )
+            .await?;
+        compose::cleanup(uploader, target, record, g).await?;
+    }
+    Ok(())
+}
+
 async fn list_parts(
     p: &Publication,
     target: &GcsObjectTarget,
@@ -447,6 +477,17 @@ impl Run<'_> {
             .await?;
         match owned {
             Owned::Stage(g) => compose::cleanup(&self.p.uploader, &self.target, &self.r, g).await?,
+            Owned::FinalizingStage(f) => {
+                abort_finalizing_stage(
+                    &self.p.uploader,
+                    &self.p.plan.bucket(),
+                    &self.target,
+                    &self.lock,
+                    &mut self.r,
+                    f,
+                )
+                .await?;
+            }
             Owned::Upload(f) => {
                 let recovered;
                 let id = if let Some(id) = id {
@@ -629,10 +670,6 @@ impl Run<'_> {
     async fn run(&mut self) -> Result<UploadOutcome> {
         match self.r.phase {
             Phase::Planned => {
-                ensure!(
-                    !self.r.staged() || self.permit.is_some(),
-                    "GCS staging unavailable"
-                );
                 if let Err(e) = self.file.source().check_unchanged() {
                     self.lock.remove()?;
                     return Err(e);
@@ -776,6 +813,10 @@ pub(super) async fn file(
             }
         }
         let r = Record::new(binding);
+        if r.staged() && permit.is_none() {
+            lock.remove()?;
+            bail!("GCS staging unavailable, retry to select a guarded upload method")
+        }
         lock.save(&r).await?;
         r
     };
@@ -994,16 +1035,18 @@ impl Uploader {
                     "GCS upload changed since listing"
                 );
                 let target = r.xml(bucket)?;
-                let phase = match r.phase {
+                match r.phase {
                     Phase::Finalizing(f) if r.staged() => {
-                        match compose::inspect(self, &target, &r).await? {
-                            Some(g) => Phase::VerifyingStage(g),
-                            None => Phase::Sending(f),
-                        }
+                        r.persist(
+                            &lock,
+                            Phase::CleanupPending(Owned::FinalizingStage(f), Decision::Failed),
+                        )
+                        .await?;
+                        abort_finalizing_stage(self, bucket, &target, &lock, &mut r, f).await?;
                     }
-                    phase => phase,
-                };
-                match phase {
+                    Phase::CleanupPending(Owned::FinalizingStage(f), _) => {
+                        abort_finalizing_stage(self, bucket, &target, &lock, &mut r, f).await?;
+                    }
                     Phase::Unknown(_)
                     | Phase::Settling(_)
                     | Phase::Publishing(_)
@@ -1021,7 +1064,7 @@ impl Uploader {
                     Phase::VerifyingStage(g)
                     | Phase::Staged(g)
                     | Phase::CleanupPending(Owned::Stage(g), _) => {
-                        if matches!(phase, Phase::VerifyingStage(_) | Phase::Staged(_)) {
+                        if matches!(r.phase, Phase::VerifyingStage(_) | Phase::Staged(_)) {
                             r.persist(
                                 &lock,
                                 Phase::CleanupPending(Owned::Stage(g), Decision::Failed),
