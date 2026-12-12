@@ -17,6 +17,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  PROTOC: /nonexistent
   RUSTFLAGS: -D warnings
 
 jobs:
@@ -40,19 +41,21 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features cli -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features --features gcs-grpc -- -D warnings
           cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
         run: |
           cargo test --locked
           cargo test --locked --no-default-features
+          cargo test --locked --no-default-features --features cli
+          cargo test --locked --no-default-features --features gcs-grpc
           cargo test --locked --all-features
+      - name: Install just
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: just
       - name: Library dependency scope
         if: runner.os == 'Linux'
-        run: |
-          cargo tree --locked --no-default-features -e normal,build --prefix none > dependencies.txt
-          if grep -E '^(clap|color-eyre) ' dependencies.txt; then exit 1; fi
-          # no hash may map a file into memory unless the opt-in mmap feature asks (just lib-deps)
-          for flags in "" "--no-default-features" "--features http2"; do
-            cargo tree --locked $flags -e features -i blake3 --prefix none > blake3-features.txt
-            if grep -F 'blake3 feature "mmap"' blake3-features.txt; then exit 1; fi
-          done
+        run: just lib-deps

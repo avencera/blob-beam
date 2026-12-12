@@ -398,12 +398,20 @@ fn https_and_forced_grpc_stay_separate() {
     let mut config = transport_config();
     config.gcs_transport = "grpc".parse().unwrap();
     assert_eq!(config.gcs_transport, GcsTransportMode::Grpc);
-    assert!(
-        Transport::new(config)
-            .unwrap_err()
-            .to_string()
-            .contains("gRPC")
-    );
+    for mode in ["grpc", "grpc-tls", "grpc-bidi"] {
+        config.gcs_transport = mode.parse().unwrap();
+        let result = Transport::new(config);
+        if cfg!(feature = "gcs-grpc") {
+            assert!(result.is_ok());
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--features gcs-grpc")
+            );
+        }
+    }
 }
 
 #[tokio::test]

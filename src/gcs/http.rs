@@ -80,6 +80,8 @@ impl GcsRequestTarget {
 
 // one provider can be used directly or through a probe with an unsigned fallback
 pub(crate) struct GcsRead {
+    #[cfg(feature = "gcs-grpc")]
+    pub(crate) grpc: Option<super::grpc::Client>,
     pub(crate) client: Arc<GcsClient>,
     pub(crate) auth: Auth,
 }
@@ -241,7 +243,7 @@ impl WireObject {
 }
 
 // coding tokens are case insensitive and identity means no transformation
-fn normalize_encoding(value: &str) -> Option<String> {
+pub(super) fn normalize_encoding(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && !value.eq_ignore_ascii_case("identity"))
         .then(|| value.to_ascii_lowercase())

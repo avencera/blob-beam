@@ -4,13 +4,26 @@ What `get`, `sync`, `manifest` and `pull-stage` do on the wire and on disk.
 
 ## Cloud Storage
 
-A `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
+With `--gcs-transport grpc-tls` or `grpc`, the reader uses `GetObject` to select a
+generation and checksum, then runs parallel `ReadObject` requests. It checks the
+returned generation, absolute range, byte count and each supplied chunk CRC32C.
+It waits for successful trailers before it marks a range complete. An empty object
+needs only the metadata check. A retry uses the same generation. If access fails,
+the reader keeps the completed ranges. A generation or checksum mismatch clears
+them. The file writer checks the full object CRC32C before rename.
+
+`grpc-bidi` requests up to eight ranges at once in a 2 MiB buffer. Replies can arrive
+in any order across ranges. A redirect can change the read handle and routing token
+up to three times. The endpoint stays fixed. If the server denies this RPC, use
+`grpc-tls` for ordinary range reads.
+
+With `auto` or `http`, a `gs://` read uses the XML API. A `HEAD` selects the generation, stored length and
 CRC32C. If the size or checksum is missing, the reader asks the JSON API for that exact
 generation. Each range request sends `x-goog-if-generation-match`. A response must
 identify the selected generation and the exact byte range. The reader counts the bytes
 even if a chunked gzip response omits `Content-Length`. It rejects transcoded data.
 
-A small file of known size uses one whole `GET`. A listing pins the generation and gives
+Over HTTP, a small file of known size uses one whole `GET`. A listing pins the generation and gives
 the expected size and checksum. An empty object needs the CRC32C of empty data and no
 range request. A retry of a whole file starts with a new checksum.
 
@@ -44,10 +57,10 @@ the finished file.
    chunks (`max(2 MiB, size / concurrency)`, again a power of two) so it still parallelizes.
    Power-of-two chunks are whole subtrees of the file's BLAKE3 tree (see step 5).
 4. **Fetch.** `--concurrency` workers (16) pull chunks from a shared queue, each over its own
-   HTTP/1.1 connection; `--http2` turns that off.
+   HTTP/1.1 connection for HTTP transfers unless `--http2` is enabled.
    - Every request holds a permit from the global `--connections` budget, which defaults to
      `max(concurrency, 32)` and is shared across all files.
-   - Every range response must be a `206` with the exact `Content-Range` and byte count. It
+   - Every HTTP range response must be a `206` with the exact `Content-Range` and byte count. It
      must also keep the probe's `ETag`, which is sent as `If-Match` when strong. A `412` or a
      changed `ETag` fails the download, so bytes of two versions are never mixed.
    - Transient failures are retried with exponential backoff and jitter, up to

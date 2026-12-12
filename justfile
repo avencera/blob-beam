@@ -7,30 +7,33 @@ fmt-check:
 clippy:
     cargo clippy --all-targets -- -D warnings
     cargo clippy --all-targets --no-default-features -- -D warnings
+    cargo clippy --all-targets --no-default-features --features cli -- -D warnings
+    cargo clippy --all-targets --no-default-features --features gcs-grpc -- -D warnings
     cargo clippy --all-targets --all-features -- -D warnings
 
 test:
     cargo test
     cargo test --no-default-features
+    cargo test --no-default-features --features cli
+    cargo test --no-default-features --features gcs-grpc
     cargo test --all-features
 
 # keep the CLI's dependencies out of library-only builds
 lib-deps:
     #!/usr/bin/env bash
     set -euo pipefail
-    deps=$(cargo tree --no-default-features -e normal,build --prefix none)
-    if grep -E '^(clap|color-eyre) ' <<<"$deps"; then
-        echo "CLI dependency found in a --no-default-features build" >&2
-        exit 1
-    fi
-    # unless the opt-in `mmap` feature asks, no hash may map a file into memory: mapping several
-    # large files at once can push a host into swap, and a file truncated under a map raises SIGBUS
-    for flags in "" "--no-default-features" "--features http2"; do
-        features=$(cargo tree $flags -e features -i blake3 --prefix none)
-        if grep -F 'blake3 feature "mmap"' <<<"$features"; then
-            echo "blake3 is built with its mmap feature without blob-beam's mmap feature ($flags)" >&2
-            exit 1
-        fi
+    for mode in default library http2 gcs-grpc cli; do
+        flags=(--no-default-features)
+        case "$mode" in
+            default) flags=() ;;
+            library) ;;
+            *) flags+=(--features "$mode") ;;
+        esac
+        deps=$(cargo tree --locked "${flags[@]}" -e normal,build --prefix none)
+        if [[ $mode != default && $mode != cli ]] && grep -E '^(clap|color-eyre) ' <<<"$deps"; then exit 1; fi
+        if [[ $mode != default && $mode != gcs-grpc ]] && grep -E '^(tonic|prost|tokio-stream)(-| )' <<<"$deps"; then exit 1; fi
+        features=$(cargo tree --locked "${flags[@]}" -e features -i blake3 --prefix none)
+        if grep -F 'blake3 feature "mmap"' <<<"$features"; then exit 1; fi
     done
 
 check: fmt clippy test lib-deps
@@ -86,23 +89,28 @@ package *args:
     fetcher='pub fn fetcher() -> bool {
         blob_beam::Fetcher::new(blob_beam::FetchConfig::default(), blob_beam::engine::silent()).is_ok()
     }'
-    # a library-only dependent must not pull in the CLI's dependencies
-    library_only() {
-        local name=$1 dependency=$2
-        consumer "$name" "$dependency" "$fetcher"
-        deps=$(cargo tree --manifest-path "$work/$name/Cargo.toml" -e normal,build --prefix none)
-        if grep -E '^(clap|color-eyre) ' <<<"$deps"; then
-            echo "CLI dependency found in the $name dependent" >&2
-            exit 1
-        fi
-    }
-    library_only library "{ path = \"$package\", default-features = false }"
-    library_only library-http2 "{ path = \"$package\", default-features = false, features = [\"http2\"] }"
-    consumer cli "{ path = \"$package\" }" "$fetcher
+    cli="$fetcher
     pub fn run() -> blob_beam::cli::Result<()> {
         blob_beam::cli::run_as(\"my-fetch\")
     }"
-    consumer all "{ path = \"$package\", features = [\"http2\"] }" "$fetcher"
+    for name in library library-http2 library-grpc cli; do
+        source=$fetcher
+        case "$name" in
+            library) features='' ;;
+            library-http2) features='"http2"' ;;
+            library-grpc) features='"gcs-grpc"' ;;
+            cli) features='"cli"'; source=$cli ;;
+        esac
+        consumer "$name" "{ path = \"$package\", default-features = false, features = [$features] }" "$source"
+        manifest="$work/$name/Cargo.toml"
+        deps=$(cargo tree --manifest-path "$manifest" -e normal,build --prefix none)
+        if [[ $name != cli ]] && grep -E '^(clap|color-eyre) ' <<<"$deps"; then exit 1; fi
+        if [[ $name != library-grpc ]] && grep -E '^(tonic|prost|tokio-stream)(-| )' <<<"$deps"; then exit 1; fi
+        tree=$(cargo tree --manifest-path "$manifest" -e features -i blake3 --prefix none)
+        if grep -F 'blake3 feature "mmap"' <<<"$tree"; then exit 1; fi
+    done
+    consumer default "{ path = \"$package\" }" "$cli"
+    consumer all "{ path = \"$package\", features = [\"http2\", \"mmap\"] }" "$cli"
 
 # the docs.rs build, with every rustdoc warning an error
 doc:

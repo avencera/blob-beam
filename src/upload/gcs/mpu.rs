@@ -963,6 +963,7 @@ impl Uploader {
         prefix: &str,
         max_pages: usize,
     ) -> Result<Vec<GcsUploadInfo>> {
+        self.transport().config().gcs_transport.require_http()?;
         let remote = list(self, bucket, prefix, max_pages).await?;
         let records = Record::list(&self.config().state_dir, bucket.bucket())?;
         let mut rows = Vec::new();
@@ -1038,6 +1039,7 @@ impl Uploader {
         row: &GcsUploadInfo,
         include_journaled: bool,
     ) -> Result<bool> {
+        self.transport().config().gcs_transport.require_http()?;
         let dir = &self.config().state_dir;
         match &row.action {
             Action::Remote(id, locks) => {

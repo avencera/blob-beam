@@ -9,11 +9,14 @@ Examples for the `blob_beam` crate. Full API docs are on [docs.rs](https://docs.
 blob-beam = { version = "0.5", default-features = false }
 ```
 
-`default-features = false` leaves out clap and color-eyre.
+This configuration omits the CLI and gRPC dependencies. Add `features = ["gcs-grpc"]`
+to use gRPC without the CLI. The wire definitions ship with the crate. No protobuf
+compiler is required.
 
 | Feature | Default | What it adds |
 |---|---|---|
 | `cli` | on | `blob_beam::cli` and the `blob-beam` binary (clap, color-eyre) |
+| `gcs-grpc` | on | Cloud Storage v2 over TLS with its own HTTP/2 connections |
 | `http2` | off | `--http2` / `TransportConfig::http2`, through reqwest's `http2` |
 | `mmap` | off | `digest::blake3_file` (and a download's read-back BLAKE3 check) through a memory map, through blake3's `mmap` |
 
@@ -92,7 +95,18 @@ gets its own GCS client. Clones of that provider share the client across token r
 The client cache releases unused entries when a new provider connects. The cache does
 not keep credentials alive after you drop the provider and its requests.
 Set `TransportConfig::gcs_transport` to `GcsTransportMode::Http` to require HTTP.
-`Auto` also uses HTTP in this build.
+`Auto` also uses HTTP. Select `GcsTransportMode::GrpcTls` or `Grpc` for Storage v2 at
+`storage.googleapis.com:443`. These modes use `ReadObject`. Select `GrpcBidi` only
+when the bucket and project support `BidiReadObject`. These connections use webpki roots
+and a separate channel for metadata, status and cancellation. The provider supplies a
+bearer token for each authenticated RPC. A refused token can be replaced once.
+
+With the `gcs-grpc` feature and a gRPC transport,
+`Uploader::gcs_staging_compatible` checks the bucket settings.
+Check object permissions separately. `Uploader::compose_gcs` combines one to 32
+`GcsSnapshot` values from `list_objects` in slice order. Use sources in the destination
+bucket. Each source generation is pinned. The destination receives the supplied metadata
+and condition. The operation keeps the sources.
 
 #### Migrating callers
 

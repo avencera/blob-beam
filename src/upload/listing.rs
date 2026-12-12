@@ -197,6 +197,22 @@ impl Pages {
                     return Ok(None);
                 }
                 let source = RedactedUrl::parse("https://storage.googleapis.com/storage/v1/b/")?;
+                #[cfg(feature = "gcs-grpc")]
+                if transport.config().gcs_transport.grpc() {
+                    let (entries, next) = retry(
+                        policy,
+                        |notice| notify(&source, notice),
+                        |_| cursor.grpc_page(transport),
+                    )
+                    .await?;
+                    return Ok(Some(
+                        cursor
+                            .accept(entries, next)?
+                            .into_iter()
+                            .map(ListedEntry::Gcs)
+                            .collect(),
+                    ));
+                }
                 let body = retry(
                     policy,
                     |notice| notify(&source, notice),

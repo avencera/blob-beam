@@ -93,7 +93,7 @@ struct EngineArgs {
     /// Allow HTTP/2 instead of one HTTP/1.1 connection per worker (needs the `http2` feature)
     #[arg(long, global = true)]
     http2: bool,
-    /// Cloud Storage transport (auto, http or grpc)
+    /// Cloud Storage transport (auto, http, grpc, grpc-tls or grpc-bidi)
     #[arg(long, global = true, default_value = "auto")]
     gcs_transport: crate::gcs::GcsTransportMode,
     /// Spread new connections round-robin across a pool of each host's resolved addresses,
@@ -1164,6 +1164,9 @@ async fn uploads(program: &'static str, engine: &EngineArgs, action: &UploadsAct
     {
         bail!("--show-ids is unavailable for GCS, use upload fingerprints")
     }
+    if matches!(scope.prefix, PrefixUrl::Gcs(_)) {
+        engine.gcs_transport.require_http()?;
+    }
     let state_dir = scope.state.resolve()?;
     let config = UploadConfig {
         retry: RetryPolicy {
@@ -1963,25 +1966,27 @@ mod tests {
                     .contains("--show-ids")
             );
         }
-        let cli = Cli::try_parse_as(
-            "bb",
-            [
+        if !cfg!(feature = "gcs-grpc") {
+            let cli = Cli::try_parse_as(
                 "bb",
-                "manifest",
-                "missing-file",
-                "out",
-                "--gcs-transport",
-                "grpc",
-            ],
-        )
-        .unwrap();
-        assert!(
-            cli.execute()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("gRPC")
-        );
+                [
+                    "bb",
+                    "manifest",
+                    "missing-file",
+                    "out",
+                    "--gcs-transport",
+                    "grpc",
+                ],
+            )
+            .unwrap();
+            assert!(
+                cli.execute()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("gRPC")
+            );
+        }
     }
 
     #[test]

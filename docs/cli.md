@@ -24,7 +24,7 @@ blob-beam get gs://my-bucket/data/x.bin /data/ --blake3 <hex>
 blob-beam get gs://gcp-public-data-landsat/index.csv.gz ./ --no-sign-request
 ```
 
-`gs://` requests send `Accept-Encoding: gzip`, and nothing is ever decompressed. GCS then sends
+HTTP `gs://` requests send `Accept-Encoding: gzip`, and nothing is ever decompressed. GCS then sends
 an object stored with `Content-Encoding: gzip` exactly as stored. Without that header, GCS
 decompresses it on the fly, which ignores `Range` and yields bytes that no longer match the
 stored hash.
@@ -34,8 +34,20 @@ Use literal object names after the bucket slash. For example, quote
 part of the name. Slashes, including repeated slashes, are significant. The output
 directory rules for `sync` still apply. A signed HTTPS URL uses ordinary HTTP rules.
 
-`--gcs-transport auto` and `--gcs-transport http` use HTTP. This build rejects
-`--gcs-transport grpc` before it opens a connection. GCS also supports authenticated writes.
+Use `--gcs-transport` for all native Cloud Storage operations in a command.
+
+| Value | Transport |
+|---|---|
+| `auto` (default), `http` | XML and JSON over HTTPS |
+| `grpc`, `grpc-tls` | Storage v2 over TLS, parallel `ReadObject` ranges and ordered writes |
+| `grpc-bidi` | Same TLS connection settings with `BidiReadObject` for buckets with access |
+
+For example, run `blob-beam get gs://my-bucket/data/x.bin x.bin --gcs-transport grpc-tls`.
+The gRPC modes require the default `gcs-grpc` feature. A CLI built without it rejects
+these modes before I/O. A forced gRPC request never switches to HTTP. Use HTTP for
+`uploads list` and `uploads abort`. The `--http2` option applies only to HTTP requests.
+
+
 Every GCS download checks CRC32C, including composite objects without an MD5 hash.
 
 ### GCS credentials
@@ -213,7 +225,7 @@ blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --if-absent
 `put-tree` walks `DIR` recursively, refusing symlinks under `DIR` (the root `DIR` itself may
 be a symlink), non-regular files and non-UTF-8 filenames before sending anything. Files are
 opened lazily as they run so trees of thousands of files stay well under `RLIMIT_NOFILE`.
-For GCS, `size` uses a JSON listing. `checksum` checks size, requested metadata and full
+For GCS, `size` uses a JSON or gRPC listing. `checksum` checks size, requested metadata and full
 CRC32C. A miss permits replacement. Use `--if-absent` to protect existing objects.
 The following table describes S3.
 
@@ -389,7 +401,7 @@ blob-beam sync s3://bucket/ /data/x --keys-file keys.txt     # full keys, one pe
 
 - A prefix names a directory (`run7` means `run7/`). Use `--keys-file` to supply full keys
   without listing the bucket.
-  - GCS JSON listings supply size, generation and CRC32C. The download fails if the
+  - GCS JSON and gRPC listings supply size, generation and CRC32C. The download fails if the
     listed generation changes. An empty page with a next token continues the listing.
   - S3 uses `ListObjectsV2`. Every page must close `</ListBucketResult>` and say `<IsTruncated>` `true` or `false`, and
     every object must have a `Key` and a `Size`, so a cut-off body never passes for the last

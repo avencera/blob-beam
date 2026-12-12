@@ -3,7 +3,7 @@
 //! uploads to S3 and Google Cloud Storage
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
-//! over one HTTP/1.1 connection each, writes them positionally into a locked
+//! over HTTP or Cloud Storage gRPC, writes them positionally into a locked
 //! `<dest>.blob-beam.part` (around the page cache by default, see [`WriteMode`]), checkpoints
 //! finished chunks and their BLAKE3 subtree hashes to `<dest>.blob-beam.state.json`, verifies
 //! the SHA-256 or BLAKE3 (a BLAKE3 from those subtree hashes when the plan's chunks are
@@ -14,7 +14,7 @@
 //!
 //! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
 //! [`upload::UploadPlan`] to S3 or GCS through one global two-lane scheduler. Cloud Storage uses
-//! XML PUT, journaled XML multipart or ordered JSON resumable writes. A conditional
+//! XML PUT, journaled XML multipart or ordered JSON resumable writes, or Storage v2 over TLS. A conditional
 //! multipart upload publishes one verified staging generation with guarded compose.
 //! S3 uses LPT-ordered multipart
 //! sessions sharing an oldest-open-first part queue alongside an independent small-PUT lane,
@@ -53,7 +53,8 @@
 //! # }
 //! ```
 //!
-//! With the default `cli` feature, the `cli` module is the whole `blob-beam` command line
+//! The default `cli` feature includes the command line. The independent default `gcs-grpc`
+//! feature enables Storage v2 over TLS for explicitly selected gRPC transports
 
 // part files rely on flock, O_NOFOLLOW and positional writes
 #[cfg(not(unix))]

@@ -178,9 +178,9 @@ impl<T> ObjectReply<T> {
 /// Client-level settings, owned by the [`Transport`] so every engine sharing it agrees on them
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportConfig {
-    /// Route selection for native Cloud Storage reads
+    /// Route selection for native Cloud Storage requests
     pub gcs_transport: GcsTransportMode,
-    /// Requests in flight across everything sharing the transport (the global connection budget)
+    /// Shared request limit. gRPC reserves separate capacity for write status and cancellation
     pub connections: NonZeroUsize,
     /// The longest wait for response headers, any single body read, or upload body progress
     pub stall_timeout: Duration,
@@ -210,6 +210,8 @@ impl Default for TransportConfig {
 }
 
 struct Inner {
+    #[cfg(feature = "gcs-grpc")]
+    grpc: std::sync::OnceLock<Arc<crate::gcs::grpc::Pool>>,
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
     emulator_writer: Option<GcsCredentialKey>,
@@ -240,7 +242,8 @@ impl Transport {
     }
 
     /// Builds the client looking hosts up with `lookup` instead of the system resolver, for
-    /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike
+    /// [`DnsMode::System`] (one lookup per connection) and [`DnsMode::Pool`] alike; fails if a
+    /// gRPC Cloud Storage transport is selected
     pub fn with_lookup(config: TransportConfig, lookup: Arc<dyn HostLookup>) -> Result<Self> {
         Self::build(config, Some(lookup), None)
     }
@@ -272,8 +275,15 @@ impl Transport {
         emulator: Option<SocketAddr>,
     ) -> Result<Self> {
         config.gcs_transport.supported()?;
+        if lookup.is_some() && config.gcs_transport.grpc() {
+            return Err(eyre!(
+                "Transport::with_lookup does not support gRPC Cloud Storage transports"
+            ));
+        }
         Ok(Self {
             inner: Arc::new(Inner {
+                #[cfg(feature = "gcs-grpc")]
+                grpc: Default::default(),
                 gcs: Mutex::default(),
                 emulator,
                 emulator_writer: None,
@@ -314,12 +324,38 @@ impl Transport {
             clients.insert(key, client.clone());
             client
         };
+        #[cfg(feature = "gcs-grpc")]
+        let grpc_auth = match &auth {
+            Auth::Bearer(source) if provider.is_some() => Some(source.clone()),
+            _ => None,
+        };
         let auth = if provider.is_some() {
             auth.clone()
         } else {
             Auth::None
         };
-        Ok(GcsRead { client, auth })
+        Ok(GcsRead {
+            client,
+            auth,
+            #[cfg(feature = "gcs-grpc")]
+            grpc: self
+                .config()
+                .gcs_transport
+                .grpc()
+                .then(|| crate::gcs::grpc::Client {
+                    auth: grpc_auth,
+                    pool: self
+                        .inner
+                        .grpc
+                        .get_or_init(|| {
+                            Arc::new(crate::gcs::grpc::Pool::new(
+                                self.config(),
+                                self.inner.emulator,
+                            ))
+                        })
+                        .clone(),
+                }),
+        })
     }
 
     /// The settings
@@ -381,6 +417,36 @@ impl Transport {
     ) -> Result<ObjectReply<Bytes>, AttemptError> {
         let _permit = self.request_permit().await.map_err(AttemptError::Fatal)?;
         let client = self.client();
+        #[cfg(feature = "gcs-grpc")]
+        if let Some((id, selection)) = object.gcs()
+            && self.config().gcs_transport.grpc()
+            && let Some(grpc) = self.gcs(object.auth()).await?.grpc
+        {
+            let snapshot = match grpc.snapshot(id, selection, object.url()).await? {
+                ObjectReply::Found(s) => s,
+                ObjectReply::Forbidden(e) => return Ok(ObjectReply::Forbidden(e)),
+                ObjectReply::Missing(e) => return Ok(ObjectReply::Missing(e)),
+            };
+            if snapshot.stored_size() > limit as u64 {
+                return Err(AttemptError::fatal(eyre!("GCS body exceeds limit")));
+            }
+            let mut buf = Vec::with_capacity(snapshot.stored_size() as usize);
+            if snapshot.stored_size() > 0 {
+                let range = crate::ByteRange::new(0, snapshot.stored_size() - 1).expect("nonempty");
+                grpc.read(
+                    self.config().gcs_transport,
+                    &snapshot,
+                    selection,
+                    range,
+                    crate::gcs::grpc::Sink::Memory(&mut buf),
+                )
+                .await?;
+            }
+            if Crc32c::of(&buf) != snapshot.crc32c() {
+                return Err(AttemptError::fatal(eyre!("GCS CRC32C mismatch")));
+            }
+            return Ok(ObjectReply::Found(buf.into()));
+        }
         let (response, snapshot) = self.whole(object, headers).await?;
         match response.status() {
             StatusCode::OK => {
@@ -644,13 +710,16 @@ impl Drop for LanePermit {
 }
 
 /// Decrements active-request counters when a tracked write finishes or is cancelled
-struct ActiveGuard<'a> {
+pub(crate) struct ActiveGuard<'a> {
     active: &'a AtomicUsize,
     plan_active: Option<&'a AtomicUsize>,
 }
 
 impl<'a> ActiveGuard<'a> {
-    fn enter(active: &'a AtomicUsize, plan: Option<(&'a AtomicUsize, &'a AtomicUsize)>) -> Self {
+    pub(crate) fn enter(
+        active: &'a AtomicUsize,
+        plan: Option<(&'a AtomicUsize, &'a AtomicUsize)>,
+    ) -> Self {
         active.fetch_add(1, Ordering::Relaxed);
         let plan_active = plan.map(|(current, peak)| {
             let now = current.fetch_add(1, Ordering::Relaxed) + 1;

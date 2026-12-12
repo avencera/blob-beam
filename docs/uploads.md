@@ -4,7 +4,36 @@ What `put`, `put -` and `put-tree` (and `Uploader`) do on the wire and on disk.
 
 ## Google Cloud Storage
 
-GCS accepts up to 5 TiB. Files up to 16 MiB use one XML PUT if they fit
+GCS accepts up to 5 TiB. Select the transport before preparing an upload.
+
+### gRPC over TLS
+
+The gRPC modes send small files in one `BidiWriteObject` call. Larger files, stdin
+and growing files use an ordered resumable write when they exceed the single
+write limit or the stream's 8 MiB buffer. Each message carries at most 2 MiB and
+its own CRC32C. The last message carries the full CRC32C. The uploader checks
+the write marker, generation, size and checksum of the final object.
+
+`StartResumableWrite` binds the destination and condition to an in-memory session.
+The uploader keeps each replay window until the service confirms the stored offset.
+After a reset, `QueryWriteStatus` determines which bytes to resend. Status checks
+and cancellation share four reserved control slots with metadata calls. They can
+run when all data slots are busy. A redirect keeps the same session and resumes
+at the last confirmed offset. The uploader rejects an offset outside the
+unconfirmed window. A producer failure cancels the session. A new process
+starts over.
+
+For a single write or compose, the client retries temporary failures before
+dispatch and explicit rate limits. If the final reply is lost, the client
+checks the destination for the write marker, size and CRC32C. It reports
+`unknown` if it cannot confirm publication.
+
+Both standard and resumable writes enforce `--if-absent` or `--if-generation-match`
+at publication. They require no temporary objects or bucket policy reads.
+
+### HTTP
+
+Files up to 16 MiB use one XML PUT if they fit
 `--single-put-max` and the buffer budget. Large closed files use XML multipart
 upload. The default part size is 64 MiB. Each part except the last must be at
 least 5 MiB. No part can exceed 5 GiB. The uploader increases the part size to

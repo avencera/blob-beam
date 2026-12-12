@@ -3,13 +3,75 @@
 ## Commands
 
 ```sh
-just check         # fmt, clippy and tests for default, --no-default-features and --all-features, and lib-deps (no CLI crates in library builds, no blake3 mmap without the mmap feature)
+just check         # formatting, lint, feature tests and dependency boundaries
 just bench-upload  # local upload harness: per-file schedule vs the global scheduler
 just bench-download # local bulk download harness against a rate-limited range server
 just bench-dns-pool # system resolution vs the DNS pool against a local multi-VIP mock
-just package       # the crate as crates.io receives it, built as a dependency with and without cli and http2
+just package       # the crate as crates.io receives it, built as a dependency with six feature combinations
 just doc           # the docs.rs build, with rustdoc warnings as errors
 ```
+
+## Storage v2 over TLS
+
+`PROTOC=/nonexistent just check` tests the checked-in wire types. The default
+features are `cli` and `gcs-grpc`. `just lib-deps` and `just package` check library,
+HTTP/2 library, gRPC library and CLI-only builds. The packaged consumers also
+cover defaults and all features. CI runs local tests without cloud credentials.
+
+The wire inventory follows [googleapis b958589](https://github.com/googleapis/googleapis/blob/b958589/google/storage/v2/storage.proto).
+Use the prefix `/google.storage.v2.Storage/` for each method below. The numbers
+are protobuf field numbers.
+
+| Method | Request and reply fields used for integrity and routing |
+|---|---|
+| GetObject | bucket 1, object 2, generation 3, optional guard 4 |
+| ListObjects | parent 1, size 2, token 3, prefix 6. Objects 1 and next token 3 |
+| ReadObject | generation 3, offset 4, limit 5, guard 6. Data 1, checksums 2, range 3, metadata 4 |
+| BidiReadObject | spec 1 with handle 13 and routing token 14, ranges 8. Metadata 4, ranges 6, handle 7 |
+| BidiWriteObject | ID 1 or spec 2, offset 3, data 4, checksums 6, lookup 7, flush 8, finish 9 |
+| StartResumableWrite | spec 1 with resource 1, optional guard 3 and size 8. ID 1 |
+| QueryWriteStatus, CancelResumableWrite | ID 1. Query and write return persisted size 1 or resource 2 |
+| GetBucket | name 1. Class 7, hold 14, versioning 17, encryption 20, retention 22, Autoclass 28, soft delete 31, hierarchy 32, object retention 33 |
+| ComposeObject | destination 1, sources 2, optional guard 4, checksums 10, delete sources 11 |
+| DeleteObject | bucket 1, object 2, generation 4. Omit live generation guard 5 when deleting a specific revision |
+
+`Object` has name 1, bucket 2, generation 3, size 6, checksums 16 and metadata 22.
+CRC32C is optional fixed32 at field 1 in `ObjectChecksums` and 2 in `ChecksummedData`.
+An absent generation guard allows replacement. A present zero requires absence.
+`google.rpc.Status` carries code 1 and repeated details 3. Decode only the known
+`type.googleapis.com/google.storage.v2.` details `BidiReadObjectRedirectedError`,
+`BidiWriteObjectRedirectedError` and `BidiReadObjectError`, and
+`type.googleapis.com/google.rpc.ErrorInfo`. Bidirectional calls use the literal
+bucket resource in `x-goog-request-params`. Other methods escape the slashes.
+Always escape a routing token.
+
+The opt-in tests require gcloud, `CLOUDSDK_CORE_PROJECT` and `BB_GCS_GRPC_BUCKET`.
+Use an empty regional STANDARD bucket named `bbgcs-<12 hex digits>-pr5` with
+uniform bucket-level access, public access prevention, soft delete disabled,
+Object Versioning disabled, and no retention policy, object retention, default
+event-based hold, Autoclass, customer-managed encryption, or hierarchical
+namespace (every check in `gcs_staging_compatible` must pass):
+
+```sh
+gcloud storage buckets create "gs://$BB_GCS_GRPC_BUCKET" \
+  --location=us-central1 --default-storage-class=STANDARD \
+  --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
+```
+
+Arrange to delete the objects and bucket on exit.
+
+```sh
+cargo test --locked --test e2e gcs_grpc::live:: -- --ignored --nocapture --test-threads=1
+```
+
+On December 11, 2026, in us-central1, TLS `ReadObject` verified 9 bytes and
+8,388,609 bytes. The latter used parallel ranges. `BidiReadObject` returned
+`PermissionDenied` with “The BidiReadObject RPC is not yet available for general
+use, or for bucket (<bucket>) or its project.” This restriction applies to the
+tested bucket and project. The test resumed a write at byte 262,144 after an
+interruption. For both direct and resumable writes, a competing creation or
+replacement caused `FailedPrecondition` at finish. All four competing generations
+and their bytes survived.
 
 ## Cloud Storage writes
 

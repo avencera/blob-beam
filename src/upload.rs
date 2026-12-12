@@ -168,6 +168,8 @@ mod listing;
 mod metadata;
 mod plan;
 mod scheduler;
+#[cfg(feature = "gcs-grpc")]
+pub(crate) use scheduler::FailureSignal;
 mod session;
 mod streaming;
 mod target;
@@ -370,9 +372,9 @@ pub struct UploadJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UploadMethod {
-    /// One `PutObject`
+    /// One S3 PUT, XML PUT or direct GCS gRPC write
     Single,
-    /// Ordered JSON resumable upload
+    /// Ordered JSON or gRPC resumable upload
     Resumable {
         /// Maximum payload of a chunk
         chunk_size: u64,

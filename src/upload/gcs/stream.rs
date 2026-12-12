@@ -43,13 +43,13 @@ impl std::fmt::Debug for SessionUrl {
     }
 }
 
-enum Initiation {
-    Open(SessionUrl),
+pub(super) enum Initiation<T> {
+    Open(T),
     Conflict,
     Interrupted,
 }
 
-enum PushStep {
+pub(super) enum PushStep {
     Continue,
     Done(UploadOutcome),
     Interrupted,
@@ -72,7 +72,7 @@ fn acknowledged(range: Option<&str>) -> Result<u64> {
 }
 
 impl Publication {
-    async fn start(&mut self) -> Result<Initiation> {
+    async fn start(&mut self) -> Result<Initiation<SessionUrl>> {
         let id = self.plan.target.identity();
         let condition = self
             .plan
@@ -301,15 +301,8 @@ impl Publication {
             }
             failures += 1;
             self.retries += 1;
-            let delay = retry.delay(failures, None);
-            if let Some(stop) = &self.stop {
-                tokio::select! {
-                    biased;
-                    () = stop.wait_stopped() => return Ok(PushStep::Interrupted),
-                    () = tokio::time::sleep(delay) => {}
-                }
-            } else {
-                tokio::time::sleep(delay).await;
+            if !self.wait_for_retry(failures).await {
+                return Ok(PushStep::Interrupted);
             }
         }
     }
@@ -386,6 +379,8 @@ enum Route {
     Lookahead,
     Single,
     Resumable(SessionUrl),
+    #[cfg(feature = "gcs-grpc")]
+    Grpc(Box<crate::gcs::grpc::write::Write>),
     Rejected,
 }
 
@@ -404,6 +399,14 @@ impl Stream {
         }
     }
     async fn abort(&mut self, error: eyre::Report) -> eyre::Report {
+        // stop sibling jobs before waiting for remote cleanup
+        self.publish.stop_plan();
+        #[cfg(feature = "gcs-grpc")]
+        if let Route::Grpc(write) = &self.route
+            && self.publish.cancel_grpc(write).await.is_err()
+        {
+            return eyre!("{error:#}, GCS session cancellation failed");
+        }
         if let Route::Resumable(url) = &self.route
             && self.publish.cancel(url).await.is_err()
         {
@@ -412,6 +415,10 @@ impl Stream {
         error
     }
     async fn interrupt(&self) -> SessionRun {
+        #[cfg(feature = "gcs-grpc")]
+        if let Route::Grpc(write) = &self.route {
+            let _ = self.publish.cancel_grpc(write).await;
+        }
         // the job that stopped the plan still owns its first error
         if let Route::Resumable(url) = &self.route {
             let _ = self.publish.cancel(url).await;
@@ -431,11 +438,61 @@ impl Stream {
     fn method(&self) -> UploadMethod {
         match self.route {
             Route::Resumable(_) | Route::Rejected => UploadMethod::Resumable { chunk_size: CHUNK },
+            #[cfg(feature = "gcs-grpc")]
+            Route::Grpc(ref write) if write.resumable() => {
+                UploadMethod::Resumable { chunk_size: CHUNK }
+            }
+            #[cfg(feature = "gcs-grpc")]
+            Route::Grpc(_) => UploadMethod::Single,
             Route::Single => UploadMethod::Single,
             Route::Lookahead => unreachable!("no request yet"),
         }
     }
     async fn push(&mut self, mut bytes: Bytes, last: bool, origin: Origin<'_>) -> Result<PushStep> {
+        #[cfg(feature = "gcs-grpc")]
+        if matches!(self.route, Route::Lookahead)
+            && let Some(client) = self.publish.endpoint.grpc.clone()
+        {
+            let single = last && bytes.len() as u64 <= self.publish.plan.single;
+            let size = match origin {
+                Origin::File(file) => Some(file.source().len()),
+                _ if last => Some(bytes.len() as u64),
+                _ => None,
+            };
+            self.route = match self.publish.begin_grpc(&client, size, !single).await? {
+                Initiation::Open(write) => Route::Grpc(Box::new(write)),
+                Initiation::Conflict => {
+                    self.route = Route::Rejected;
+                    return Ok(PushStep::Done(UploadOutcome::Conflict));
+                }
+                Initiation::Interrupted => return Ok(PushStep::Interrupted),
+            };
+        }
+        #[cfg(feature = "gcs-grpc")]
+        if matches!(self.route, Route::Grpc(_)) {
+            if self.publish.is_stopped() {
+                return Ok(PushStep::Interrupted);
+            }
+            let first = self.hashes.len;
+            let data = self.hash(bytes, last).await?;
+            if last {
+                origin.before_publish()?;
+            }
+            let Route::Grpc(write) = &mut self.route else {
+                unreachable!()
+            };
+            return self
+                .publish
+                .push_grpc(
+                    write,
+                    crate::gcs::grpc::write::Window {
+                        data,
+                        first,
+                        finish: last.then_some(self.hashes.crc),
+                    },
+                )
+                .await;
+        }
         if matches!(self.route, Route::Lookahead) {
             if last && bytes.len() as u64 <= self.publish.plan.single {
                 self.route = Route::Single;

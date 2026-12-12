@@ -1,0 +1,733 @@
+//! Connect the ordered upload owner to Storage RPCs and reconcile lost replies
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use eyre::{Result, ensure, eyre};
+
+use super::stream::{Initiation, PushStep};
+use super::{
+    Confirmation, ContentHeader, Crc32c, GcsBucketTarget, GcsObjectTarget, GcsWritePolicy,
+    ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader, WRITE_MARKER_NAME,
+    WritePrecondition, check_size,
+};
+use crate::gcs::GcsSnapshot;
+use crate::gcs::grpc::Client;
+use crate::gcs::grpc::wire::storage::{
+    ComposeObjectRequest, Object, ObjectChecksums, ObjectPreconditions, SourceObject,
+    WriteObjectSpec,
+};
+use crate::gcs::grpc::write::{Error, Progress, QueryError, Window, Write};
+use crate::retry::{AttemptError, GaveUp, retry};
+use crate::source::Auth;
+use crate::transport::{ActiveGuard, RequestSlot};
+
+impl Publication {
+    fn grpc_object(&self) -> Object {
+        let id = self.plan.target.identity();
+        let mut obj = Object {
+            bucket: format!("projects/_/buckets/{}", id.bucket),
+            name: id.object.to_string(),
+            metadata: self
+                .metadata
+                .iter()
+                .chain([(WRITE_MARKER_NAME, self.marker.as_str())])
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            ..Object::default()
+        };
+        for (key, v) in &self.metadata.1 {
+            let field = match key {
+                ContentHeader::Type => &mut obj.content_type,
+                ContentHeader::Language => &mut obj.content_language,
+                ContentHeader::CacheControl => &mut obj.cache_control,
+                ContentHeader::Encoding => &mut obj.content_encoding,
+                ContentHeader::Disposition => &mut obj.content_disposition,
+            };
+            field.clone_from(v);
+        }
+        obj
+    }
+
+    fn grpc_receipt(&self, obj: Object, size: u64, crc: Crc32c) -> Result<UploadOutcome> {
+        let info = obj.info(self.plan.target.identity(), None)?;
+        ensure!(
+            info.metadata.get(WRITE_MARKER_NAME).map(String::as_str) == Some(self.marker.as_str()),
+            "wrong GCS write marker"
+        );
+        Ok(UploadOutcome::GcsUploaded {
+            receipt: info.receipt()?.verify(size, crc)?,
+            confirmed_by: Confirmation::Reply,
+        })
+    }
+
+    pub(super) async fn begin_grpc(
+        &mut self,
+        client: &Client,
+        size: Option<u64>,
+        resumable: bool,
+    ) -> Result<Initiation<Write>> {
+        let spec = WriteObjectSpec {
+            resource: Some(self.grpc_object()),
+            if_generation_match: self.plan.condition().wire().map(|g| g as i64),
+            object_size: size.map(|n| n as i64),
+            appendable: (!resumable).then_some(false),
+        };
+        loop {
+            let slot = if resumable {
+                let Some(slot) = self.grpc_slot().await? else {
+                    return Ok(Initiation::Interrupted);
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            let result = client
+                .begin(&self.plan.target.identity().bucket, spec.clone(), resumable)
+                .await;
+            if matches!(result, Err(Error::Attempt(AttemptError::Fatal(_)))) {
+                self.stop_plan();
+            }
+            drop(slot);
+            match result {
+                Ok(write) => return Ok(Initiation::Open(write)),
+                Err(Error::Conflict { .. }) => return Ok(Initiation::Conflict),
+                Err(Error::QueryRefused(e) | Error::Attempt(AttemptError::Fatal(e))) => {
+                    return Err(e);
+                }
+                Err(Error::Refused(_) | Error::Attempt(AttemptError::Transient { .. })) => {
+                    if !self.backoff().await? {
+                        return Ok(Initiation::Interrupted);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn grpc_slot(&self) -> Result<Option<RequestSlot>> {
+        let inner = &self.uploader.inner;
+        let lane = self.lane.as_ref().and_then(|l| l.requests.as_ref());
+        let acquire = inner.transport.request_slot(lane);
+        let slot = if let Some(stop) = &self.stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(None),
+                permit = acquire => permit,
+            }
+        } else {
+            acquire.await
+        }?;
+        Ok(Some(slot))
+    }
+
+    pub(super) async fn cancel_grpc(&self, write: &Write) -> Result<()> {
+        retry(
+            &self.uploader.config().retry,
+            |_| {},
+            |_| async { write.cancel().await },
+        )
+        .await
+        .map_err(GaveUp::into_report)
+    }
+
+    async fn grpc_data(
+        &mut self,
+        write: &mut Write,
+        window: &Window,
+    ) -> Result<Option<Progress>, Error> {
+        let Some(_slot) = self.grpc_slot().await.map_err(AttemptError::Fatal)? else {
+            return Ok(None);
+        };
+        let inner = &self.uploader.inner;
+        let (active, plan) = if write.resumable() {
+            (
+                &inner.active_parts,
+                self.activity.as_ref().map(|a| a.parts_pair()),
+            )
+        } else {
+            (
+                &inner.active_puts,
+                self.activity.as_ref().map(|a| a.puts_pair()),
+            )
+        };
+        let _activity = ActiveGuard::enter(active, plan);
+        let sent = self.sent.clone();
+        let uploader = self.uploader.clone();
+        let stop = self.stop.clone();
+        let result = write
+            .send(
+                window,
+                Arc::new(move |n| {
+                    sent.fetch_add(n, Ordering::Relaxed);
+                    uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
+                }),
+                stop.as_deref(),
+                &mut self.retries,
+            )
+            .await;
+        if matches!(result, Err(Error::Attempt(AttemptError::Fatal(_)))) {
+            self.stop_plan();
+        }
+        result
+    }
+
+    pub(super) async fn push_grpc(
+        &mut self,
+        write: &mut Write,
+        window: Window,
+    ) -> Result<PushStep> {
+        enum Step {
+            Send,
+            Query,
+        }
+        let mut step = Step::Send;
+        let mut failures = 0;
+        let mut ambiguous = false;
+        let mut floor = window.first;
+        loop {
+            if self.is_stopped() {
+                if ambiguous && window.finish.is_some() {
+                    break;
+                }
+                return Ok(PushStep::Interrupted);
+            }
+            // the pool reserves capacity for status and cancellation even when all data slots are busy
+            let result = match step {
+                Step::Send => self.grpc_data(write, &window).await,
+                Step::Query => match write.query(&window).await {
+                    Ok(progress) => Ok(Some(progress)),
+                    Err(QueryError::Transient(error)) => Err(Error::Attempt(error)),
+                    Err(QueryError::Refused(_)) if ambiguous && window.finish.is_some() => break,
+                    Err(QueryError::Refused(error) | QueryError::Protocol(error)) => {
+                        self.stop_plan();
+                        return Err(error);
+                    }
+                },
+            };
+            match result {
+                Ok(None) => {
+                    if ambiguous && window.finish.is_some() {
+                        break;
+                    }
+                    return Ok(PushStep::Interrupted);
+                }
+                Ok(Some(Progress::Complete(obj))) => {
+                    let crc = window
+                        .finish
+                        .ok_or_else(|| eyre!("unexpected GCS resource"))?;
+                    return self
+                        .grpc_receipt(*obj, window.end(), crc)
+                        .map(PushStep::Done);
+                }
+                Ok(Some(Progress::Persisted(offset))) if write.resumable() => {
+                    self.confirm_up_to(offset);
+                    if offset == window.end() && window.finish.is_none() {
+                        return Ok(PushStep::Continue);
+                    }
+                    let probed = matches!(step, Step::Query);
+                    step = Step::Send;
+                    if offset > floor {
+                        floor = offset;
+                        failures = 0;
+                        continue;
+                    }
+                    if probed {
+                        continue;
+                    }
+                }
+                Ok(Some(Progress::Persisted(_))) => break,
+                Ok(Some(Progress::Expired)) if ambiguous || window.finish.is_some() => break,
+                Ok(Some(Progress::Expired)) => return Err(eyre!("GCS upload session expired")),
+                Err(Error::Conflict { .. }) if !ambiguous => {
+                    let _ = self.cancel_grpc(write).await;
+                    return Ok(PushStep::Done(UploadOutcome::Conflict));
+                }
+                Err(Error::Conflict { .. }) => break,
+                Err(Error::QueryRefused(_)) if window.finish.is_some() => break,
+                Err(Error::QueryRefused(e)) => {
+                    self.stop_plan();
+                    return Err(e);
+                }
+                Err(Error::Refused(reason)) => {
+                    if !ambiguous && failures >= self.uploader.config().retry.max_retries {
+                        return Err(eyre!("{reason} (GCS write retry limit reached)"));
+                    }
+                }
+                Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
+                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                    ambiguous = window.finish.is_some();
+                    if !write.resumable() {
+                        break;
+                    }
+                    step = Step::Query;
+                }
+            }
+            let retry = &self.uploader.config().retry;
+            if failures >= retry.max_retries {
+                break;
+            }
+            failures += 1;
+            self.retries += 1;
+            if !self.wait_for_retry(failures).await {
+                if ambiguous && window.finish.is_some() {
+                    break;
+                }
+                return Ok(PushStep::Interrupted);
+            }
+        }
+        if let Some(crc) = window.finish {
+            return self.settle(window.end(), crc).await.map(PushStep::Done);
+        }
+        Err(eyre!("GCS write checkpoint could not be confirmed"))
+    }
+}
+
+impl Uploader {
+    /// Checks bucket settings for temporary STANDARD objects over gRPC
+    ///
+    /// This does not test the caller's object permissions
+    ///
+    /// Requires the `gcs-grpc` feature
+    pub async fn gcs_staging_compatible(&self, bucket: &GcsBucketTarget) -> Result<bool> {
+        let grpc = self
+            .transport()
+            .gcs(&Auth::from(bucket.auth()))
+            .await
+            .map_err(|e| e.into_report(1))?
+            .grpc
+            .ok_or_else(|| eyre!("select a GCS gRPC transport"))?;
+        let b = retry(
+            &self.config().retry,
+            |_| {},
+            |_| async {
+                let _slot = self
+                    .transport()
+                    .request_permit()
+                    .await
+                    .map_err(AttemptError::Fatal)?;
+                grpc.bucket(bucket.bucket()).await
+            },
+        )
+        .await?;
+        Ok(b.storage_class == "STANDARD"
+            && !b.default_event_based_hold
+            && b.encryption.is_none()
+            && b.retention_policy.is_none()
+            && [
+                b.object_retention,
+                b.versioning,
+                b.autoclass,
+                b.hierarchical_namespace,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|s| !s.enabled)
+            && b.soft_delete_policy.and_then(|p| p.retention_duration)
+                == Some(prost_types::Duration::default()))
+    }
+
+    /// Concatenates one to 32 listed generations in order over gRPC, retaining the sources
+    ///
+    /// The destination must be in the same bucket. The service checks the condition on publication
+    ///
+    /// Requires the `gcs-grpc` feature
+    pub async fn compose_gcs(
+        &self,
+        target: &GcsObjectTarget,
+        sources: &[GcsSnapshot],
+        condition: WritePrecondition,
+        metadata: ObjectMetadata,
+    ) -> Result<UploadOutcome> {
+        ensure!(
+            (1..=32).contains(&sources.len()),
+            "GCS compose requires one to 32 sources"
+        );
+        let bucket = &target.identity().bucket;
+        let plan = Plan::new(
+            self,
+            &UploadTarget::gcs(target.clone(), GcsWritePolicy::Write(condition)),
+        )?;
+        let publication = Publication::new(self.clone(), plan, metadata, None, None, None).await?;
+        let client = publication
+            .endpoint
+            .grpc
+            .as_ref()
+            .ok_or_else(|| eyre!("select a GCS gRPC transport"))?;
+        let mut size = 0;
+        let mut crc = Crc32c::default();
+        let mut source_objects = Vec::new();
+        for source in sources {
+            ensure!(
+                &source.identity().bucket == bucket,
+                "GCS compose requires a single bucket"
+            );
+            size += source.stored_size();
+            check_size(size)?;
+            crc = crc.combine(source.crc32c(), source.stored_size());
+            let generation = source.generation().get() as i64;
+            source_objects.push(SourceObject {
+                name: source.identity().object.to_string(),
+                generation,
+                object_preconditions: Some(ObjectPreconditions {
+                    if_generation_match: Some(generation),
+                }),
+            });
+        }
+        let req = ComposeObjectRequest {
+            destination: Some(publication.grpc_object()),
+            source_objects,
+            if_generation_match: condition.wire().map(|g| g as i64),
+            object_checksums: Some(ObjectChecksums {
+                crc32c: Some(crc.value()),
+            }),
+            delete_source_objects: Some(false),
+        };
+        let retry = &self.config().retry;
+        let mut failures = 0;
+        loop {
+            let result = {
+                let _slot = self.transport().request_permit().await?;
+                client.compose(bucket, req.clone()).await
+            };
+            match result {
+                Ok(obj) => return publication.grpc_receipt(obj, size, crc),
+                Err(Error::Refused(reason)) => {
+                    ensure!(
+                        failures < retry.max_retries,
+                        "{reason} (GCS compose retry limit reached)"
+                    );
+                    failures += 1;
+                    tokio::time::sleep(retry.delay(failures, None)).await;
+                }
+                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                    return publication.settle(size, crc).await;
+                }
+                Err(Error::QueryRefused(e) | Error::Attempt(AttemptError::Fatal(e))) => {
+                    return Err(e);
+                }
+                Err(Error::Conflict {
+                    definite_destination: true,
+                }) => return Ok(UploadOutcome::Conflict),
+                Err(Error::Conflict {
+                    definite_destination: false,
+                }) => {
+                    for s in sources {
+                        let src = GcsBucketTarget::new(bucket.clone(), target.auth().clone())
+                            .object(s.identity().object.clone());
+                        super::head(self, &src, Some(s.generation()))
+                            .await?
+                            .into_found()?
+                            .receipt()?
+                            .verify(s.stored_size(), s.crc32c())?;
+                    }
+                    return Ok(UploadOutcome::Conflict);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gcs::GcsTransportMode;
+    use crate::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider};
+    use crate::source::BearerToken;
+    use crate::upload::{self, StateDir, UploadConfig};
+    use crate::{Transport, TransportConfig};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+
+    async fn publication(listener: &TcpListener) -> Result<(Publication, GcsBucketTarget)> {
+        let provider = GcsTokenProvider::static_token(BearerToken::parse("test")?);
+        let cfg = TransportConfig {
+            connections: 1.try_into()?,
+            gcs_transport: GcsTransportMode::Grpc,
+            ..Default::default()
+        };
+        let transport = Transport::with_gcs_write_emulator(cfg, listener.local_addr()?, &provider)?;
+        let bucket = GcsBucketTarget::new(
+            "bucket".parse()?,
+            GcsAuth::Bearer(BearerAuth::Provider(provider)),
+        );
+        let dir = tempfile::tempdir()?;
+        let uploader = Uploader::with_transport(
+            transport,
+            UploadConfig::new(StateDir::new(dir.path())?),
+            upload::silent(),
+        );
+        let target = UploadTarget::gcs(
+            bucket.object("key".parse()?),
+            GcsWritePolicy::Write(WritePrecondition::IfAbsent),
+        );
+        let stop = Arc::new(super::super::FailureSignal::new());
+        let p = Publication::new(
+            uploader.clone(),
+            Plan::new(&uploader, &target)?,
+            ObjectMetadata::new(),
+            None,
+            None,
+            Some(stop),
+        )
+        .await?;
+        Ok((p, bucket))
+    }
+
+    #[tokio::test]
+    async fn fatal_rpc_stops_siblings_before_session_cleanup() -> Result<()> {
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use tonic::{Status, body::Body};
+
+        for resumable in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (mut p, _) = publication(&listener).await?;
+            let client = p.endpoint.grpc.clone().unwrap();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_| async {
+                    Ok::<_, Infallible>(Status::permission_denied("denied").into_http::<Body>())
+                });
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+            let start = p.begin_grpc(&client, Some(0), resumable).await;
+            let error = match start {
+                Err(e) if resumable => e,
+                Ok(Initiation::Open(mut w)) if !resumable => {
+                    let window = Window {
+                        data: Default::default(),
+                        first: 0,
+                        finish: Some(Crc32c::default()),
+                    };
+                    p.push_grpc(&mut w, window)
+                        .await
+                        .err()
+                        .expect("write denied")
+                }
+                _ => panic!("unexpected initiation result"),
+            };
+            assert!(error.to_string().contains("PermissionDenied"));
+            assert!(p.is_stopped(), "resumable={resumable}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_a_write_waiting_for_a_data_slot() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, _) = publication(&listener).await?;
+        let client = p.endpoint.grpc.clone().unwrap();
+        let Initiation::Open(mut write) = p.begin_grpc(&client, Some(0), false).await? else {
+            panic!("expected a single write");
+        };
+        let _slot = p.uploader.transport().request_permit().await?;
+        let stop = p.stop.clone().unwrap();
+        let window = Window {
+            data: Default::default(),
+            first: 0,
+            finish: Some(Crc32c::default()),
+        };
+        let push = p.push_grpc(&mut write, window);
+        tokio::pin!(push);
+        assert!(futures::poll!(&mut push).is_pending());
+        stop.stop_only();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), push).await??,
+            PushStep::Interrupted
+        ));
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_policy_and_start_respect_request_slots_and_stop() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, bucket) = publication(&listener).await?;
+        let uploader = p.uploader.clone();
+        let _slot = uploader.transport().request_permit().await?;
+        let stop = p.stop.clone().unwrap();
+        let client = p.endpoint.grpc.clone().unwrap();
+        let policy = uploader.gcs_staging_compatible(&bucket);
+        let start = p.begin_grpc(&client, None, true);
+        tokio::pin!(policy, start);
+        tokio::select! {
+            _ = &mut policy => panic!("policy bypassed budget"),
+            _ = &mut start => panic!("start bypassed budget"),
+            _ = listener.accept() => panic!("RPC bypassed budget"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        stop.stop_only();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), start).await??,
+            Initiation::Interrupted
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_redirect_retry_before_second_rpc() -> Result<()> {
+        use crate::gcs::grpc::wire::status::{BidiWriteObjectRedirectedError, Status as RpcStatus};
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use prost::Message;
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+        use tonic::{Code, Status, body::Body};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, _) = publication(&listener).await?;
+        let stop = p.stop.clone().unwrap();
+        let client = p.endpoint.grpc.clone().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let trigger = stop.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |_| {
+                let seen = seen.clone();
+                let trigger = trigger.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    trigger.stop_only();
+                    let detail = BidiWriteObjectRedirectedError {
+                        routing_token: Some("tok".into()),
+                        ..Default::default()
+                    };
+                    let rich = RpcStatus {
+                        code: Code::Aborted as i32,
+                        details: vec![prost_types::Any {
+                            type_url:
+                                "type.googleapis.com/google.storage.v2.BidiWriteObjectRedirectedError"
+                                    .into(),
+                            value: detail.encode_to_vec(),
+                        }],
+                    };
+                    let status = Status::with_details(
+                        Code::Aborted,
+                        "redirect",
+                        rich.encode_to_vec().into(),
+                    );
+                    Ok::<_, Infallible>(status.into_http::<Body>())
+                }
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+
+        let Initiation::Open(mut write) = p.begin_grpc(&client, Some(0), false).await? else {
+            panic!("expected single write");
+        };
+        let window = Window {
+            data: Default::default(),
+            first: 0,
+            finish: Some(Crc32c::default()),
+        };
+        assert!(matches!(
+            p.push_grpc(&mut write, window).await?,
+            PushStep::Interrupted
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p.retries, 0);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_during_ambiguous_final_retry_settles_instead_of_interrupting() -> Result<()> {
+        use crate::gcs::grpc::wire::storage::{StartResumableWriteRequest, UploadId};
+        use hyper::server::conn::http2;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+        use std::sync::Mutex;
+        use tonic::server::{Grpc, UnaryService};
+        use tonic::{Request, Response, Status, body::Body};
+        use tonic_prost::ProstCodec;
+
+        struct StartSvc;
+        impl UnaryService<StartResumableWriteRequest> for StartSvc {
+            type Response = UploadId;
+            type Future = std::future::Ready<std::result::Result<Response<UploadId>, Status>>;
+            fn call(&mut self, _: Request<StartResumableWriteRequest>) -> Self::Future {
+                std::future::ready(Ok(Response::new(UploadId {
+                    upload_id: "id".into(),
+                })))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut p, _) = publication(&listener).await?;
+        let stop = p.stop.clone().unwrap();
+        let client = p.endpoint.grpc.clone().unwrap();
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = calls.clone();
+        let trigger = stop.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let log = log.clone();
+                let trigger = trigger.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let log = log.clone();
+                        let trigger = trigger.clone();
+                        async move {
+                            let method = req
+                                .uri()
+                                .path()
+                                .strip_prefix("/google.storage.v2.Storage/")
+                                .unwrap()
+                                .to_owned();
+                            log.lock().unwrap().push(method.clone());
+                            let response = match method.as_str() {
+                                "StartResumableWrite" => {
+                                    Grpc::new(
+                                        ProstCodec::<UploadId, StartResumableWriteRequest>::default(
+                                        ),
+                                    )
+                                    .unary(StartSvc, req)
+                                    .await
+                                }
+                                "BidiWriteObject" => {
+                                    trigger.stop_only();
+                                    Status::unavailable("lost final reply").into_http::<Body>()
+                                }
+                                "GetObject" => Status::not_found("unconfirmed").into_http::<Body>(),
+                                other => panic!("unexpected method {other}"),
+                            };
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        });
+
+        let Initiation::Open(mut write) = p.begin_grpc(&client, Some(0), true).await? else {
+            panic!("expected resumable write");
+        };
+        let window = Window {
+            data: Default::default(),
+            first: 0,
+            finish: Some(Crc32c::default()),
+        };
+        let step = p.push_grpc(&mut write, window).await?;
+        assert!(matches!(
+            step,
+            PushStep::Done(UploadOutcome::Unknown { .. })
+        ));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["StartResumableWrite", "BidiWriteObject", "GetObject"]
+        );
+        server.abort();
+        Ok(())
+    }
+}
