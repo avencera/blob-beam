@@ -545,12 +545,21 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
         (Direction::Send, None, None) => {}
         (Direction::Receive, Some(path), Some(dir)) => {
             let disk: Disk = read_json(path)?;
+            // recursive gcloud copies create a prefix directory inside the empty destination
+            let tree = if args.download.is_some() {
+                dir.clone()
+            } else {
+                let leaf = Path::new(&listing.prefix)
+                    .file_name()
+                    .ok_or_else(|| eyre::eyre!("missing gcloud prefix directory"))?;
+                dir.join(leaf)
+            };
             ensure!(
                 disk.ok
                     && disk.manifest_hash == listing.manifest_hash
                     && disk.files == listing.files
                     && disk.layout == layout
-                    && disk.dir == *dir
+                    && disk.dir == tree
                     && disk.blake3 == "all"
                     && disk.expected > 0
                     && disk.found == disk.expected
@@ -774,7 +783,7 @@ mod tests {
         };
         let hash = "a".repeat(64);
         let mut verified = json!({"expected":1,"listed":1,"crc_ok":1,"expected_bytes":1000,"listed_bytes":1000,"ok":true,"generations":hash,"manifest_hash":hash,"files":"large","prefix":"sample/","bucket":"test-data","missing":0,"extra":0,"size_mismatches":0,"problems":[]});
-        let mut check = json!({"expected":1,"found":1,"hashed":1,"blake3_ok":1,"expected_bytes":1000,"found_bytes":1000,"hashed_bytes":1000,"ok":true,"manifest_hash":hash,"files":"large","layout":"objects","dir":"out","blake3":"all","missing":0,"extra":0,"size_mismatches":0,"problems":[]});
+        let mut check = json!({"expected":1,"found":1,"hashed":1,"blake3_ok":1,"expected_bytes":1000,"found_bytes":1000,"hashed_bytes":1000,"ok":true,"manifest_hash":hash,"files":"large","layout":"objects","dir":"out/sample","blake3":"all","missing":0,"extra":0,"size_mismatches":0,"problems":[]});
         let mut timer = json!({"label":"copy","direction":"receive","exit_code":0,"sync_dir":"out","command":["gcloud","storage","cp","--recursive","gs://test-data/sample","out"],"bytes":1000,"wall_secs":1.0,"timeline":[[100,1,1,100],[500,1,1,400],[1000,1,1,500]]});
         write(&net, &timer);
         write(&listing, &verified);
@@ -789,6 +798,11 @@ mod tests {
         };
         let rate = steady_of(&args).unwrap().useful.unwrap();
         assert_eq!(rate.gib_per_sec, 1000.0 / 1073741824.0);
+        check["dir"] = json!("out/other");
+        write(&disk, &check);
+        assert!(steady_of(&args).is_err());
+        check["dir"] = json!("out/sample");
+        write(&disk, &check);
         let unverified = SteadyArgs {
             upload: None,
             download: None,
