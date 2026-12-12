@@ -1,13 +1,16 @@
 //! Connect the ordered upload owner to Storage RPCs and reconcile lost replies
 
+use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use eyre::{Result, ensure, eyre};
+use bytes::Bytes;
+use eyre::{Result, bail, ensure, eyre};
+use tokio::sync::{Notify, mpsc};
 
-use super::stream::{Initiation, PushStep};
+use super::stream::{Initiation, PushStep, Whole};
 use super::{
-    Confirmation, ContentHeader, Crc32c, Deferred, GcsBucketTarget, GcsObjectTarget,
+    CHUNK, Confirmation, ContentHeader, Crc32c, Deferred, GcsBucketTarget, GcsObjectTarget,
     GcsWritePolicy, ObjectMetadata, Plan, Publication, UploadOutcome, UploadTarget, Uploader,
     WRITE_MARKER_NAME, WritePrecondition, check_size,
 };
@@ -16,11 +19,17 @@ use crate::gcs::grpc::wire::storage::{
     ComposeObjectRequest, Object, ObjectChecksums, ObjectPreconditions, SourceObject,
     WriteObjectSpec,
 };
-use crate::gcs::grpc::write::{Error, Progress, QueryError, Window, Write};
+use crate::gcs::grpc::write::{
+    Error, PAYLOAD, Progress, QueryError, StreamAttempt, StreamControls, StreamFrame,
+    StreamRetryState, Window, Write,
+};
 use crate::gcs::{GcsKey, GcsSnapshot};
+use crate::pool::{BufferPool, PoolBuffer};
 use crate::retry::{AttemptError, GaveUp, retry};
 use crate::source::Auth;
 use crate::transport::{ActiveGuard, RequestSlot};
+use crate::upload::file::ActiveFile;
+use crate::upload::scheduler::HashAllocation;
 
 impl Publication {
     fn grpc_object(&self) -> Object {
@@ -280,6 +289,444 @@ impl Publication {
             return self.settle(window.end(), crc).await.map(PushStep::Done);
         }
         Err(Deferred::Retry("GCS write checkpoint could not be confirmed").into())
+    }
+}
+
+/// Frames live outside the read buffer (2 queued in channel + 1 in producer `tx.send` + 1 being encoded)
+const STREAM_FRAME_RESERVE_COUNT: u64 = 4;
+
+/// Inputs for streaming one shard range over a persistent `BidiWriteObject` RPC
+pub(super) struct ShardStreamInput<'a> {
+    pub(super) file: &'a ActiveFile,
+    pub(super) range: Range<u64>,
+    pub(super) object: Option<Whole>,
+    pub(super) file_tree: Option<Whole>,
+    pub(super) hash_alloc: Option<&'a HashAllocation>,
+}
+
+/// Signals a waiter when dropped so a shard producer never stalls if `send_stream` exits early
+struct NotifyOnDrop {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Pre-computed slice metadata for one `StreamFrame` inside the reusable read buffer
+struct FrameSlice {
+    offset: u64,
+    start: usize,
+    end: usize,
+    crc: Crc32c,
+    finish: Option<Crc32c>,
+}
+
+impl Publication {
+    pub(super) fn shard_stream_budget(file: &ActiveFile, size: u64) -> (u64, u64) {
+        let buf_len = file.buffer_len(CHUNK.min(size));
+        let frame_reserve = (STREAM_FRAME_RESERVE_COUNT * PAYLOAD as u64).min(size);
+        (buf_len, frame_reserve)
+    }
+
+    pub(super) fn can_stream_shard(&self, file: &ActiveFile, size: u64) -> bool {
+        let (buf_len, frame_reserve) = Self::shard_stream_budget(file, size);
+        let limit = self
+            .lane
+            .as_ref()
+            .and_then(|lane| lane.buffer_limit)
+            .unwrap_or_else(|| self.uploader.inner.pool.total_units());
+        BufferPool::units_for(buf_len) + BufferPool::units_for(frame_reserve) <= limit
+    }
+
+    /// Streams a whole shard range over one persistent `BidiWriteObject` RPC per attempt,
+    /// resuming from `QueryWriteStatus` on transient errors, redirects, or auth refresh
+    pub(super) async fn stream_grpc_shard(
+        &mut self,
+        write: &mut Write,
+        input: ShardStreamInput<'_>,
+    ) -> Result<(UploadOutcome, Crc32c, Option<Whole>, Option<Whole>)> {
+        struct HashState {
+            object: Option<Whole>,
+            file: Option<Whole>,
+            crc: Crc32c,
+            hashed_up_to: u64,
+        }
+
+        enum Step {
+            Send,
+            Query,
+        }
+
+        let ShardStreamInput {
+            file,
+            range,
+            object,
+            file_tree,
+            hash_alloc,
+        } = input;
+        let size = range.end - range.start;
+        // acquire reusable read buffer + frame headroom atomically before Transport (`BufferPool -> Transport`)
+        let cap = self.lane.as_ref().and_then(|l| l.buffers.as_ref());
+        let (buf_len, frame_reserve) = Self::shard_stream_budget(file, size);
+        let (buf, _frame_reservation) = self
+            .uploader
+            .inner
+            .pool
+            .acquire_with_reserve_capped(buf_len, frame_reserve, cap)
+            .await?;
+        let mut buffer = Some(buf);
+        let mut hash_state = Some(HashState {
+            object,
+            file: file_tree,
+            crc: Crc32c::default(),
+            hashed_up_to: 0,
+        });
+        let mut step = Step::Send;
+        let mut failures = 0u32;
+        let mut floor = 0u64;
+        let mut ambiguous = false;
+        let mut retry_state = StreamRetryState::default();
+
+        loop {
+            if self.is_stopped() {
+                if ambiguous {
+                    break;
+                }
+                bail!("GCS shard interrupted");
+            }
+            let result = match step {
+                Step::Query => {
+                    let allow_complete =
+                        hash_state.as_ref().is_some_and(|h| h.hashed_up_to == size);
+                    match write.query_until(size, allow_complete).await {
+                        Ok(progress) => Ok(StreamAttempt::Done(progress)),
+                        Err(QueryError::Transient(error)) => Err(Error::Attempt(error)),
+                        Err(QueryError::Refused(_)) if ambiguous => break,
+                        Err(QueryError::Refused(error) | QueryError::Protocol(error)) => {
+                            self.stop_plan();
+                            return Err(error);
+                        }
+                    }
+                }
+                Step::Send => {
+                    let Some(_slot) = self.grpc_slot().await? else {
+                        if ambiguous {
+                            break;
+                        }
+                        bail!("GCS shard interrupted");
+                    };
+                    let start = write.confirmed();
+                    let state = hash_state.take().expect("hash state present");
+                    ensure!(
+                        start <= state.hashed_up_to,
+                        "GCS confirmed offset past sent shard bytes"
+                    );
+                    let buf = buffer.take().expect("shard buffer present");
+                    let (tx, rx) = mpsc::channel::<StreamFrame>(2);
+                    let local_error = Arc::new(Notify::new());
+                    let error_notify = local_error.clone();
+                    let send_finished = Arc::new(AtomicBool::new(false));
+                    let send_done = Arc::new(Notify::new());
+                    let send_guard = NotifyOnDrop {
+                        flag: send_finished.clone(),
+                        notify: send_done.clone(),
+                    };
+                    let stop_ref = self.stop.as_deref();
+                    let range_start = range.start;
+                    let producer = async move {
+                        let send_frame = |frame: StreamFrame| {
+                            let tx = &tx;
+                            let send_finished = &send_finished;
+                            let send_done = &send_done;
+                            async move {
+                                if send_finished.load(Ordering::Acquire)
+                                    || stop_ref.is_some_and(super::FailureSignal::is_stopped)
+                                {
+                                    return false;
+                                }
+                                let done_wait = send_done.notified();
+                                tokio::pin!(done_wait);
+                                if send_finished.load(Ordering::Acquire) {
+                                    return false;
+                                }
+                                if let Some(stop) = stop_ref {
+                                    tokio::select! {
+                                        biased;
+                                        () = done_wait => false,
+                                        () = stop.wait_stopped() => false,
+                                        res = tx.send(frame) => res.is_ok(),
+                                    }
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        () = done_wait => false,
+                                        res = tx.send(frame) => res.is_ok(),
+                                    }
+                                }
+                            }
+                        };
+                        let run = async {
+                            let mut buf: PoolBuffer = buf;
+                            let mut hash_state = state;
+                            if start == size {
+                                let _ = send_frame(StreamFrame {
+                                    offset: size,
+                                    content: Bytes::new(),
+                                    crc: Crc32c::default(),
+                                    finish: Some(hash_state.crc),
+                                })
+                                .await;
+                                return Ok((buf, hash_state));
+                            }
+                            let mut pos = start;
+                            while pos < size {
+                                if send_finished.load(Ordering::Acquire)
+                                    || stop_ref.is_some_and(super::FailureSignal::is_stopped)
+                                {
+                                    break;
+                                }
+                                // align reads down to CHUNK so O_DIRECT offsets stay valid after mid-shard resume
+                                let chunk_start = pos - (pos % CHUNK);
+                                let chunk_len = CHUNK.min(size - chunk_start);
+                                let read_len = file.buffer_len(chunk_len) as usize;
+                                let slice_start = (pos - chunk_start) as usize;
+                                let last_chunk = chunk_start + chunk_len == size;
+                                let reader = file.clone();
+                                let step = tokio::task::spawn_blocking(move || {
+                                    buf.set_len(read_len);
+                                    reader.read_into(
+                                        &mut buf,
+                                        range_start + chunk_start,
+                                        chunk_len,
+                                    )?;
+                                    let data = buf.as_slice();
+                                    let mut frames = Vec::with_capacity(
+                                        chunk_len.div_ceil(PAYLOAD as u64) as usize,
+                                    );
+                                    let mut newly_hashed = 0u64;
+                                    if chunk_start + chunk_len > hash_state.hashed_up_to {
+                                        let hash_from =
+                                            (hash_state.hashed_up_to.saturating_sub(chunk_start))
+                                                as usize;
+                                        let fresh = &data[hash_from..];
+                                        if let Some(tree) = &mut hash_state.object {
+                                            tree.append(fresh, last_chunk);
+                                        }
+                                        if let Some(tree) = &mut hash_state.file {
+                                            tree.append(fresh, last_chunk);
+                                        }
+                                        newly_hashed = fresh.len() as u64;
+                                    }
+                                    let mut cursor = slice_start;
+                                    while cursor < data.len() {
+                                        let end = (cursor + PAYLOAD).min(data.len());
+                                        let frame_slice = &data[cursor..end];
+                                        let frame_crc = Crc32c::of(frame_slice);
+                                        let frame_offset = chunk_start + cursor as u64;
+                                        let frame_end = chunk_start + end as u64;
+                                        if frame_end > hash_state.hashed_up_to {
+                                            let overlap = (hash_state
+                                                .hashed_up_to
+                                                .saturating_sub(frame_offset))
+                                                as usize;
+                                            if overlap == 0 {
+                                                hash_state.crc = hash_state
+                                                    .crc
+                                                    .combine(frame_crc, frame_slice.len() as u64);
+                                            } else {
+                                                let fresh = &frame_slice[overlap..];
+                                                hash_state.crc = hash_state
+                                                    .crc
+                                                    .combine(Crc32c::of(fresh), fresh.len() as u64);
+                                            }
+                                            hash_state.hashed_up_to = frame_end;
+                                        }
+                                        let is_final = frame_end == size;
+                                        frames.push(FrameSlice {
+                                            offset: frame_offset,
+                                            start: cursor,
+                                            end,
+                                            crc: frame_crc,
+                                            finish: is_final.then_some(hash_state.crc),
+                                        });
+                                        cursor = end;
+                                    }
+                                    Ok::<_, eyre::Report>((buf, hash_state, frames, newly_hashed))
+                                })
+                                .await;
+                                let (next_buf, next_hash, frames, newly_hashed) = match step {
+                                    Ok(Ok(ok)) => ok,
+                                    Ok(Err(err)) => return Err(err),
+                                    Err(err) => return Err(eyre!("shard read task failed: {err}")),
+                                };
+                                buf = next_buf;
+                                hash_state = next_hash;
+                                if newly_hashed > 0
+                                    && let Some(alloc) = hash_alloc
+                                {
+                                    alloc.release_part(newly_hashed);
+                                }
+                                for meta in frames {
+                                    let content = Bytes::copy_from_slice(
+                                        &buf.as_slice()[meta.start..meta.end],
+                                    );
+                                    if !send_frame(StreamFrame {
+                                        offset: meta.offset,
+                                        content,
+                                        crc: meta.crc,
+                                        finish: meta.finish,
+                                    })
+                                    .await
+                                    {
+                                        return Ok((buf, hash_state));
+                                    }
+                                }
+                                pos = chunk_start + chunk_len;
+                            }
+                            Ok((buf, hash_state))
+                        }
+                        .await;
+                        if run.is_err() {
+                            error_notify.notify_one();
+                        }
+                        run
+                    };
+
+                    let inner = &self.uploader.inner;
+                    let _activity = ActiveGuard::enter(
+                        &inner.active_parts,
+                        self.activity.as_ref().map(|a| a.parts_pair()),
+                    );
+                    let sent = self.sent.clone();
+                    let uploader = self.uploader.clone();
+                    let stop = self.stop.clone();
+                    let sent_finish = Arc::new(AtomicBool::new(false));
+                    let send_fut = async {
+                        let _guard = send_guard;
+                        write
+                            .send_stream(
+                                size,
+                                rx,
+                                StreamControls {
+                                    sent_finish: sent_finish.clone(),
+                                    local_error,
+                                    count: Arc::new(move |n| {
+                                        sent.fetch_add(n, Ordering::Relaxed);
+                                        uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
+                                    }),
+                                    stop: stop.as_deref(),
+                                },
+                                &mut retry_state,
+                            )
+                            .await
+                    };
+                    let (produced, attempt) = tokio::join!(producer, send_fut);
+                    drop(_activity);
+                    drop(_slot);
+                    let (returned_buf, returned_hash) = produced?;
+                    buffer = Some(returned_buf);
+                    hash_state = Some(returned_hash);
+                    if sent_finish.load(Ordering::Acquire) {
+                        ambiguous = true;
+                    }
+                    if matches!(attempt, Err(Error::Attempt(AttemptError::Fatal(_)))) {
+                        self.stop_plan();
+                    }
+                    attempt
+                }
+            };
+
+            match result {
+                Ok(StreamAttempt::Interrupted) => {
+                    if ambiguous {
+                        break;
+                    }
+                    bail!("GCS shard interrupted");
+                }
+                Ok(StreamAttempt::Resume) => {
+                    self.retries += 1;
+                    step = Step::Query;
+                    continue;
+                }
+                Ok(StreamAttempt::Done(Progress::Complete(obj))) => {
+                    let state = hash_state.take().expect("hash state present");
+                    ensure!(
+                        state.hashed_up_to == size,
+                        "GCS published an incomplete shard"
+                    );
+                    let outcome = self.grpc_receipt(*obj, size, state.crc)?;
+                    return Ok((outcome, state.crc, state.object, state.file));
+                }
+                Ok(StreamAttempt::Done(Progress::Persisted(offset))) => {
+                    let hashed = hash_state
+                        .as_ref()
+                        .expect("hash state present")
+                        .hashed_up_to;
+                    ensure!(
+                        offset <= hashed,
+                        "GCS confirmed offset past sent shard bytes"
+                    );
+                    self.confirm_up_to(offset);
+                    let probed = matches!(step, Step::Query);
+                    step = Step::Send;
+                    if offset > floor {
+                        floor = offset;
+                        failures = 0;
+                        continue;
+                    }
+                    if probed {
+                        continue;
+                    }
+                }
+                Ok(StreamAttempt::Done(Progress::Expired)) if ambiguous => break,
+                Ok(StreamAttempt::Done(Progress::Expired)) => {
+                    bail!("GCS upload session expired");
+                }
+                Err(Error::Conflict { .. }) if !ambiguous => {
+                    return Err(eyre!("GCS temporary object already exists"));
+                }
+                Err(Error::Conflict { .. }) => break,
+                Err(Error::QueryRefused(_)) if ambiguous => break,
+                Err(Error::QueryRefused(e)) => {
+                    self.stop_plan();
+                    return Err(e);
+                }
+                Err(Error::Refused(reason)) => {
+                    if failures >= self.uploader.config().retry.max_retries {
+                        return Err(eyre!(reason)
+                            .wrap_err(Deferred::Retry("GCS write retry limit reached")));
+                    }
+                }
+                Err(Error::Attempt(AttemptError::Fatal(e))) => return Err(e),
+                Err(Error::Attempt(AttemptError::Transient { .. })) => {
+                    step = Step::Query;
+                }
+            }
+            let retry = &self.uploader.config().retry;
+            if failures >= retry.max_retries {
+                break;
+            }
+            failures += 1;
+            self.retries += 1;
+            if !self.wait_for_retry(failures).await {
+                if ambiguous {
+                    break;
+                }
+                bail!("GCS shard interrupted");
+            }
+        }
+
+        let state = hash_state.take().expect("hash state present");
+        if ambiguous && state.hashed_up_to == size {
+            let outcome = self.settle(size, state.crc).await?;
+            return Ok((outcome, state.crc, state.object, state.file));
+        }
+        Err(Deferred::Retry("GCS shard upload could not be confirmed").into())
     }
 }
 

@@ -93,6 +93,9 @@ pub struct DownloadArgs {
     /// How ranged downloads write: `direct` (around the page cache) or `buffered`
     #[arg(long, default_value = "direct")]
     pub write_mode: WriteMode,
+    /// Bytes coalesced per positional disk write
+    #[arg(long, default_value = "2MiB")]
+    pub write_buffer: ByteSize,
     /// Where the JSON result goes
     #[arg(long)]
     pub out: PathBuf,
@@ -149,6 +152,7 @@ pub struct Settings {
     file_concurrency: usize,
     small_streams: usize,
     write_mode: WriteMode,
+    write_buffer: usize,
     drop_page_cache: bool,
     max_retries: u32,
 }
@@ -336,11 +340,16 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         .ok_or_else(|| eyre!("--connections must be positive"))?;
     let concurrency = NonZeroUsize::new(args.concurrency.unwrap_or(args.connections))
         .ok_or_else(|| eyre!("--concurrency must be positive"))?;
+    let write_buffer = usize::try_from(args.write_buffer.0)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| eyre!("--write-buffer must be a positive size"))?;
     let config = FetchConfig {
         concurrency,
         chunk_size: NonZeroU64::new(args.chunk_size.0)
             .ok_or_else(|| eyre!("--chunk-size must be positive"))?,
         min_parallel_size: args.min_parallel_size.0,
+        write_buffer,
         write_mode: args.write_mode,
         ..FetchConfig::default()
     };
@@ -360,6 +369,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         file_concurrency: options.file_concurrency.get(),
         small_streams: options.small_streams.get(),
         write_mode: config.write_mode,
+        write_buffer: config.write_buffer.get(),
         drop_page_cache: config.drop_page_cache,
         max_retries: config.retry.max_retries,
     };
@@ -922,6 +932,7 @@ mod tests {
             file_concurrency: 1,
             small_streams: 1,
             write_mode: WriteMode::Direct,
+            write_buffer: ByteSize(2 << 20),
             out: PathBuf::new(),
             sample_ms: 1,
         };

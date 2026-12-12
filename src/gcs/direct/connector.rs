@@ -15,6 +15,10 @@ use tower_service::Service;
 use super::{alts::AltsHandshakeConfig, record::AltsStream};
 
 const DIAL: &str = "http://storage.googleapis.com";
+// match src/gcs/grpc/pool.rs HTTP/2 flow-control windows and stream buffer
+const STREAM_WINDOW: u32 = 16 << 20;
+const CONN_WINDOW: u32 = 64 << 20;
+const STREAMS: usize = 8;
 
 pub(super) struct AltsConnector {
     peer: SocketAddr,
@@ -29,6 +33,10 @@ impl AltsConnector {
         Endpoint::from_static(DIAL)
             .origin(Uri::from_static("https://storage.googleapis.com"))
             .connect_timeout(Duration::from_secs(15))
+            .http2_adaptive_window(false)
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONN_WINDOW)
+            .buffer_size(STREAMS)
             .connect_with_connector(Self { peer, handshake })
             .await
     }

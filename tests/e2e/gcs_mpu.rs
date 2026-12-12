@@ -1434,3 +1434,176 @@ async fn staged_initiating_abort_cleans_temporary_upload() {
     assert!(aborted.unwrap());
     assert_eq!(check_state(dir.path(), &id), 0);
 }
+
+#[tokio::test]
+async fn concurrent_gcs_multipart_uploads_bound_peak_buffered_bytes() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let provider = GcsTokenProvider::static_token(BearerToken::parse("tok").unwrap());
+    let mut tcfg = transport_config();
+    tcfg.connections = 2.try_into().unwrap();
+    let transport = Transport::with_gcs_write_emulator(tcfg, addr, &provider).unwrap();
+    // large memory budget (16 parts) with 4 open uploads of 4 parts each and connections=2
+    let mut cfg = config_in(
+        StateDir::new(dir.path().join("state")).unwrap(),
+        PART * 16,
+        4096,
+    );
+    cfg.budget =
+        upload::UploadBudget::new(PART * 16, upload::PartSize::new(PART).unwrap()).unwrap();
+    let u = Uploader::with_transport(transport, cfg, upload::silent());
+    let bucket = GcsBucketTarget::new(
+        "bucket".parse().unwrap(),
+        GcsAuth::Bearer(BearerAuth::Provider(provider)),
+    );
+
+    let file_size = PART * 4;
+    let mut jobs = Vec::new();
+    for i in 0..4 {
+        let path = dir.path().join(format!("file-{i}"));
+        fs::write(&path, vec![(i as u8) + 1; file_size as usize]).unwrap();
+        jobs.push(UploadJob {
+            source: UploadSource::open(&path).unwrap(),
+            target: UploadTarget::gcs(
+                bucket.object(format!("data/obj-{i}").parse().unwrap()),
+                GcsWritePolicy::Write(WritePrecondition::Unconditional),
+            ),
+            metadata: ObjectMetadata::new(),
+            digest: ContentDigest::None,
+        });
+    }
+    let plan = upload::UploadPlan {
+        jobs,
+        ..Default::default()
+    };
+    let options = upload::BulkUploadOptions {
+        max_open_uploads: 4.try_into().unwrap(),
+        ..Default::default()
+    };
+
+    let server = tokio::spawn(async move {
+        let mut next_id = 0u64;
+        let markers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            (String, String, u64),
+        >::new()));
+        while let Ok((socket, _)) = listener.accept().await {
+            let markers = markers.clone();
+            next_id += 1;
+            let req_id = next_id;
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap().to_owned();
+                let path = parts.next().unwrap().to_owned();
+                let mut headers = std::collections::HashMap::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (k, v) = line.split_once(':').unwrap();
+                    headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+                }
+                let len: usize = headers
+                    .get("content-length")
+                    .map_or(0, |v| v.parse().unwrap());
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+
+                let (status, extra_headers, resp_body) = if method == "POST"
+                    && path.ends_with("?uploads")
+                {
+                    let key = path
+                        .strip_prefix("/bucket/")
+                        .unwrap()
+                        .strip_suffix("?uploads")
+                        .unwrap()
+                        .to_owned();
+                    let marker = headers["x-goog-meta-blob-beam-write"].clone();
+                    let upload_id = format!("u-{req_id}");
+                    markers
+                        .lock()
+                        .unwrap()
+                        .insert(upload_id.clone(), (key, marker, req_id + 10));
+                    (
+                        200,
+                        String::new(),
+                        format!(
+                            "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                        ),
+                    )
+                } else if method == "PUT" {
+                    // brief pause so all 4 open uploads contend on part slots concurrently
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let crc = Crc32c::of(&body);
+                    (
+                        200,
+                        format!("ETag: \"part-{req_id}\"\r\nx-goog-hash: crc32c={crc}\r\n"),
+                        String::new(),
+                    )
+                } else if method == "POST" && path.contains("?uploadId=") {
+                    let upload_id = path.split("?uploadId=").nth(1).unwrap();
+                    let generation = markers.lock().unwrap()[upload_id].2;
+                    (
+                        200,
+                        format!("x-goog-generation: {generation}\r\n"),
+                        "<CompleteMultipartUploadResult><ETag>done</ETag></CompleteMultipartUploadResult>".to_owned(),
+                    )
+                } else if method == "GET" && path.starts_with("/storage/v1/b/bucket/o/") {
+                    let encoded = path
+                        .strip_prefix("/storage/v1/b/bucket/o/")
+                        .unwrap()
+                        .split('?')
+                        .next()
+                        .unwrap();
+                    let key = encoded.replace("%2F", "/");
+                    let idx: u8 = key.rsplit('-').next().unwrap().parse().unwrap();
+                    let (_, marker, generation) = markers
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .find(|(k, _, _)| k == &key)
+                        .cloned()
+                        .unwrap();
+                    let crc = Crc32c::of(&vec![idx + 1; file_size as usize]);
+                    (
+                        200,
+                        String::new(),
+                        object(&key, &marker, generation, file_size, crc).to_string(),
+                    )
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = reader.into_inner().write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let report = u.upload_plan(&plan, options).await.unwrap();
+    server.abort();
+    assert_eq!(report.objects.len(), 4);
+    assert!(!report.has_unsettled());
+    // with connections=2, part_slots = 2 + ceil(2/4) = 3, far below the 16-part memory budget
+    assert!(
+        u.counters().peak_buffered_bytes <= PART * 3,
+        "peak_buffered_bytes={} exceeded 3 * PART ({})",
+        u.counters().peak_buffered_bytes,
+        PART * 3
+    );
+    assert_eq!(u.counters().buffered_bytes, 0);
+}

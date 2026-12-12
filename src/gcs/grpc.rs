@@ -1,6 +1,6 @@
 //! Storage v2 over TLS or ALTS, with per-call credentials and bounded streaming
 
-mod pool;
+pub(super) mod pool;
 mod read;
 pub(crate) use read::Sink;
 pub(crate) mod wire;

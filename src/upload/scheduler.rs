@@ -47,8 +47,8 @@
 //!
 //! Every acquisition follows the strict acyclic order:
 //!
-//! `hash_budget` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) → `large_requests`
-//! → `Transport`.
+//! `hash_budget` → `part_slots` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) →
+//! `large_requests` → `Transport`.
 //!
 //! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
 //! their buffer and read) acquire only `Transport`. The skip check of
@@ -964,12 +964,17 @@ pub(super) async fn run_plan(
     })
 }
 
-/// The large lane's share of a plan whose small lane has work too
+/// Shared caps for the large lane of a plan
 pub(super) struct LargeLane {
     /// Buffer units the large lane may hold, leaving the small lane's reserve
     pub(super) buffers: Option<Arc<Semaphore>>,
+    /// Initial unit limit of `buffers` while the small lane is active
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) buffer_limit: Option<u64>,
     /// Requests the large lane may hold or wait for, lowered while the small lane has work
     pub(super) requests: Option<Arc<LaneCap>>,
+    /// Part-reader slots shared across all open GCS multipart uploads before acquiring buffers
+    pub(super) part_slots: Option<Arc<Semaphore>>,
 }
 
 /// How a plan's lanes share the buffer pool and the transport
@@ -1099,10 +1104,19 @@ fn compute_lane_sizing(
         .min(connections.saturating_mul(2))
         .min(total_parts)
         .max(1);
+    let part_slots = Arc::new(Semaphore::new(
+        connections.saturating_add(connections.div_ceil(4)).max(1),
+    ));
 
     if small_units.is_empty() {
         return LaneSizing {
-            lane: None,
+            lane: Some(Arc::new(LargeLane {
+                buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
+                requests: None,
+                part_slots: Some(part_slots),
+            })),
             small_reserve_units: 0,
             small_requests: 0,
             large_workers,
@@ -1116,12 +1130,13 @@ fn compute_lane_sizing(
     if max_small_units == 0 || total_units < max_large_units.saturating_add(max_small_units) {
         // pool holds less than one largest part + one largest single PUT: share fairly via FIFO
         return LaneSizing {
-            lane: requests.map(|requests| {
-                Arc::new(LargeLane {
-                    buffers: None,
-                    requests: Some(requests),
-                })
-            }),
+            lane: Some(Arc::new(LargeLane {
+                buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
+                requests,
+                part_slots: Some(part_slots),
+            })),
             small_reserve_units: 0,
             small_requests,
             large_workers,
@@ -1148,7 +1163,10 @@ fn compute_lane_sizing(
     LaneSizing {
         lane: Some(Arc::new(LargeLane {
             buffers: Some(buffers),
+            #[cfg(feature = "gcs-grpc")]
+            buffer_limit: Some(large_cap_units),
             requests,
+            part_slots: Some(part_slots),
         })),
         small_reserve_units,
         small_requests,

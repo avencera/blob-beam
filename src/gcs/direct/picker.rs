@@ -241,14 +241,15 @@ impl Picker {
         Some(Self(Mutex::new(priorities)))
     }
 
-    pub fn pick(&self, algorithm: Algorithm) -> Option<Peer> {
+    pub fn pick(&self, algorithm: Algorithm, channels: usize) -> Option<Peer> {
         let now = Instant::now();
+        let budget = channels.max(1);
         for groups in self.0.lock().expect("picker").values_mut() {
-            // apply one working-set budget across the priority level so active peers stay within CHANNELS
-            let mut remaining = super::CHANNELS;
-            if groups.len() <= super::CHANNELS {
-                let base = super::CHANNELS / groups.len();
-                let extra = super::CHANNELS % groups.len();
+            // apply one working-set budget across the priority level so active peers stay within the channel cap
+            let mut remaining = budget;
+            if groups.len() <= budget {
+                let base = budget / groups.len();
+                let extra = budget % groups.len();
                 for (i, group) in groups.iter_mut().enumerate() {
                     let cap = base + usize::from(i < extra);
                     group.weight = group.value.update(algorithm, now, cap);
@@ -317,10 +318,15 @@ mod tests {
         let p = Picker::parse(vec![group(0, 1, &ports)], false, None).unwrap();
         let mut peers = std::collections::BTreeMap::new();
         for _ in 0..160 {
-            let peer = p.pick(Algorithm::RoundRobin).unwrap();
+            let peer = p.pick(Algorithm::RoundRobin, 8).unwrap();
             peers.insert(peer.addr, peer);
         }
         assert_eq!(peers.len(), 8);
+        let mut wide = std::collections::BTreeSet::new();
+        for _ in 0..320 {
+            wide.insert(p.pick(Algorithm::RoundRobin, 32).unwrap().addr);
+        }
+        assert_eq!(wide.len(), 32);
         let rotated = Picker::parse(
             vec![group(0, 1, &ports.into_iter().rev().collect::<Vec<_>>())],
             false,
@@ -328,14 +334,14 @@ mod tests {
         )
         .unwrap();
         for _ in 0..8 {
-            assert!(peers.contains_key(&rotated.pick(Algorithm::RoundRobin).unwrap().addr));
+            assert!(peers.contains_key(&rotated.pick(Algorithm::RoundRobin, 8).unwrap().addr));
         }
         for peer in peers.values() {
             peer.failed()
         }
-        assert!(!peers.contains_key(&p.pick(Algorithm::RoundRobin).unwrap().addr));
+        assert!(!peers.contains_key(&p.pick(Algorithm::RoundRobin, 8).unwrap().addr));
         // cooldown carries across EDS replacement for unchanged sockets
-        assert!(!peers.contains_key(&rotated.pick(Algorithm::RoundRobin).unwrap().addr));
+        assert!(!peers.contains_key(&rotated.pick(Algorithm::RoundRobin, 8).unwrap().addr));
     }
 
     #[test]
@@ -348,13 +354,13 @@ mod tests {
         .unwrap();
         let mut counts = [0; 10];
         for _ in 0..40 {
-            counts[p.pick(Algorithm::RoundRobin).unwrap().addr.port() as usize] += 1
+            counts[p.pick(Algorithm::RoundRobin, 8).unwrap().addr.port() as usize] += 1
         }
         assert_eq!((counts[2], counts[3]), (10, 30));
         for _ in 0..2 {
-            p.pick(Algorithm::RoundRobin).unwrap().failed()
+            p.pick(Algorithm::RoundRobin, 8).unwrap().failed()
         }
-        assert_eq!(p.pick(Algorithm::RoundRobin).unwrap().addr.port(), 9);
+        assert_eq!(p.pick(Algorithm::RoundRobin, 8).unwrap().addr.port(), 9);
     }
 
     #[test]
@@ -363,13 +369,13 @@ mod tests {
         let p = Picker::parse(localities, false, None).unwrap();
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..80 {
-            seen.insert(p.pick(Algorithm::RoundRobin).unwrap().addr);
+            seen.insert(p.pick(Algorithm::RoundRobin, 8).unwrap().addr);
         }
-        assert_eq!(seen.len(), super::super::CHANNELS);
+        assert_eq!(seen.len(), 8);
 
         let tiny = Picker::parse(vec![group(0, 1, &[2])], false, None).unwrap();
         let policy = Algorithm::Weighted(Duration::from_secs(30));
-        let peer = tiny.pick(policy).unwrap();
+        let peer = tiny.pick(policy, 8).unwrap();
         let report = OrcaLoadReport {
             rps_fractional: 1e-310,
             cpu_utilization: 1.0,
@@ -381,8 +387,8 @@ mod tests {
             MetadataValue::from_bytes(&report.encode_to_vec()),
         );
         peer.report(&meta);
-        assert_eq!(tiny.pick(policy).unwrap().addr.port(), 2);
-        assert_eq!(tiny.pick(policy).unwrap().addr.port(), 2);
+        assert_eq!(tiny.pick(policy, 8).unwrap().addr.port(), 2);
+        assert_eq!(tiny.pick(policy, 8).unwrap().addr.port(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -390,7 +396,7 @@ mod tests {
         let p = Picker::parse(vec![group(0, 1, &[2, 3])], false, None).unwrap();
         let policy = Algorithm::Weighted(Duration::from_secs(30));
         for _ in 0..2 {
-            let peer = p.pick(policy).unwrap();
+            let peer = p.pick(policy, 8).unwrap();
             let report = OrcaLoadReport {
                 rps_fractional: if peer.addr.port() == 2 { 10. } else { 30. },
                 cpu_utilization: 0.5,
@@ -405,7 +411,7 @@ mod tests {
         }
         let count = || {
             (0..40)
-                .filter(|_| p.pick(policy).unwrap().addr.port() == 3)
+                .filter(|_| p.pick(policy, 8).unwrap().addr.port() == 3)
                 .count()
         };
         assert_eq!(count(), 30);

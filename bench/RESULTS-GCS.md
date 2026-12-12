@@ -1,15 +1,25 @@
 # Google Cloud Storage throughput
 
-On a 100 Gbps Compute Engine VM, blob-beam uploaded the 154 GiB large set at
-**4.47 GiB/s** and downloaded it at **2.30 GiB/s** with the default transport.
-Stock `gcloud storage` reached **3.10** and **2.45 GiB/s** on the same VM.
-That gives blob-beam a 44% higher upload rate and a 6% lower download rate.
-Each figure is the median of two complete transfers in that direction.
+On a 100 Gbps Compute Engine VM with eight local NVMe SSDs (Host D), blob-beam
+uploaded the 154 GiB large set at **4.81 GiB/s** (median of two runs: 4.754 and
+4.875 GiB/s, at **15.85 GiB** peak RSS) and downloaded it at **2.58 GiB/s**
+(2.581 and 2.582 GiB/s with `c96 / 32 MiB chunk / 4 MiB write-buffer / direct`),
+beating stock `gcloud storage` on the same VM (**2.28 GiB/s** down) by **13.3%**
+with 3.3× less CPU and 46% fewer GET requests. The 9,213-file full tree passed
+100% in `auto` mode at **4.77 GiB/s up** and **2.55 GiB/s down** (0 unsettled,
+0 retries).
 
-The default `auto` mode now uses HTTP on Compute Engine. On the 50 Gbps VM
-the change raised the large upload rate from 0.517 to 2.387 GiB/s, a factor
-of **4.62**. Neither host B nor C produced a verified full-tree pair in `auto` mode.
-The separate forced HTTP run passed on the 100 Gbps VM.
+In RAM (`tmpfs`, removing the local SSD ceiling), optimized HTTP upload hit
+**8.19 GiB/s** (**70.32 Gbps** end-to-end, **97.43 Gbps** 10–90% steady) at
+16.0 GiB RSS, **+12.7%** over `v0.6.0` (7.26 GiB/s at 24.7 GiB RSS) and
+**4.41×** faster than stock `gcloud storage` (1.86 GiB/s).
+
+On an earlier 100 Gbps VM running `v0.6.0` (Host C), blob-beam uploaded the
+154 GiB large set at **4.47 GiB/s** (49.3 GiB RSS) and downloaded it at
+**2.30 GiB/s**, while stock `gcloud storage` reached **3.10** and **2.45 GiB/s**.
+The default `auto` mode stays on HTTP on Compute Engine: HTTP outperforms
+DirectPath ALTS end-to-end on both `tmpfs` (8.19 vs 2.77–3.08 GiB/s up) and
+local SSDs (4.81 vs 4.22 GiB/s up) with lower CPU and 4.3× lower download RSS.
 
 ## End-to-end results
 
@@ -379,3 +389,91 @@ do not give a count of active HTTP/2 streams on downloads.
 | C cloud-large median | Up | gcloud | 0.699 | 154.51 | 154.252 | 42 | 132 | 13 | — | — |
 | C http-large median | Down | Http | 163.044 | 0.27 | 154.474 | 10.5 | 196.5 | 121.5 | 11016 | 0 |
 | C http-large median | Up | Http | 1.137 | 154.438 | 154.257 | 144 | 195.5 | 94 | 2474 | 0 |
+
+## Post-0.6.0 optimization run (Host D, 100 Gbps `tmpfs` and 8× local SSDs)
+
+Host D ran on December 12, 2026 in `us-central1-a` on a fresh
+`c4n-standard-48-lssd` (48 vCPUs Intel Xeon Platinum 8581C at 2.30 GHz, 176 GiB
+RAM, eight 375 GiB local NVMe SSDs in RAID 0 `chunk=256K` with ext4, gVNIC
+48 RX/48 TX queues, MTU 1460, Debian 13 `6.12.121+deb13-cloud-amd64`, Google
+Cloud SDK 594.0.1) comparing `v0.6.0` (`685cdae`) against the optimized build
+(`3cb9870`, scaling gRPC/DirectPath pools to 32 channels × 8 streams, setting
+16 MiB / 64 MiB HTTP/2 windows and direct `BytesMut` reads on ALTS, streaming
+each gRPC shard over one `BidiWriteObject` RPC with parallel cleanup, bounding
+GCS XML multipart buffers to `connections + ceil(connections / 4)`, and
+retrying precondition-safe ambiguous single PUTs). All 30/30 timed runs passed
+full verification with 0 errors, 0 retries, 0 HTTP 503s, and 0 unsettled
+objects.
+
+### `tmpfs` (RAM) 100 Gbps network ceiling (53.92 GiB, 0 disk I/O)
+
+Input was generated directly into a 140 GiB `tmpfs` mount (`--seed 1 --scale
+0.35 --small-files 0 --split-bytes 24GiB`: 16 files / 16 objects,
+57,891,112,080 bytes, manifest SHA256
+`4548fabc3beff02db84470f50fb02b1ef3bb62d65fae34e802fd476f20210497`).
+
+| Run | Way | Client / config | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | RSS MiB | Sock | P10 | Calls | Route / ALTS |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| D ram-base-http | Up | v0.6.0 HTTP (`c192`, 24G) | 7.43 | 7.261 | 62.37 | 93.66 | 12.11 (29.3 / 60.5) | 24,673.1 | 224 | 184 | 869 | Http |
+| D ram-opt-http | Up | **opt HTTP (`c192`, 48G)** | **6.59** | **8.186** | **70.32** | **97.43** | 12.44 (28.4 / 53.5) | **15,997.8** | 198 | 179 | 869 | Http (13 VIPs) |
+| D ram-opt-direct | Up | opt DirectPath (`c192`) | 19.49 | 2.766 | 23.76 | 74.51 | 9.94 (78.1 / 115.8) | 4,963.1 | 81 | 20 | 232 | `34.126.0.0/18`, ALTS, 69 dials, 526 bnd |
+| D ram-opt-tls | Up | opt gRPC TLS (`c192`) | 9.59 | 5.623 | 48.30 | 83.10 | 21.14 (85.3 / 117.4) | 4,371.6 | 34 | 18 | 232 | GrpcTls (`DISABLE_DIRECT_PATH`) |
+| D ram-gcloud | Up | stock `gcloud storage` | 29.05 | 1.856 | 15.94 | 62.50 | 10.48 (240.7 / 63.7) | 94.5 | 131 | 39 | — | gcloud |
+| D ram-opt-direct-c256 | Up | opt DirectPath (`c256`) | 17.48 | 3.084 | 26.49 | 65.93 | 10.35 (75.2 / 105.7) | 4,465.8 | 37 | 15 | 232 | `34.126.0.0/18`, ALTS, 32 dials, 526 bnd |
+| D ram-base-http | Down | v0.6.0 HTTP (`c192`, `k16`) | 16.97 | 3.177 | 27.29 | 31.53 | 30.11 (29.1 / 481.9) | 1,789.1 | 207 | 136 | 4,718 | Http |
+| D ram-opt-http | Down | opt HTTP (`c192`, `k16`) | 17.17 | 3.140 | 26.97 | 30.71 | 29.99 (29.7 / 485.3) | 1,814.4 | 197 | 141 | 4,718 | Http |
+| D ram-opt-direct | Down | opt DirectPath (`c192`, `k16`) | 16.56 | 3.256 | 27.97 | 33.27 | 31.99 (46.4 / 483.3) | 5,479.6 | 73 | 21 | 4,718 | `34.126.0.0/18`, ALTS, 64 dials, 4,735 bnd |
+| D ram-opt-tls | Down | opt gRPC TLS (`c192`, `k16`) | 18.75 | 2.875 | 24.70 | 27.71 | 35.90 (63.2 / 610.0) | 5,938.5 | 35 | 13 | 4,718 | GrpcTls |
+| D ram-gcloud | Down | stock `gcloud storage` | 13.99 | **3.854** | 33.11 | 53.44 | 10.17 (45.7 / 96.6) | 94.1 | 66 | 17 | — | gcloud |
+| D ram-opt-direct-c256 | Down | opt DirectPath (`c256`, `k64`) | 19.13 | 2.818 | 24.21 | 24.03 | 23.81 (45.2 / 410.4) | 10,167.6 | 37 | 19 | 3,218 | `34.126.0.0/18`, ALTS, 32 dials, 3,235 bnd |
+| D ram-opt-http-c256 | Down | opt HTTP (`c256`, `k64`) | 19.30 | 2.794 | 24.00 | 23.98 | 21.51 (29.4 / 385.7) | 3,910.5 | 259 | 163 | 3,218 | Http |
+
+Optimized HTTP upload saturated the 100 Gbps NIC (`97.43 Gbps` 10–90% steady)
+while holding peak RSS at 16.0 GiB even with `--memory 48GiB`. On `tmpfs`
+downloads, Linux lacks `O_DIRECT`, so 192–256 concurrent `pwrite` workers to a
+shared large file contended on the exclusive per-inode `i_rwsem` lock
+(`482–610 s` kernel `sys` time); stock `gcloud` wrote sliced temporary files
+before composing (`96.6 s` `sys`). On local NVMe SSDs below, `O_DIRECT`
+eliminates that lock contention completely.
+
+### 8× local SSDs (exact 154 GiB tree, manifest SHA256 `b670c036...`)
+
+Cold page cache before every transfer and `sync -f` inside every download timer.
+
+#### Large set (154.04 GiB, 20 objects) — uploads
+
+| Run | Client / transport | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores | RSS MiB | Disk R | Busy % | Sock | P10 | Calls |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C auto-large median (v0.6.0) | baseline Auto HTTP (`c192`, 48G) | 34.45 | 4.471 | 38.41 | 49.88 | 4.00 | 49,332.0 | 4.471 | 88.0 | 198 | 92 | 2,474 |
+| D ssd-opt-direct-large | opt DirectPath ALTS (`c192`) | 36.54 | 4.215 | 36.21 | 51.86 | 3.86 | 5,904.0 | 4.207 | 82.6 | 37 | 92 | **374** |
+| D ssd-opt-http-large-1 | **opt HTTP (`c192`, 48G)** | **32.40** | **4.754** | **40.84** | 42.79 | **2.78** | **15,852.4** | 4.743 | 93.4 | 154 | 29 | 2,474 |
+| D ssd-opt-http-large-2 | **opt HTTP (`c192`, 48G)** | **31.60** | **4.875** | **41.87** | 42.73 | **2.78** | **15,852.2** | 4.862 | 95.7 | 148 | 30 | 2,474 |
+| **D opt-http-large median** | **opt HTTP (`c192`, 48G)** | **32.00** | **4.815** | **41.36** | 42.76 | **2.78** | **15,852.3** | **4.803** | **94.6** | **151** | **29.5** | **2,474** |
+
+#### Large set (154.04 GiB, 20 objects) — 6-way download sweep on the same prefix and VM
+
+| Run | Config | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | RSS MiB | Disk W | Busy % | Sock | P10 | Calls |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| **D ssd-dl-http-c96-k32-w4-direct** | **HTTP `c96 / k32 / w4 / direct`** | **59.67** | **2.581** | **22.17** | **22.39** | **2.97** (88.4 / 89.0) | **1,533.7** | **2.579** | **98.7** | **108** | **87** | **5,895** |
+| **D ssd-repeat-best-down** | **HTTP `c96 / k32 / w4 / direct` repeat** | **59.67** | **2.582** | **22.17** | **22.42** | **2.98** (88.1 / 89.5) | **1,504.3** | **2.579** | **98.4** | **103** | **86** | **5,895** |
+| D ssd-dl-http-c192-k16-w2-direct | HTTP `c192 / k16 / w2 / direct` | 59.89 | 2.572 | 22.09 | 22.38 | 3.30 (90.7 / 106.7) | 1,734.5 | 2.570 | 97.2 | 197 | 137 | 11,016 |
+| D ssd-dl-direct-c96-k32-w4-direct | DirectPath `c96 / k32 / w4 / direct` | 59.90 | 2.572 | 22.09 | 22.41 | 3.06 (124.9 / 58.4) | 6,690.0 | 2.569 | 98.0 | 38 | 22 | 5,895 |
+| D ssd-opt-direct-large-down | DirectPath `c192 / k16 / w2 / direct` | 59.91 | 2.571 | 22.09 | 22.41 | 3.41 (139.7 / 64.3) | 6,440.3 | 2.569 | 95.6 | 72 | 22 | 11,016 |
+| D ssd-dl-http-c96-k64-w4-buffered | HTTP `c96 / k64 / w4 / buffered` | 64.67 | 2.382 | 20.46 | 23.47 | 15.22 (80.0 / 904.1) | 1,695.7 | 2.380 | 91.1 | 119 | 95 | 3,649 |
+| D ssd-dl-http-c64-k64-w8-direct | HTTP `c64 / k64 / w8 / direct` | 66.27 | 2.324 | 19.97 | 22.41 | 2.94 (103.6 / 91.3) | 1,804.4 | 2.322 | 88.7 | 79 | 63 | 3,320 |
+| D ssd-dl-gcloud | stock `gcloud storage` (same VM) | 67.62 | 2.278 | 19.57 | 24.98 | 9.76 (121.3 / 538.5) | 94.9 | 2.276 | 87.1 | 67 | 41 | — |
+
+#### Full tree (9,213 files / 9,217 objects / 154.89 GiB) — `Auto`
+
+| Run | Way | Client / config | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores | RSS MiB | Disk R/W | Busy % | Sock | P10 | Calls | Retries / 503 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| D ssd-opt-auto-full | Up | **opt Auto (`c192`, 48G)** | **32.49** | **4.767** | **40.95** | 42.69 | **2.98** | **16,078.9** | 4.757 R | 93.8 | 192 | 40 | 11,671 | 0 / 0 (0 unsettled) |
+| D ssd-opt-auto-full | Down | **opt Auto `sync` (`c96/k32/w4/dir`)** | **60.77** | **2.549** | **21.89** | 22.32 | **3.11** | **1,584.6** | 2.556 W | 97.4 | 121 | 79 | 15,198 | 0 / 0 |
+
+On Host D, `c96 / 32 MiB chunk / 4 MiB write-buffer / direct` matched the local
+NVMe write ceiling (`2.581–2.582 GiB/s`, 0.00% repeat variance) while beating
+same-VM `gcloud` (`2.278 GiB/s`) by **+13.3%** with 3.3× less CPU and cutting
+GCS GET operations by 46% relative to `c192 / 16 MiB`. Global `FetchConfig`
+defaults (`16 MiB` chunk, `2 MiB` write buffer, `direct`) remain unchanged to
+preserve published S3 reference parity; use `--connections 96 --chunk-size
+32MiB --write-buffer 4MiB` for GCS SSD downloads.

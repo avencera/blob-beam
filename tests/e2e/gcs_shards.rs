@@ -24,9 +24,12 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
-use tonic::Status;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::server::{Grpc, StreamingService};
+use tonic::{Request, Response, Status, Streaming};
+use tonic_prost::ProstCodec;
 
 use super::storage::{
     BidiWriteObjectRequest, Bucket, ComposeObjectRequest, DeleteObjectRequest, FirstMessage,
@@ -53,6 +56,7 @@ enum Mode {
     Throttle,
     Busy,
     Cleanup,
+    MidShardFault,
 }
 #[derive(Default)]
 struct State {
@@ -60,12 +64,123 @@ struct State {
     sessions: BTreeMap<String, (Object, Vec<u8>)>,
     objects: BTreeMap<String, Object>,
     starts: Vec<String>,
+    bidi_writes: usize,
+    queries: usize,
+    gets: usize,
     deletes: usize,
     cancels: usize,
     compose: usize,
     probes: usize,
     peak: usize,
+    faulted: bool,
+    early_drops: usize,
     resume: Arc<Notify>,
+}
+
+/// Live-streaming `BidiWriteObject` handler that aborts shard `/1` after 2 frames (4 MiB)
+/// with response headers already sent and without draining the rest of the client request stream
+struct LiveMidShardDrop(Arc<Mutex<State>>);
+
+impl StreamingService<BidiWriteObjectRequest> for LiveMidShardDrop {
+    type Response = WriteResponse;
+    type ResponseStream = ReceiverStream<Result<WriteResponse, Status>>;
+    type Future =
+        futures::future::BoxFuture<'static, Result<Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, request: Request<Streaming<BidiWriteObjectRequest>>) -> Self::Future {
+        let state = self.0.clone();
+        Box::pin(async move {
+            let mut input = request.into_inner();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let first = match input.message().await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => return,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                };
+                let (mut obj, mut data, id) = {
+                    let mut s = state.lock().unwrap();
+                    s.bidi_writes += 1;
+                    let Some(FirstMessage::UploadId(id)) = &first.first_message else {
+                        panic!("expected resumable upload id");
+                    };
+                    let (obj, data) = s.sessions.remove(id).unwrap();
+                    (obj, data, id.clone())
+                };
+                let should_drop = {
+                    let mut s = state.lock().unwrap();
+                    if obj.name.ends_with("/1") && !s.faulted {
+                        s.faulted = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let mut frames = 0usize;
+                let mut current = Some(first);
+                while let Some(m) = current.take() {
+                    assert_eq!(m.write_offset, data.len() as i64);
+                    let d = m.checksummed_data.as_ref().unwrap();
+                    assert_eq!(d.crc32c, checksums(&d.content).crc32c);
+                    data.extend_from_slice(&d.content);
+                    frames += 1;
+                    if should_drop && frames == 1 {
+                        // send a progress reply first so HTTP/2 response headers are committed live
+                        let _ = tx.send(Ok(offset(data.len() as i64))).await;
+                    }
+                    if should_drop && frames == 2 {
+                        assert!(
+                            !m.finish_write,
+                            "live drop must trigger before client sends finish_write"
+                        );
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.early_drops += 1;
+                            s.sessions.insert(id, (obj, data));
+                        }
+                        let _ = tx
+                            .send(Err(Status::unavailable("mid-shard live drop")))
+                            .await;
+                        return;
+                    }
+                    if m.finish_write {
+                        {
+                            let mut s = state.lock().unwrap();
+                            let pos = s.starts.iter().position(|n| *n == obj.name).unwrap();
+                            obj.generation = 101 + pos as i64;
+                            obj.size = data.len() as i64;
+                            obj.checksums = Some(checksums(&data));
+                            assert_eq!(
+                                obj.checksums.unwrap().crc32c,
+                                m.object_checksums.unwrap().crc32c
+                            );
+                            s.objects.insert(obj.name.clone(), obj.clone());
+                        }
+                        let _ = tx
+                            .send(Ok(WriteResponse {
+                                write_status: Some(WriteStatus::Resource(Box::new(obj))),
+                            }))
+                            .await;
+                        return;
+                    }
+                    current = match input.message().await {
+                        Ok(msg) => msg,
+                        Err(status) => {
+                            let _ = tx.send(Err(status)).await;
+                            return;
+                        }
+                    };
+                }
+                let end = data.len();
+                state.lock().unwrap().sessions.insert(id, (obj, data));
+                let _ = tx.send(Ok(offset(end as i64))).await;
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
+        })
+    }
 }
 
 async fn serve(
@@ -132,15 +247,27 @@ async fn serve(
             })
             .await
         }
+        "BidiWriteObject" if state.lock().unwrap().mode == Mode::MidShardFault => {
+            Grpc::new(ProstCodec::<WriteResponse, BidiWriteObjectRequest>::default())
+                .streaming(LiveMidShardDrop(state.clone()), req)
+                .await
+        }
         "BidiWriteObject" => {
             let hold = Arc::new(Mutex::new(None));
             let gate = hold.clone();
             let response = rpc(req, move |v: Vec<BidiWriteObjectRequest>| {
                 let mut s = state.lock().unwrap();
-                let Some(FirstMessage::UploadId(id)) = &v[0].first_message else {
-                    panic!()
+                s.bidi_writes += 1;
+                let (mut obj, mut data, id) = match &v[0].first_message {
+                    Some(FirstMessage::UploadId(id)) => {
+                        let (obj, data) = s.sessions.remove(id).unwrap();
+                        (obj, data, Some(id.clone()))
+                    }
+                    Some(FirstMessage::Spec(spec)) => {
+                        (spec.resource.clone().unwrap(), Vec::new(), None)
+                    }
+                    None => panic!("missing first_message"),
                 };
-                let (mut obj, mut data) = s.sessions.remove(id).unwrap();
                 for m in &v {
                     assert_eq!(m.write_offset, data.len() as i64);
                     let d = m.checksummed_data.as_ref().unwrap();
@@ -148,18 +275,27 @@ async fn serve(
                     data.extend_from_slice(&d.content);
                 }
                 let last = v.last().unwrap();
-                if !last.finish_write {
-                    if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
-                        *gate.lock().unwrap() = Some(s.resume.clone());
-                    }
-                    let end = data.len();
-                    s.sessions.insert(id.clone(), (obj, data));
+                if matches!(s.mode, Mode::Hold | Mode::Throttle) && obj.name.ends_with("/1") {
+                    *gate.lock().unwrap() = Some(s.resume.clone());
+                    s.sessions.insert(id.unwrap(), (obj, data));
                     if s.mode == Mode::Throttle {
                         return vec![Err(Status::resource_exhausted("busy"))];
                     }
+                    return vec![Err(Status::unavailable("held"))];
+                }
+                if !last.finish_write {
+                    let end = data.len();
+                    s.sessions.insert(id.unwrap(), (obj, data));
                     return vec![Ok(offset(end as i64))];
                 }
-                obj.generation = 101 + s.starts.iter().position(|n| *n == obj.name).unwrap() as i64;
+                let pos = match s.starts.iter().position(|n| *n == obj.name) {
+                    Some(pos) => pos,
+                    None => {
+                        s.starts.push(obj.name.clone());
+                        s.starts.len() - 1
+                    }
+                };
+                obj.generation = 101 + pos as i64;
                 obj.size = data.len() as i64;
                 obj.checksums = Some(checksums(&data));
                 assert_eq!(
@@ -175,9 +311,22 @@ async fn serve(
             pause = hold.lock().unwrap().take();
             response
         }
+        "QueryWriteStatus" => {
+            rpc(req, move |v: Vec<UploadId>| {
+                let mut s = state.lock().unwrap();
+                s.queries += 1;
+                let id = &v[0].upload_id;
+                let Some((_, data)) = s.sessions.get(id) else {
+                    return vec![Err(Status::not_found("expired"))];
+                };
+                vec![Ok(offset(data.len() as i64))]
+            })
+            .await
+        }
         "GetObject" => {
             rpc(req, move |v: Vec<GetObjectRequest>| {
-                let s = state.lock().unwrap();
+                let mut s = state.lock().unwrap();
+                s.gets += 1;
                 let r = &v[0];
                 let obj = s
                     .objects
@@ -373,6 +522,11 @@ async fn publish_settle_conflict_and_policy_fallback() -> Result<()> {
             assert_eq!(s.compose, 0);
         } else {
             assert_eq!((s.peak, s.deletes, s.compose), (2, 2, 1));
+            // each shard streams over one persistent BidiWriteObject RPC and skips HEAD during proven cleanup
+            assert_eq!(s.bidi_writes, 2);
+            if mode == Mode::Normal {
+                assert_eq!(s.gets, 0);
+            }
             assert!(!s.objects.keys().any(|k| k.starts_with(".blob-beam-tmp/")));
         }
         if mode == Mode::Conflict {
@@ -663,5 +817,78 @@ async fn split_ranges_preserve_object_and_file_relative_hashes() -> Result<()> {
     assert_eq!(r.confirmed_bytes(), bytes.len() as u64);
     assert!(u.counters().peak_buffered_bytes <= 16 << 20);
     assert_eq!(state.lock().unwrap().probes, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_shard_resumes_from_query_write_status_after_mid_stream_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bytes = support::data(LEN, 91);
+    fs::write(dir.path().join("file"), &bytes)?;
+    let (addr, state) = server(Mode::MidShardFault).await;
+    let (u, j) = setup(addr, dir.path(), Mode::MidShardFault)?;
+    let report = timeout(Duration::from_secs(15), u.upload(&j)).await??;
+    let UploadOutcome::GcsUploaded { receipt, .. } = report.outcome else {
+        panic!("expected uploaded receipt, got {:?}", report.outcome);
+    };
+    assert_eq!(receipt.crc32c(), Crc32c::of(&bytes));
+    assert_eq!(report.blake3, Some(Blake3Hex::digest(&bytes)));
+    assert_eq!(report.retries, 1);
+    assert!(report.cleanup_pending.is_none());
+    let s = state.lock().unwrap();
+    assert_eq!(s.early_drops, 1);
+    assert_eq!(s.bidi_writes, 3);
+    assert_eq!(s.queries, 1);
+    assert_eq!(s.deletes, 2);
+    assert_eq!(s.gets, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_small_and_sharded_plan_falls_back_when_lane_cap_is_tight() -> Result<()> {
+    use blob_beam::upload::{BulkUploadOptions, UploadPlan};
+
+    let dir = tempfile::tempdir()?;
+    let large_bytes = support::data(LEN, 103);
+    let large_path = dir.path().join("file");
+    fs::write(&large_path, &large_bytes)?;
+    let (addr, state) = server(Mode::Normal).await;
+    let (u, j) = setup(addr, dir.path(), Mode::Normal)?;
+    let UploadTarget::Gcs(target, policy) = &j.job().target else {
+        unreachable!()
+    };
+    let bucket = GcsBucketTarget::new(target.identity().bucket.clone(), target.auth().clone());
+    // 16 MiB pool with four 1 MiB single-PUT files reserves 4 MiB for the small lane, leaving a
+    // 12 MiB large-lane cap (< 16 MiB stream budget), so the sharded upload must fall back to
+    // zero-copy 8 MiB windows instead of deadlocking
+    let mut jobs = vec![j.job().clone()];
+    for i in 0..4u64 {
+        let small_path = dir.path().join(format!("small-{i}"));
+        fs::write(&small_path, support::data(1 << 20, 104 + i))?;
+        jobs.push(UploadJob {
+            source: UploadSource::open(&small_path)?,
+            target: UploadTarget::gcs(bucket.object(format!("small-{i}").parse()?), *policy),
+            ..j.job().clone()
+        });
+    }
+    let plan = UploadPlan {
+        jobs,
+        ..Default::default()
+    };
+    let report = tokio::time::timeout(
+        Duration::from_secs(15),
+        u.upload_plan(&plan, BulkUploadOptions::default()),
+    )
+    .await??;
+    assert_eq!(report.objects.len(), 5);
+    assert!(
+        report
+            .objects
+            .iter()
+            .all(|o| matches!(o.outcome, UploadOutcome::GcsUploaded { .. }))
+    );
+    assert!(u.counters().peak_buffered_bytes <= 16 << 20);
+    // shard 0 (8 MiB = 1 window) + shard 1 (>8 MiB = 2 windows on fallback) + 4 small writes = 7
+    assert_eq!(state.lock().unwrap().bidi_writes, 7);
     Ok(())
 }

@@ -6,6 +6,31 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Scaled GCS gRPC transport pools up to 32 channels (8 streams per channel) and up to 32 control
+  permits with `TransportConfig::connections`, propagated the channel budget into DirectPath
+  routing, configured 16 MiB stream / 64 MiB connection HTTP/2 flow-control windows on ALTS
+  channels, and read ALTS ciphertext directly into `BytesMut` spare capacity without a per-read
+  16 KiB stack copy.
+- Streamed each parallel gRPC upload shard over a single persistent `BidiWriteObject` RPC (cutting
+  154 GiB large-set data RPCs from 19,727 to 374) with `QueryWriteStatus` resume, throttled shard
+  journal checkpoints by `checkpoint_interval`, parallelized shard cleanup, and skipped redundant
+  `HEAD` calls when shard proof already pins the owned generation.
+- Bounded concurrent in-flight GCS XML multipart part buffers across open uploads in a bulk plan
+  via a shared large-lane part-reader budget (`connections + ceil(connections / 4)`), reducing
+  100 Gbps peak upload RSS from 49.3 GiB to 15.85 GiB while raising 8-SSD upload throughput to
+  4.81 GiB/s median (8.19 GiB/s / 97.43 Gbps 10–90% steady in `tmpfs`).
+- Added `--write-buffer` (default `2MiB`) to `s3-bench download` for disk write-coalescing sweeps.
+
+### Fixed
+
+- Recovered ambiguous GCS single-object `PUT` transient errors (`5xx`, `408`, and transport drops)
+  by inspecting destination state first and retrying with backoff when safe under the write
+  precondition (`Unconditional`, `IfAbsent` on `404`, or `IfGenerationMatch` when the expected
+  generation is unchanged), resolving `has_unsettled()` failures on 9,213-file `Auto` full-tree
+  uploads.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

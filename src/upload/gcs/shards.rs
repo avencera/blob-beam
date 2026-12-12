@@ -1,12 +1,13 @@
 //! One owner per shard, one journal writer and a single destination publication
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use eyre::{Result, bail, ensure, eyre};
 use futures::{StreamExt, stream};
 
 use super::compose::StagingAllowed;
-use super::grpc::Sources;
+use super::grpc::{ShardStreamInput, Sources};
 use super::journal::{Binding, Proof, Saved, Shard, ShardDecision, ShardPhase, ShardRecord};
 use super::stream::{Initiation, PushStep, Whole, compare_multipart, read};
 use super::{
@@ -116,58 +117,123 @@ impl Transfer<'_> {
                 .init
                 .whole_tree
                 .map(|t| Whole::new(t, self.file.source().offset() + range.start));
-            let mut crc = Crc32c::default();
-            let mut first = 0;
-            let mut receipt = recovered;
-            while first < size {
-                ensure!(!p.is_stopped(), "GCS shard interrupted");
-                let len = CHUNK.min(size - first);
-                let last = first + len == size;
-                let bytes = read(&p, self.file, range.start + first, len).await?;
-                if let Some(a) = &self.init.hash_alloc {
-                    a.release_part(len);
-                }
-                let (data, next_object, next_file, chunk_crc) =
-                    tokio::task::spawn_blocking(move || {
-                        if let Some(tree) = &mut object {
-                            tree.append(&bytes, last);
-                        }
-                        if let Some(tree) = &mut file {
-                            tree.append(&bytes, last);
-                        }
-                        let chunk_crc = Crc32c::of(&bytes);
-                        (bytes, object, file, chunk_crc)
-                    })
-                    .await?;
-                object = next_object;
-                file = next_file;
-                crc = crc.combine(chunk_crc, len);
-                if let Some(write) = &mut write {
-                    let window = Window {
-                        data,
-                        first,
-                        finish: last.then_some(crc),
-                    };
-                    match p.push_grpc(write, window).await? {
-                        PushStep::Continue if !last => {}
-                        PushStep::Done(UploadOutcome::GcsUploaded { receipt: r, .. }) if last => {
-                            receipt = Some(r)
-                        }
-                        PushStep::Interrupted => bail!("GCS shard interrupted"),
-                        PushStep::Done(UploadOutcome::Unknown { .. }) => {
+            let (receipt, crc) = if let Some(write) = &mut write {
+                if p.can_stream_shard(self.file, size) {
+                    let (outcome, crc, next_object, next_file) = p
+                        .stream_grpc_shard(
+                            write,
+                            ShardStreamInput {
+                                file: self.file,
+                                range: range.clone(),
+                                object,
+                                file_tree: file,
+                                hash_alloc: self.init.hash_alloc.as_ref(),
+                            },
+                        )
+                        .await?;
+                    object = next_object;
+                    file = next_file;
+                    let receipt = match outcome {
+                        UploadOutcome::GcsUploaded { receipt, .. } => receipt,
+                        UploadOutcome::Unknown { .. } => {
                             return Err(Deferred::Retry(
                                 "GCS shard completion could not be confirmed",
                             )
                             .into());
                         }
                         _ => bail!("GCS shard completion could not be verified"),
+                    };
+                    (receipt, crc)
+                } else {
+                    // fall back to zero-copy per-chunk windows when budget cannot hold extra frame headroom
+                    let mut crc = Crc32c::default();
+                    let mut first = 0;
+                    let mut receipt = None;
+                    while first < size {
+                        ensure!(!p.is_stopped(), "GCS shard interrupted");
+                        let len = CHUNK.min(size - first);
+                        let last = first + len == size;
+                        let bytes = read(&p, self.file, range.start + first, len).await?;
+                        if let Some(a) = &self.init.hash_alloc {
+                            a.release_part(len);
+                        }
+                        let (data, next_object, next_file, chunk_crc) =
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(tree) = &mut object {
+                                    tree.append(&bytes, last);
+                                }
+                                if let Some(tree) = &mut file {
+                                    tree.append(&bytes, last);
+                                }
+                                let chunk_crc = Crc32c::of(&bytes);
+                                (bytes, object, file, chunk_crc)
+                            })
+                            .await?;
+                        object = next_object;
+                        file = next_file;
+                        crc = crc.combine(chunk_crc, len);
+                        let window = Window {
+                            data,
+                            first,
+                            finish: last.then_some(crc),
+                        };
+                        match p.push_grpc(write, window).await? {
+                            PushStep::Continue if !last => {}
+                            PushStep::Done(UploadOutcome::GcsUploaded { receipt: r, .. })
+                                if last =>
+                            {
+                                receipt = Some(r);
+                            }
+                            PushStep::Interrupted => bail!("GCS shard interrupted"),
+                            PushStep::Done(UploadOutcome::Unknown { .. }) => {
+                                return Err(Deferred::Retry(
+                                    "GCS shard completion could not be confirmed",
+                                )
+                                .into());
+                            }
+                            _ => bail!("GCS shard completion could not be verified"),
+                        }
+                        first += len;
                     }
+                    (
+                        receipt.ok_or_else(|| eyre!("missing GCS shard receipt"))?,
+                        crc,
+                    )
                 }
-                first += len;
-            }
-            let receipt = receipt
-                .ok_or_else(|| eyre!("missing GCS shard receipt"))?
-                .verify(size, crc)?;
+            } else {
+                let mut crc = Crc32c::default();
+                let mut first = 0;
+                while first < size {
+                    ensure!(!p.is_stopped(), "GCS shard interrupted");
+                    let len = CHUNK.min(size - first);
+                    let last = first + len == size;
+                    let bytes = read(&p, self.file, range.start + first, len).await?;
+                    if let Some(a) = &self.init.hash_alloc {
+                        a.release_part(len);
+                    }
+                    let (next_object, next_file, chunk_crc) =
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(tree) = &mut object {
+                                tree.append(&bytes, last);
+                            }
+                            if let Some(tree) = &mut file {
+                                tree.append(&bytes, last);
+                            }
+                            let chunk_crc = Crc32c::of(&bytes);
+                            (object, file, chunk_crc)
+                        })
+                        .await?;
+                    object = next_object;
+                    file = next_file;
+                    crc = crc.combine(chunk_crc, len);
+                    first += len;
+                }
+                (
+                    recovered.ok_or_else(|| eyre!("missing GCS shard receipt"))?,
+                    crc,
+                )
+            };
+            let receipt = receipt.verify(size, crc)?;
             let hashes = |tree: Option<Whole>| {
                 tree.into_iter()
                     .flat_map(|w| w.hashes)
@@ -234,6 +300,9 @@ impl Run<'_> {
         let mut failure = None;
         let mut confirmed = 0;
         let mut retries = 0;
+        let mut last_save = Instant::now();
+        let mut saved_any = false;
+        let mut dirty = false;
         while let Some((i, result)) = pending.next().await {
             // a compose may have consumed a complete set. All outstanding calls are reads here
             if complete && matches!(result, Ok(ShardResult::MissingGeneration)) {
@@ -250,7 +319,15 @@ impl Run<'_> {
                 self.p.confirm_up_to(confirmed);
                 if self.r.shards[i].proof.is_none() {
                     self.r.shards[i].proof = Some(proof);
-                    self.lock.save(&self.r).await?;
+                    dirty = true;
+                    if !saved_any
+                        || last_save.elapsed() >= self.p.uploader.config().checkpoint_interval
+                    {
+                        self.lock.save(&self.r).await?;
+                        last_save = Instant::now();
+                        saved_any = true;
+                        dirty = false;
+                    }
                 }
                 Ok::<_, eyre::Report>(())
             }
@@ -263,6 +340,9 @@ impl Run<'_> {
             }
         }
         drop(pending);
+        if dirty && (failure.is_some() || self.p.is_stopped()) {
+            let _ = self.lock.save(&self.r).await;
+        }
         if let Some(e) = failure {
             return Err(e);
         }

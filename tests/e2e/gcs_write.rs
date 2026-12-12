@@ -1206,3 +1206,187 @@ async fn stopped_plan_cancels_in_flight_resumable_session_without_data_put() {
     );
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn single_put_503_and_drop_retry_when_precondition_still_holds() {
+    use std::sync::{Arc, Mutex};
+
+    let mut mock = Mock::new(CHUNK).await;
+    let events: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = events.clone();
+    let mut cfg = mock.uploader.config().clone();
+    cfg.retry.max_retries = 2;
+    cfg.retry.base_delay = Duration::from_millis(1);
+    mock.uploader = Uploader::with_transport(
+        mock.uploader.transport().clone(),
+        cfg,
+        Arc::new(move |event| {
+            if let upload::UploadEvent::Retrying { reason, .. } = event {
+                seen.lock().unwrap().push(reason.clone());
+            }
+        }),
+    );
+
+    // 1. Unconditional PUT 503 + 404 readback retries and succeeds
+    {
+        let mut writer = mock.writer(WRITE);
+        writer.write_all(b"retry-503").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            let marker = first.headers["x-goog-meta-blob-beam-write"].clone();
+            first.respond(503, "", "").await;
+            mock.next("GET").await.respond(404, "", "").await;
+            let second = mock.next("PUT").await;
+            assert_eq!(second.headers["x-goog-meta-blob-beam-write"], marker);
+            assert_eq!(second.bytes, b"retry-503");
+            second.stored().await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert!(matches!(
+            report.outcome,
+            UploadOutcome::GcsUploaded {
+                confirmed_by: Confirmation::Reply,
+                ..
+            }
+        ));
+        assert!(events.lock().unwrap().iter().any(|r| r.contains("503")));
+    }
+
+    // 2. IfAbsent PUT drop + 404 readback retries with x-goog-if-generation-match: 0
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"if-absent").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            assert_eq!(first.headers["x-goog-if-generation-match"], "0");
+            drop(first);
+            mock.next("GET").await.respond(404, "", "").await;
+            let second = mock.next("PUT").await;
+            assert_eq!(second.headers["x-goog-if-generation-match"], "0");
+            assert_eq!(second.bytes, b"if-absent");
+            second.stored().await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert!(matches!(report.outcome, UploadOutcome::GcsUploaded { .. }));
+    }
+
+    // 3. IfAbsent PUT 503 + 200 (different marker) stays Unknown without replaying
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"foreign").await.unwrap();
+        let server = async {
+            mock.next("PUT").await.respond(503, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(200, "", &resource(b"other", "other-marker").to_string())
+                .await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        assert!(matches!(
+            report.unwrap().outcome,
+            UploadOutcome::Unknown { .. }
+        ));
+    }
+
+    // 4. IfGenerationMatch(17) PUT 503 + 200 with unchanged generation 17 retries and succeeds
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfGenerationMatch(
+            17.try_into().unwrap(),
+        )));
+        writer.write_all(b"gen-match").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            assert_eq!(first.headers["x-goog-if-generation-match"], "17");
+            first.respond(503, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(200, "", &resource(b"old", "previous-writer").to_string())
+                .await;
+            let second = mock.next("PUT").await;
+            assert_eq!(second.headers["x-goog-if-generation-match"], "17");
+            assert_eq!(second.bytes, b"gen-match");
+            second.stored().await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert!(matches!(report.outcome, UploadOutcome::GcsUploaded { .. }));
+    }
+
+    // 5. IfAbsent drop + 404 readback + 412 on retry settles to our own committed write via HEAD
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"late-commit").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            let marker = first.headers["x-goog-meta-blob-beam-write"].clone();
+            assert_eq!(first.headers["x-goog-if-generation-match"], "0");
+            drop(first);
+            mock.next("GET").await.respond(404, "", "").await;
+            let second = mock.next("PUT").await;
+            assert_eq!(second.headers["x-goog-if-generation-match"], "0");
+            second.respond(412, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(200, "", &resource(b"late-commit", &marker).to_string())
+                .await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert!(matches!(
+            report.outcome,
+            UploadOutcome::GcsUploaded {
+                confirmed_by: Confirmation::Head,
+                ..
+            }
+        ));
+    }
+
+    // 6. IfAbsent drop + 404 readback + 412 on retry with foreign marker returns Conflict
+    {
+        let mut writer = mock.writer(GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+        writer.write_all(b"real-conflict").await.unwrap();
+        let server = async {
+            let first = mock.next("PUT").await;
+            drop(first);
+            mock.next("GET").await.respond(404, "", "").await;
+            mock.next("PUT").await.respond(412, "", "").await;
+            mock.next("GET")
+                .await
+                .respond(
+                    200,
+                    "",
+                    &resource(b"competitor", "other-marker").to_string(),
+                )
+                .await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        let report = report.unwrap();
+        assert_eq!(report.retries, 1);
+        assert_eq!(report.outcome, UploadOutcome::Conflict);
+    }
+
+    // 7. Exhausted retries on 503 + 404 returns Unknown without replaying past max_retries
+    {
+        let mut zero = mock.uploader.config().clone();
+        zero.retry.max_retries = 0;
+        mock.uploader =
+            Uploader::with_transport(mock.uploader.transport().clone(), zero, upload::silent());
+        let mut writer = mock.writer(WRITE);
+        writer.write_all(b"exhausted").await.unwrap();
+        let server = async {
+            mock.next("PUT").await.respond(503, "", "").await;
+            mock.next("GET").await.respond(404, "", "").await;
+        };
+        let (report, ()) = tokio::join!(writer.finish(), server);
+        assert!(matches!(
+            report.unwrap().outcome,
+            UploadOutcome::Unknown { .. }
+        ));
+    }
+}
