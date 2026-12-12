@@ -838,4 +838,59 @@ mod flow {
         .await
         .unwrap()
     }
+
+    #[tokio::test]
+    async fn late_unsubscribed_cds_and_eds_replies_keep_healthy_routes() {
+        timeout(Duration::from_secs(10), async {
+            let mut f = Fixture::new(true).await;
+            f.setup().await;
+            let (ok, ()) = tokio::join!(write(f.client.clone()), f.resolve());
+            assert!(ok);
+            assert_eq!(read(&f.client).await, DATA);
+            assert_eq!(f.metrics.snapshot().direct_path_alts.read_rpcs, 1);
+
+            // late CDS reply carrying an evicted bare cluster and an evicted TTL heartbeat
+            let mut stale_cds = reply(4);
+            stale_cds.nonce = "late-cds".into();
+            let mut evicted_cluster = x::Cluster::decode(&*stale_cds.resources[0].value).unwrap();
+            evicted_cluster.name = format!("{}-evicted", evicted_cluster.name);
+            let evicted_name = evicted_cluster.name.clone();
+            stale_cds.resources.insert(
+                0,
+                prost_types::Any {
+                    type_url: stale_cds.resources[0].type_url.clone(),
+                    value: evicted_cluster.encode_to_vec(),
+                },
+            );
+            stale_cds.resources.push(prost_types::Any {
+                type_url: "type.googleapis.com/envoy.service.discovery.v3.Resource".into(),
+                value: x::Resource {
+                    name: format!("{evicted_name}-ttl"),
+                    resource: None,
+                    ttl: Some(prost_types::Duration {
+                        seconds: 60,
+                        nanos: 0,
+                    }),
+                }
+                .encode_to_vec(),
+            });
+            assert!(f.update(stale_cds).await.error_detail.is_none());
+            assert_eq!(read(&f.client).await, DATA);
+            assert_eq!(f.metrics.snapshot().direct_path_alts.read_rpcs, 2);
+
+            // late EDS reply carrying only an evicted ClusterLoadAssignment
+            let mut stale_eds = reply(5);
+            stale_eds.nonce = "late-eds".into();
+            let mut evicted_eds =
+                x::ClusterLoadAssignment::decode(&*stale_eds.resources[0].value).unwrap();
+            evicted_eds.cluster_name = format!("{}-evicted", evicted_eds.cluster_name);
+            stale_eds.resources[0].value = evicted_eds.encode_to_vec();
+            assert!(f.update(stale_eds).await.error_detail.is_none());
+            assert_eq!(read(&f.client).await, DATA);
+            assert_eq!(f.metrics.snapshot().direct_path_alts.read_rpcs, 3);
+            assert_eq!(f.metrics.snapshot().grpc_tls.read_rpcs, 0);
+        })
+        .await
+        .unwrap()
+    }
 }

@@ -311,6 +311,10 @@ impl Snapshot {
             let (name, record) =
                 if any.type_url == "type.googleapis.com/envoy.service.discovery.v3.Resource" {
                     let wrapper = wire::Resource::decode(any.value.as_slice()).ok()?;
+                    // ignore resources from an earlier subscription racing with reconcile
+                    if !names.contains(&wrapper.name) {
+                        continue;
+                    }
                     let expires = match wrapper.ttl {
                         Some(ttl) => Some(Instant::now() + rls::duration(Some(ttl), 0)?),
                         None => None,
@@ -328,6 +332,9 @@ impl Snapshot {
                     (wrapper.name, Record { value, expires })
                 } else {
                     let (name, value) = parse(kind, any, control, self)?;
+                    if !names.contains(&name) {
+                        continue;
+                    }
                     (
                         name,
                         Record {
@@ -336,13 +343,13 @@ impl Snapshot {
                         },
                     )
                 };
-            if !names.contains(&name) || !seen.insert(name.clone()) {
+            if !seen.insert(name.clone()) {
                 return None;
             }
             next.records.insert(name, record);
         }
         // c2p requests ignore_resource_deletion for LDS/CDS, EDS updates are incremental
-        if !resources.is_empty() {
+        if !seen.is_empty() {
             next.rejected.remove(kind);
         }
         Some(next)
