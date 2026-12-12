@@ -14,6 +14,11 @@ s5cmd, 3.8× the AWS CLI) and uploaded the same files at 8.84 GiB/s
 ([download results](bench/RESULTS-DOWNLOAD.md#real-s3-at-100-gbps),
 [upload results](bench/RESULTS-UPLOAD.md#after-the-direct-read-change)).
 
+On a 100 Gbps Compute Engine VM, the same large files reached 4.47 GiB/s up
+and 2.30 GiB/s down with the default GCS transport. Stock `gcloud storage`
+reached 3.10 and 2.45 GiB/s. See the [GCS measurements](bench/RESULTS-GCS.md)
+for both VM sizes and the full-tree results.
+
 ## Install
 
 ```sh
@@ -71,9 +76,9 @@ sending a matching file. HTTP uses parallel XML parts for large files. A guarded
 publish a temporary object with one conditional compose. See [GCS uploads](docs/uploads.md#google-cloud-storage)
 for bucket requirements and recovery.
 
-The default build includes `gcs-grpc`. On Linux Compute Engine VMs with an attached
-account, `auto` prefers DirectPath for a bucket in the same region. It can use gRPC
-over TLS if DirectPath is unavailable. Other credentials keep HTTP in `auto`.
+The default build includes `gcs-grpc`. The default `auto` mode uses HTTP, including on
+Compute Engine. Use `--gcs-transport grpc` to prefer DirectPath on eligible Linux VMs
+and use gRPC over TLS if DirectPath is unavailable.
 Use `--gcs-transport grpc-direct` to require ALTS or `grpc-tls` to force TLS.
 With an explicit gRPC mode, large files can use up to 32 parallel streams.
 The uploader checks bucket policy and permissions before it creates temporary

@@ -1,30 +1,37 @@
-//! The bucket side: one S3 context from the run's environment, listing, `HeadObject`,
+//! The bucket side: one authenticated context from the run's environment, listing, `HeadObject`,
 //! `DeleteObject`, and the post-upload verification against the manifest
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use blob_beam::checksum::Crc64Nvme;
+use blob_beam::checksum::{Crc32c, Crc64Nvme};
 use blob_beam::engine::silent;
+use blob_beam::gcs::{GcsTransportMode, Generation};
+use blob_beam::gcs_auth::{BearerAuth, GcsAuth};
 use blob_beam::s3proto::ChecksumType;
 use blob_beam::sigv4::{CredentialOrigin, S3Signer, load_credentials};
-use blob_beam::source::{Addressing, BucketName, S3Auth, S3Endpoint, S3Key, S3Prefix};
-use blob_beam::sync::{PrefixUrl, S3PrefixUrl, SyncFilter, list_objects};
-use blob_beam::upload::{RemoteObjectInfo, S3ObjectTarget, StateDir, UploadConfig, Uploader};
+use blob_beam::source::{Addressing, S3Auth, S3Endpoint, S3Prefix};
+use blob_beam::sync::{ListedObject, PrefixUrl, S3PrefixUrl, SyncFilter, list_objects};
+use blob_beam::upload::{
+    BucketTarget, DeleteTarget, GcsWritePolicy, ListedEntry, Overwrite, RemoteObjectInfo, StateDir,
+    UploadConfig, UploadTarget, Uploader, WritePrecondition,
+};
 use blob_beam::{FetchConfig, Fetcher, SourceResolver, Transport, TransportConfig};
 use clap::{Args, ValueEnum};
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::tree::{ExpectedFile, ExpectedObject, FileSet, Manifest};
 use crate::upload::{Digests, ReportedBlake3};
 
-/// Where a run's objects go; credentials come from `AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` only
+/// Remote selection, parsed before any disk or network access
 #[derive(Args, Clone, Debug)]
-pub struct S3Args {
+pub struct RemoteArgs {
+    /// Select Cloud Storage and its requested route (omit for S3)
+    #[arg(long)]
+    pub gcs_transport: Option<GcsTransportMode>,
     /// The bucket
     #[arg(long, env = "STAGE_BUCKET")]
     pub bucket: String,
@@ -39,21 +46,15 @@ pub struct S3Args {
     pub prefix: String,
 }
 
-/// An S3 client for one prefix
-pub struct S3Context {
-    /// Endpoint and auth
+/// Provider-bound prefix, identity and shared client
+pub struct Remote {
     pub resolver: SourceResolver,
-    /// The bucket
-    pub bucket: BucketName,
-    /// The prefix
-    pub prefix: S3Prefix,
-    fetcher: Fetcher,
-    uploader: Uploader,
+    pub prefix: PrefixUrl,
+    pub transport: Transport,
 }
 
-impl S3Args {
-    /// The endpoint and SigV4 auth; refuses to run unsigned
-    pub fn resolver(&self) -> Result<SourceResolver> {
+impl RemoteArgs {
+    fn s3_resolver(&self) -> Result<SourceResolver> {
         let endpoint = S3Endpoint::new(self.endpoint.as_deref(), &self.region, Addressing::Auto)?;
         let Some((credentials, CredentialOrigin::Environment)) =
             load_credentials(&|name| std::env::var(name).ok(), None)?
@@ -63,90 +64,185 @@ impl S3Args {
         Ok(SourceResolver {
             s3_endpoint: endpoint,
             s3_auth: S3Auth::SigV4(Arc::new(S3Signer::new(credentials, self.region.clone()))),
-            gcs_auth: blob_beam::gcs_auth::GcsAuth::Unsigned,
+            ..SourceResolver::default()
         })
     }
 
-    /// The prefix, checked to be a directory-style prefix
-    pub fn prefix(&self) -> Result<S3Prefix> {
-        if !self.prefix.ends_with('/') || self.prefix.len() < 2 {
-            bail!("--prefix must be a non-empty prefix ending in '/'");
-        }
-        S3Prefix::directory(&self.prefix)
-    }
-
-    /// A context sharing one transport of `connections` requests
-    pub fn context(&self, connections: usize) -> Result<S3Context> {
+    /// Bind credentials once so the whole plan shares one provider and route cache
+    pub async fn connect(&self, connections: usize) -> Result<Remote> {
+        ensure!(
+            self.prefix.ends_with('/') && self.prefix.len() >= 2,
+            "--prefix must be a non-empty prefix ending in '/'"
+        );
         let transport = Transport::new(TransportConfig {
             connections: connections.try_into()?,
+            gcs_transport: self.gcs_transport.unwrap_or_default(),
             ..TransportConfig::default()
         })?;
-        let state = std::env::temp_dir().join("s3-bench-head-state");
-        let uploader = Uploader::with_transport(
-            transport.clone(),
-            UploadConfig::new(StateDir::new(state)?),
-            blob_beam::upload::silent(),
-        );
-        Ok(S3Context {
-            resolver: self.resolver()?,
-            bucket: self.bucket.parse()?,
-            prefix: self.prefix()?,
-            fetcher: Fetcher::with_transport(transport, FetchConfig::default(), silent()),
-            uploader,
+        let (prefix, resolver) = if let Some(mode) = self.gcs_transport {
+            ensure!(
+                self.endpoint.is_none() && !self.bucket.contains('/'),
+                "GCS requires a bucket name and no S3 endpoint"
+            );
+            ensure!(
+                mode != GcsTransportMode::GrpcBidi,
+                "use parallel ReadObject for this benchmark"
+            );
+            let url = format!("gs://{}/{}", self.bucket, self.prefix).parse()?;
+            let GcsAuth::Bearer(auth) = GcsAuth::discover(&|k| std::env::var(k).ok())?.auth else {
+                bail!("GCS benchmarks require credentials")
+            };
+            let provider = auth
+                .provider()
+                .await?
+                .ok_or_else(|| eyre!("GCS benchmarks require credentials"))?;
+            (
+                PrefixUrl::Gcs(url),
+                SourceResolver {
+                    gcs_auth: GcsAuth::Bearer(BearerAuth::Provider(provider)),
+                    ..SourceResolver::default()
+                },
+            )
+        } else {
+            (
+                PrefixUrl::S3(S3PrefixUrl {
+                    bucket: self.bucket.parse()?,
+                    prefix: S3Prefix::directory(&self.prefix)?,
+                }),
+                self.s3_resolver()?,
+            )
+        };
+        Ok(Remote {
+            prefix,
+            resolver,
+            transport,
         })
     }
 }
 
-impl S3Context {
-    /// The target for `key` under the bucket (a full key)
-    pub fn target(&self, key: &str) -> Result<S3ObjectTarget> {
-        Ok(S3ObjectTarget::new(
-            self.resolver.s3_endpoint.clone(),
-            self.bucket.clone(),
-            key.parse::<S3Key>()?,
-            self.resolver.s3_auth.clone(),
+impl Remote {
+    /// Use the current provider's unconditional write operation
+    pub fn target(&self, key: &str) -> Result<UploadTarget> {
+        Ok(match self.prefix.bucket(&self.resolver) {
+            BucketTarget::S3(bucket) => {
+                UploadTarget::s3(bucket.object(key.parse()?), Overwrite::Always)
+            }
+            BucketTarget::Gcs(bucket) => UploadTarget::gcs(
+                bucket.object(key.parse()?),
+                GcsWritePolicy::Write(WritePrecondition::Unconditional),
+            ),
+        })
+    }
+
+    /// List without discarding generation or checksum evidence
+    pub async fn list(&self, fetcher: &Fetcher) -> Result<Vec<ListedObject>> {
+        list_objects(
+            fetcher,
+            &self.resolver,
+            &self.prefix,
+            &SyncFilter::default(),
+        )
+        .await
+    }
+
+    fn reader(&self) -> Fetcher {
+        Fetcher::with_transport(self.transport.clone(), FetchConfig::default(), silent())
+    }
+
+    fn uploader(&self) -> Result<Uploader> {
+        let state = std::env::temp_dir().join("s3-bench-head-state");
+        Ok(Uploader::with_transport(
+            self.transport.clone(),
+            UploadConfig::new(StateDir::new(state)?),
+            blob_beam::upload::silent(),
         ))
     }
 
-    /// Every object under the prefix: full key and size
-    pub async fn list(&self) -> Result<Vec<(String, u64)>> {
-        let listed = list_objects(
-            &self.fetcher,
-            &self.resolver,
-            &PrefixUrl::S3(S3PrefixUrl {
-                bucket: self.bucket.clone(),
-                prefix: self.prefix.clone(),
-            }),
-            &SyncFilter::default(),
-        )
-        .await?;
-        listed
-            .into_iter()
-            .map(|object| {
-                let size = object
-                    .size()
-                    .ok_or_else(|| eyre!("listing gave no size for {}", object.key()))?;
-                Ok((object.key().to_owned(), size))
-            })
-            .collect()
-    }
-
-    /// `HeadObject` in checksum mode
-    pub async fn head(&self, key: &str) -> Result<Option<RemoteObjectInfo>> {
-        self.uploader
-            .head(&blob_beam::upload::ObjectTarget::S3(self.target(key)?))
+    async fn head(&self, uploader: &Uploader, key: &str) -> Result<Option<RemoteObjectInfo>> {
+        let UploadTarget::S3(target, _) = self.target(key)? else {
+            bail!("expected S3 target")
+        };
+        uploader
+            .head(&blob_beam::upload::ObjectTarget::S3(target))
             .await?
             .try_map(|info| match info {
                 blob_beam::upload::ObjectInfo::S3(s) => Ok(s),
-                _ => unreachable!(),
+                _ => bail!("unexpected GCS metadata"),
             })?
             .into_option()
     }
 
-    /// `DeleteObject`, retried on transient failures
-    pub async fn delete(&self, key: &str) -> Result<()> {
-        self.uploader.delete_object(&self.target(key)?).await
+    async fn delete(&self, uploader: &Uploader, entry: ListedObject) -> Result<()> {
+        match (self.prefix.bucket(&self.resolver), entry) {
+            (BucketTarget::S3(bucket), ListedObject::Listed(ListedEntry::S3(o))) => {
+                uploader.delete_object(&bucket.object(o.key.parse()?)).await
+            }
+            (BucketTarget::Gcs(bucket), ListedObject::Listed(ListedEntry::Gcs(o))) => {
+                uploader
+                    .delete_object(DeleteTarget::Gcs(
+                        &bucket.object(o.identity().object.clone()),
+                        o.generation(),
+                    ))
+                    .await
+            }
+            _ => bail!("listing and target disagree"),
+        }
     }
+}
+
+/// Ordered generation receipt for matching a transfer with its independent listing
+pub type Versions = BTreeMap<String, (Generation, u64, Crc32c)>;
+
+/// Bind the receipt to the exact bucket, prefix and staged layout
+pub fn fingerprint(bucket: &str, prefix: &str, versions: &Versions) -> Result<String> {
+    ensure!(!versions.is_empty(), "empty generation set");
+    Ok(
+        blake3::hash(&serde_json::to_vec(&(bucket, prefix, versions))?)
+            .to_hex()
+            .to_string(),
+    )
+}
+
+/// Check every listed name, size and checksum before pinning a download
+pub fn generations(
+    list: &[ListedObject],
+    prefix: &str,
+    expected: &[&ExpectedObject],
+) -> Result<Versions> {
+    ensure!(
+        !expected.is_empty() && list.len() == expected.len(),
+        "incomplete GCS listing"
+    );
+    let mut versions = Versions::new();
+    for entry in list {
+        let ListedObject::Listed(ListedEntry::Gcs(o)) = entry else {
+            bail!("missing GCS listing evidence")
+        };
+        let key = entry
+            .key()
+            .strip_prefix(prefix)
+            .ok_or_else(|| eyre!("unexpected prefix"))?;
+        ensure!(
+            versions
+                .insert(
+                    key.to_owned(),
+                    (o.generation(), o.stored_size(), o.crc32c())
+                )
+                .is_none(),
+            "duplicate GCS key"
+        );
+    }
+    for object in expected {
+        let (_, size, crc) = versions
+            .get(&object.key)
+            .ok_or_else(|| eyre!("missing {}", object.key))?;
+        ensure!(
+            *size == object.size && Some(*crc) == object.crc32c,
+            "{} failed size or CRC32C verification",
+            object.key
+        );
+    }
+    Ok(versions)
 }
 
 /// How a run lays its objects out under its prefix
@@ -170,7 +266,7 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub manifest: PathBuf,
     #[command(flatten)]
-    pub s3: S3Args,
+    pub remote: RemoteArgs,
     /// The files the run uploaded
     #[arg(long, value_enum, default_value_t = FileSet::All)]
     pub files: FileSet,
@@ -204,6 +300,13 @@ pub struct VerifyArgs {
 /// What `verify` found
 #[derive(Debug, Default, Serialize)]
 pub struct VerifyReport {
+    /// Digest of the input manifest
+    pub manifest_hash: String,
+    /// Bucket containing the verified objects
+    pub bucket: String,
+    /// Hash of all checked GCS versions
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generations: Option<String>,
     /// The prefix checked
     pub prefix: String,
     /// The files checked
@@ -451,13 +554,25 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
             .map(Expect::whole)
             .collect(),
     };
-    let ctx = args.s3.context(args.concurrency)?;
-    let prefix = args.s3.prefix.clone();
-    let listed: BTreeMap<String, u64> = ctx
-        .list()
-        .await?
-        .into_iter()
-        .map(|(key, size)| {
+    let ctx = args.remote.connect(args.concurrency).await?;
+    let prefix = args.remote.prefix.clone();
+    let entries = ctx.list(&ctx.reader()).await?;
+    let gcs = matches!(ctx.prefix, PrefixUrl::Gcs(_));
+    let versions = if gcs {
+        ensure!(
+            !args.list_only && args.layout == Layout::Staged,
+            "GCS requires full staged verification"
+        );
+        let versions = generations(&entries, &prefix, &manifest.objects_in(args.files)?)?;
+        Some(fingerprint(&args.remote.bucket, &prefix, &versions)?)
+    } else {
+        None
+    };
+    let listed: BTreeMap<String, u64> = entries
+        .iter()
+        .map(|entry| {
+            let key = entry.key();
+            let size = entry.size().ok_or_else(|| eyre!("missing size"))?;
             let rel = key
                 .strip_prefix(&prefix)
                 .ok_or_else(|| eyre!("listed {key} outside {prefix}"))?
@@ -468,6 +583,9 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
     let by_key: BTreeMap<&str, &Expect<'_>> =
         expected.iter().map(|object| (object.key, object)).collect();
     let mut report = VerifyReport {
+        manifest_hash: manifest.fingerprint()?,
+        bucket: args.remote.bucket.clone(),
+        generations: versions,
         prefix: prefix.clone(),
         files: args.files,
         layout: args.layout,
@@ -513,6 +631,31 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
         }
     }
 
+    if gcs {
+        for entry in &entries {
+            let ListedObject::Listed(ListedEntry::Gcs(snapshot)) = entry else {
+                bail!("missing generation")
+            };
+            let object = by_key[&entry.key()[prefix.len()..]];
+            let metadata = snapshot.metadata();
+            if args.digests == Digests::Blake3 {
+                ensure!(
+                    metadata.get("blake3").map(String::as_str) == object.blake3
+                        && metadata.get("whole-blake3").map(String::as_str) == object.whole_blake3
+                        && metadata.get("whole-parts")
+                            == object.whole_parts.map(|n| n.to_string()).as_ref(),
+                    "{}: metadata mismatch",
+                    object.key
+                );
+                report.metadata_ok += 1;
+            }
+        }
+        report.crc_ok = entries.len();
+        report.checksum_types.insert("crc32c".into(), entries.len());
+        report.ok = problems.is_empty();
+        report.problems = problems;
+        return Ok(report);
+    }
     let every = args.sample_every.max(1);
     let sample: Vec<&Expect<'_>> = expected
         .iter()
@@ -527,11 +670,12 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
     report.split_parts_checked = sample.iter().filter(|o| o.whole_parts.is_some()).count();
     let ctx = &ctx;
     let prefix = &prefix;
+    let uploader = &ctx.uploader()?;
     let results: Vec<HeadCheck> = futures::stream::iter(sample)
         .map(|object| async move {
             let key = format!("{prefix}{}", object.key);
             let info = ctx
-                .head(&key)
+                .head(uploader, &key)
                 .await
                 .wrap_err_with(|| format!("HEAD {key}"))?;
             Ok::<_, eyre::Report>(match info {
@@ -571,7 +715,7 @@ pub async fn verify(args: &VerifyArgs) -> Result<VerifyReport> {
 #[derive(Args, Debug)]
 pub struct DeleteArgs {
     #[command(flatten)]
-    pub s3: S3Args,
+    pub remote: RemoteArgs,
     /// Requests at once
     #[arg(long, default_value_t = 128)]
     pub concurrency: usize,
@@ -591,26 +735,28 @@ pub struct DeleteReport {
 /// Deletes every object under the prefix, listing again until nothing is left (at most three
 /// rounds)
 pub async fn delete(args: &DeleteArgs) -> Result<DeleteReport> {
-    let ctx = args.s3.context(args.concurrency)?;
+    let ctx = args.remote.connect(args.concurrency).await?;
+    let uploader = &ctx.uploader()?;
+    let reader = ctx.reader();
     let mut deleted = 0;
     for _ in 0..3 {
-        let keys = ctx.list().await?;
+        let keys = ctx.list(&reader).await?;
         if keys.is_empty() {
             break;
         }
         let ctx = &ctx;
         let count = keys.len();
         futures::stream::iter(keys)
-            .map(|(key, _)| async move { ctx.delete(&key).await })
+            .map(|entry| async move { ctx.delete(uploader, entry).await })
             .buffer_unordered(args.concurrency.max(1))
             .try_collect::<Vec<()>>()
             .await?;
         deleted += count;
-        eprintln!("delete: {count} objects under {}", args.s3.prefix);
+        eprintln!("delete: {count} objects under {}", args.remote.prefix);
     }
-    let remaining = ctx.list().await?.len();
+    let remaining = ctx.list(&reader).await?.len();
     Ok(DeleteReport {
-        prefix: args.s3.prefix.clone(),
+        prefix: args.remote.prefix.clone(),
         deleted,
         remaining,
     })
@@ -620,6 +766,66 @@ pub async fn delete(args: &DeleteArgs) -> Result<DeleteReport> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn gcs_receipts_require_complete_unique_versions_with_matching_crc() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let remote = Remote {
+            prefix: PrefixUrl::Gcs("gs://test-data/p/".parse().unwrap()),
+            resolver: SourceResolver::default(),
+            transport: Transport::with_gcs_emulator(
+                TransportConfig::default(),
+                listener.local_addr().unwrap(),
+            )
+            .unwrap(),
+        };
+        let crc = Crc32c::of(b"abcd");
+        let page = json!({"kind":"storage#objects","items":[{
+            "bucket":"test-data","name":"p/big.part-0001","size":"4",
+            "generation":"17","crc32c":crc
+        }]})
+        .to_string();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let reader = remote.reader();
+        let (list, ()) = tokio::join!(remote.list(&reader), serve);
+        let list = list.unwrap();
+        let mut object = part();
+        object.crc32c = Some(crc);
+        let mut versions = generations(&list, "p/", &[&object]).unwrap();
+        assert_eq!(
+            versions[&object.key],
+            (Generation::try_from(17).unwrap(), 4, crc)
+        );
+        let digest = fingerprint("test-data", "p/", &versions).unwrap();
+        assert_ne!(digest, fingerprint("test-data", "q/", &versions).unwrap());
+        assert_ne!(digest, fingerprint("other", "p/", &versions).unwrap());
+        versions.get_mut(&object.key).unwrap().0 = Generation::try_from(18).unwrap();
+        assert_ne!(digest, fingerprint("test-data", "p/", &versions).unwrap());
+
+        let mut other = part();
+        other.key = "other".into();
+        other.crc32c = Some(crc);
+        let duplicate = [list[0].clone(), list[0].clone()];
+        assert!(generations(&list, "p/", &[&object, &other]).is_err());
+        assert!(generations(&duplicate, "p/", &[&object]).is_err());
+        assert!(generations(&duplicate, "p/", &[&object, &other]).is_err());
+        assert!(generations(&list, "p/", &[&other]).is_err());
+        object.crc32c = Some(Crc32c::of(b"abce"));
+        assert!(generations(&list, "p/", &[&object]).is_err());
+    }
+
     fn part() -> ExpectedObject {
         ExpectedObject {
             key: "big.part-0001".to_string(),
@@ -627,6 +833,7 @@ mod tests {
             size: 4,
             blake3: "b3".to_string(),
             crc64nvme: Crc64Nvme::of(b"abcd").to_base64(),
+            crc32c: None,
             whole_blake3: Some("whole".to_string()),
             whole_parts: Some(3),
         }
@@ -637,6 +844,7 @@ mod tests {
             path: "big".to_string(),
             size: 4,
             crc64nvme: Crc64Nvme::of(b"abcd").to_base64(),
+            crc32c: None,
             large: true,
         }
     }

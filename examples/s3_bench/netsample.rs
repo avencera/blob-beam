@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::stats::{RateStats, StreamStats};
 
 /// Which way the sampled bytes go
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Direction {
     /// Bytes sent and acknowledged (`bytes_acked`), for uploads
@@ -49,7 +49,10 @@ pub struct NetArgs {
     /// Name of this run in the results
     #[arg(long)]
     pub label: String,
-    /// Remote port of the connections to sample
+    /// Flush this download filesystem before stopping the process timer
+    #[arg(long)]
+    pub sync_dir: Option<PathBuf>,
+    /// Remote port to sample (0 for all ports on a dedicated DirectPath VM)
     #[arg(long, default_value_t = 443)]
     pub port: u16,
     /// Sampling period in milliseconds
@@ -108,10 +111,12 @@ fn parse_ss(text: &str, direction: Direction) -> Vec<Socket> {
 
 fn snapshot(port: u16, direction: Direction) -> Result<Vec<Socket>> {
     let filter = format!("( dport = :{port} )");
-    let output = Command::new("ss")
-        .args(["-tinH", "state", "established", &filter])
-        .output()
-        .wrap_err("running ss")?;
+    let mut command = Command::new("ss");
+    command.args(["-tinH", "state", "established"]);
+    if port != 0 {
+        command.arg(filter);
+    }
+    let output = command.output().wrap_err("running ss")?;
     if !output.status.success() {
         bail!("ss failed: {}", String::from_utf8_lossy(&output.stderr));
     }
@@ -142,6 +147,8 @@ pub struct PeerStats {
 /// What `netsample` measured
 #[derive(Debug, Serialize)]
 pub struct NetResult {
+    sync_dir: Option<PathBuf>,
+    activity_unit: &'static str,
     label: String,
     command: Vec<String>,
     pub exit_code: Option<i32>,
@@ -282,6 +289,16 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
             );
         }
     };
+    if status.success()
+        && let Some(path) = &args.sync_dir
+        && !Command::new("sync")
+            .args(["-f", "--"])
+            .arg(path)
+            .status()?
+            .success()
+    {
+        bail!("download sync failed");
+    }
     let wall_secs = started.elapsed().as_secs_f64();
 
     let per_connection: Vec<f64> = conns
@@ -336,6 +353,8 @@ pub fn run(args: &NetArgs) -> Result<NetResult> {
     let active: Vec<usize> = timeline.iter().map(|s| s.2).collect();
     let established: Vec<usize> = timeline.iter().map(|s| s.1).collect();
     Ok(NetResult {
+        sync_dir: args.sync_dir.clone(),
+        activity_unit: "tcp-connections",
         label: args.label.clone(),
         command: args.command.clone(),
         exit_code: status.code(),

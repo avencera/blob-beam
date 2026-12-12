@@ -8,7 +8,8 @@ GCS accepts up to 5 TiB. Select the transport before preparing an upload.
 
 ### gRPC over DirectPath or TLS
 
-With the default Linux Compute Engine account, `auto` and `grpc` prefer DirectPath
+The default `auto` mode uses HTTP. With the default account on a Linux
+Compute Engine VM, `grpc` prefers DirectPath
 for a bucket in the same region. If discovery or the ALTS connection fails before
 dispatch, the client can use TLS. Use `grpc-direct` to require ALTS.
 `grpc-tls` and `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true` disable discovery.

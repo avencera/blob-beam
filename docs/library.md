@@ -96,9 +96,10 @@ gets its own GCS client. Clones of that provider share the client across token r
 The client cache releases unused entries when a new provider connects. The cache does
 not keep credentials alive after you drop the provider and its requests.
 Set `TransportConfig::gcs_transport` to `GcsTransportMode::Http` to require HTTP.
-With `gcs-grpc`, `Auto` uses gRPC for the default Linux Compute Engine account
-and HTTP for other credentials. `Grpc` requires gRPC. Both modes prefer DirectPath
-on eligible VMs and can use TLS. `GrpcDirectPath` requires ALTS for Storage data
+See the [GCS benchmarks](../bench/RESULTS-GCS.md) for the HTTP and gRPC measurements.
+The default `Auto` uses HTTP, including on Compute Engine. With `gcs-grpc`,
+`Grpc` prefers DirectPath on eligible Linux VMs and can use TLS.
+`GrpcDirectPath` requires ALTS for Storage data
 and fails when DirectPath is unavailable. `GrpcTls` forces TLS.
 Select `GrpcBidi` for TLS with `BidiReadObject` only when the project has access.
 All other gRPC modes use `ReadObject`. Set `GOOGLE_CLOUD_DISABLE_DIRECT_PATH=true`

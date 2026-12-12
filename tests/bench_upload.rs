@@ -1944,3 +1944,81 @@ async fn bench_read_path() {
         .unwrap();
     writeln!(file, "{line}").unwrap();
 }
+
+#[path = "../examples/s3_bench/evidence.rs"]
+pub mod evidence;
+
+#[test]
+fn gcs_upload_requires_one_complete_authenticated_route() {
+    use blob_beam::gcs::{DirectPathPeer, GcsRoute, GcsRouteCounters, GcsRoutes, GcsTransportMode};
+    use evidence::{Evidence, Flow, Rate};
+    let bytes = 2u64 << 30;
+    let routes = GcsRoutes {
+        direct_path_alts: GcsRouteCounters {
+            write_bytes: bytes + 100,
+            write_rpcs: 257,
+            ..Default::default()
+        },
+        last_route: Some(GcsRoute::DirectPathAlts),
+        last_direct_peer: Some(DirectPathPeer::Ipv4),
+        alts_record: Some("ALTSRP_GCM_AES128_REKEY"),
+        ads_streams: 1,
+        rls_requests: 1,
+        alts_dials: 4,
+        bound_calls: 257,
+        ..Default::default()
+    };
+    let capture = |r| {
+        Evidence::capture(
+            GcsTransportMode::GrpcDirectPath,
+            Flow::Upload,
+            r,
+            "a".repeat(64),
+            bytes,
+            bytes + 100,
+        )
+    };
+    let proof = capture(routes).unwrap();
+    let json = serde_json::to_value(&proof).unwrap();
+    assert_eq!(json["route"], "DirectPathAlts");
+    assert_eq!(json["retry_bytes"], 100);
+    let measured = Rate::measured(bytes, 2.0, 50.0).unwrap();
+    assert_eq!(measured.gib_per_sec, 1.0);
+    assert_eq!(measured.gbps, 8.589934592);
+    assert_eq!(measured.nic_fraction, 8.589934592 / 50.0);
+    assert!(Rate::measured(bytes, 0.0, 50.0).is_err());
+    assert!(
+        capture(GcsRoutes {
+            bound_calls: 0,
+            ..routes
+        })
+        .is_err()
+    );
+    assert!(
+        capture(GcsRoutes {
+            last_direct_peer: None,
+            ..routes
+        })
+        .is_err()
+    );
+    assert!(
+        capture(GcsRoutes {
+            http: GcsRouteCounters {
+                write_bytes: 1,
+                ..Default::default()
+            },
+            ..routes
+        })
+        .is_err()
+    );
+    assert!(
+        capture(GcsRoutes {
+            direct_path_alts: GcsRouteCounters {
+                write_rpcs: 0,
+                ..routes.direct_path_alts
+            },
+            ..routes
+        })
+        .is_err()
+    );
+}

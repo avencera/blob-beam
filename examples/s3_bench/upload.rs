@@ -16,20 +16,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use blob_beam::source::BucketName;
 use blob_beam::types::ByteSize;
 use blob_beam::upload::{
-    BulkUploadOptions, BulkUploadReport, ContentDigest, LocalRange, ObjectMetadata, Overwrite,
-    PartSize, ReadMode, S3ObjectTarget, SinglePutMax, StateDir, UploadBudget, UploadConfig,
-    UploadEvent, UploadJob, UploadPlan, UploadSource, Uploader, WholeFileDigest,
+    BulkUploadOptions, BulkUploadReport, CleanupRef, ContentDigest, LocalRange, ObjectMetadata,
+    PartSize, ReadMode, SinglePutMax, StateDir, UploadBudget, UploadConfig, UploadEvent, UploadJob,
+    UploadMethod, UploadOutcome, UploadPlan, UploadSource, Uploader, WholeFileDigest,
     WholeFileDigestMode, walk_tree,
 };
-use blob_beam::{Transport, TransportConfig};
 use clap::{Args, ValueEnum};
 use eyre::{Result, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::S3Args;
+use crate::evidence::{Evidence, Flow};
+use crate::remote::{Remote, RemoteArgs, Versions, fingerprint};
 use crate::stats::StreamStats;
 use crate::tree::MAX_SPLIT_OBJECTS;
 
@@ -73,7 +72,10 @@ pub struct UploadArgs {
     #[arg(long)]
     pub dir: PathBuf,
     #[command(flatten)]
-    pub s3: S3Args,
+    pub remote: RemoteArgs,
+    /// Target size for staged gRPC writes (5 GiB keeps the probe on one stream)
+    #[arg(long, requires = "gcs_transport")]
+    pub gcs_shard_size: Option<ByteSize>,
     /// Name of this run in the results
     #[arg(long)]
     pub label: String,
@@ -126,6 +128,8 @@ pub struct UploadArgs {
 /// The settings a run used
 #[derive(Debug, Serialize)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gcs_shard_size: Option<u64>,
     connections: usize,
     part_size: u64,
     memory: u64,
@@ -148,6 +152,10 @@ type Sample = (u64, usize, usize, u64, u64);
 /// What one run did
 #[derive(Debug, Serialize)]
 pub struct UploadResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gcs: Option<Evidence>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    method_bytes: BTreeMap<&'static str, u64>,
     label: String,
     tool: &'static str,
     version: &'static str,
@@ -191,24 +199,14 @@ struct StagedPlan {
 }
 
 /// Builds the staged-format plan for `dir`
-fn plan(args: &UploadArgs) -> Result<StagedPlan> {
+fn plan(args: &UploadArgs, remote: &Remote) -> Result<StagedPlan> {
     let split = args.split_bytes.0;
     ensure!(split > 0, "--split-bytes must be positive");
-    let prefix = args.s3.prefix()?;
-    let resolver = args.s3.resolver()?;
-    let bucket: BucketName = args.s3.bucket.parse()?;
+    let prefix = remote.prefix.prefix();
     let digest = match args.digests {
         Digests::Blake3 => ContentDigest::metadata("blake3")?,
         Digests::None => ContentDigest::None,
         Digests::Report => ContentDigest::Report,
-    };
-    let target = |key: String| -> Result<S3ObjectTarget> {
-        Ok(S3ObjectTarget::new(
-            resolver.s3_endpoint.clone(),
-            bucket.clone(),
-            key.parse()?,
-            resolver.s3_auth.clone(),
-        ))
     };
     let files = walk_tree(&args.dir)?;
     let mut plan = UploadPlan::default();
@@ -216,12 +214,12 @@ fn plan(args: &UploadArgs) -> Result<StagedPlan> {
     let mut whole_files = Vec::new();
     for file in &files {
         let size = std::fs::metadata(&file.path)?.len();
-        let base = format!("{}{}", prefix.as_str(), file.rel_path);
+        let base = format!("{}{}", prefix, file.rel_path);
         if size <= split {
             keys.push(file.rel_path.to_string());
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred(&file.path)?,
-                target: blob_beam::upload::UploadTarget::s3(target(base)?, Overwrite::Always),
+                target: remote.target(&base)?,
                 metadata: ObjectMetadata::new(),
                 digest: digest.clone(),
             });
@@ -244,10 +242,7 @@ fn plan(args: &UploadArgs) -> Result<StagedPlan> {
             keys.push(format!("{}.part-{index:04}", file.rel_path));
             plan.jobs.push(UploadJob {
                 source: UploadSource::deferred_range(&file.path, range)?,
-                target: blob_beam::upload::UploadTarget::s3(
-                    target(format!("{base}.part-{index:04}"))?,
-                    Overwrite::Always,
-                ),
+                target: remote.target(&format!("{base}.part-{index:04}"))?,
                 metadata: metadata.clone(),
                 digest: digest.clone(),
             });
@@ -298,9 +293,28 @@ fn reported(staged: &StagedPlan, report: &BulkUploadReport) -> Result<ReportedBl
     Ok(reported)
 }
 
+fn unsettled<'a>(
+    objects: impl Iterator<Item = (&'a UploadOutcome, Option<&'a CleanupRef>)>,
+) -> String {
+    // preserve the failure category without printing service errors or journal names
+    let (mut unknown, mut conflicts, mut pending) = (0, 0, 0);
+    for (outcome, cleanup) in objects {
+        match outcome {
+            UploadOutcome::Unknown { .. } => unknown += 1,
+            UploadOutcome::Conflict => conflicts += 1,
+            _ => {}
+        }
+        pending += usize::from(cleanup.is_some());
+    }
+    format!(
+        "unsettled upload (unknown={unknown}, conflicts={conflicts}, pending_cleanup={pending})"
+    )
+}
+
 /// Runs the upload and writes its result
 pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
-    let staged = plan(args)?;
+    let remote = args.remote.connect(args.connections).await?;
+    let staged = plan(args, &remote)?;
     let (plan, files) = (&staged.plan, staged.files);
     let total_bytes: u64 = plan.jobs.iter().map(|job| job.source.len()).sum();
     // only metadata digests hash ahead of the upload; report digests hash the part buffers
@@ -308,7 +322,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         Digests::Blake3 => args.hash_ahead.0,
         Digests::None | Digests::Report => 0,
     };
-    let config = UploadConfig {
+    let mut config = UploadConfig {
         budget: UploadBudget::new(args.memory.0, PartSize::new(args.part_size.0)?)?,
         single_put_max: SinglePutMax::new(args.single_put_max.0)?,
         read_mode: match args.read_mode {
@@ -318,7 +332,14 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
         drop_page_cache: !args.keep_page_cache,
         ..UploadConfig::new(StateDir::new(&args.state_dir)?)
     };
+    if let Some(size) = args.gcs_shard_size {
+        config.gcs_shard_size = PartSize::new(size.0)?;
+    }
     let settings = Settings {
+        gcs_shard_size: args
+            .remote
+            .gcs_transport
+            .map(|_| config.gcs_shard_size.get()),
         connections: args.connections,
         part_size: args.part_size.0,
         memory: args.memory.0,
@@ -353,11 +374,7 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
             }
         })
     };
-    let transport = Transport::new(TransportConfig {
-        connections: args.connections.try_into()?,
-        ..TransportConfig::default()
-    })?;
-    let uploader = Uploader::with_transport(transport, config, events);
+    let uploader = Uploader::with_transport(remote.transport, config, events);
     let options = BulkUploadOptions {
         max_open_uploads: args.max_open_uploads.try_into()?,
         small_streams: args.small_streams.try_into()?,
@@ -409,14 +426,20 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     stop.store(true, Ordering::Relaxed);
     // a tick that raced the end of the upload would add an idle sample after it
     let end_ms = (wall_secs * 1000.0) as u64;
-    let timeline: Vec<Sample> = sampler
+    let mut timeline: Vec<Sample> = sampler
         .await?
         .into_iter()
         .filter(|sample| sample.0 <= end_ms)
         .collect();
     let report = outcome?;
     if report.has_unsettled() {
-        bail!("{}: some objects ended in Conflict or Unknown", args.label);
+        let detail = unsettled(
+            report
+                .objects
+                .iter()
+                .map(|o| (&o.outcome, o.cleanup_pending.as_ref())),
+        );
+        bail!("{}: {detail}", args.label);
     }
     let reported_blake3 = match args.digests {
         Digests::Report => Some(reported(&staged, &report)?),
@@ -425,12 +448,62 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     let counters = uploader.counters();
     let active: Vec<usize> = timeline.iter().map(|s| s.1 + s.2).collect();
     let objects = report.objects.len();
+    let mut method_bytes = BTreeMap::new();
+    let gcs = if let Some(mode) = args.remote.gcs_transport {
+        ensure!(
+            objects == plan.jobs.len() && counters.bytes_confirmed == total_bytes,
+            "partial GCS upload"
+        );
+        let mut versions = Versions::new();
+        for ((key, job), o) in staged.keys.iter().zip(&plan.jobs).zip(&report.objects) {
+            let UploadOutcome::GcsUploaded { receipt, .. } = o.outcome else {
+                bail!("unconfirmed GCS object")
+            };
+            ensure!(
+                receipt.size() == job.source.len()
+                    && o.parts_resumed == 0
+                    && o.cleanup_pending.is_none(),
+                "incomplete or resumed GCS transfer"
+            );
+            ensure!(
+                versions
+                    .insert(
+                        key.clone(),
+                        (receipt.generation(), receipt.size(), receipt.crc32c())
+                    )
+                    .is_none(),
+                "duplicate key"
+            );
+            let method = match o.method {
+                UploadMethod::Single => "single",
+                UploadMethod::Resumable { .. } => "resumable",
+                UploadMethod::Sharded { .. } => "sharded",
+                UploadMethod::Multipart { .. } => "multipart",
+                UploadMethod::Composed { .. } => "composed",
+            };
+            *method_bytes.entry(method).or_default() += receipt.size();
+        }
+        timeline.push((end_ms, 0, 0, counters.bytes_confirmed, 0));
+        let generations = fingerprint(&args.remote.bucket, &args.remote.prefix, &versions)?;
+        Some(Evidence::capture(
+            mode,
+            Flow::Upload,
+            uploader.transport().gcs_routes(),
+            generations,
+            total_bytes,
+            counters.bytes_sent,
+        )?)
+    } else {
+        None
+    };
     let result = UploadResult {
+        gcs,
+        method_bytes,
         label: args.label.clone(),
         tool: "blob-beam",
         version: env!("CARGO_PKG_VERSION"),
         settings,
-        prefix: args.s3.prefix.clone(),
+        prefix: args.remote.prefix.clone(),
         files,
         objects,
         total_bytes,
@@ -455,4 +528,29 @@ pub async fn upload(args: &UploadArgs) -> Result<UploadResult> {
     };
     std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_uploads_report_counts_without_private_details() {
+        let unknown = UploadOutcome::Unknown {
+            reason: "private".into(),
+        };
+        let pending = CleanupRef::GcsJournal("private".into());
+        let details = unsettled(
+            [
+                (&unknown, None),
+                (&unknown, Some(&pending)),
+                (&UploadOutcome::Conflict, None),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            details,
+            "unsettled upload (unknown=2, conflicts=1, pending_cleanup=1)"
+        );
+    }
 }

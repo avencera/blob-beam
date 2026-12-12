@@ -214,8 +214,6 @@ struct Inner {
     grpc: std::sync::OnceLock<Arc<crate::gcs::grpc::Pool>>,
     #[cfg(feature = "gcs-grpc")]
     allow_direct: Result<bool, &'static str>,
-    #[cfg(feature = "gcs-grpc")]
-    custom_lookup: bool,
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
     emulator_writer: Option<GcsCredentialKey>,
@@ -293,9 +291,7 @@ impl Transport {
                     && lookup.is_none()
                     && matches!(
                         config.gcs_transport,
-                        GcsTransportMode::Auto
-                            | GcsTransportMode::Grpc
-                            | GcsTransportMode::GrpcDirectPath
+                        GcsTransportMode::Grpc | GcsTransportMode::GrpcDirectPath
                     ) {
                     match std::env::var_os("GOOGLE_CLOUD_DISABLE_DIRECT_PATH") {
                         None => Ok(true),
@@ -306,8 +302,6 @@ impl Transport {
                 } else {
                     Ok(false)
                 },
-                #[cfg(feature = "gcs-grpc")]
-                custom_lookup: lookup.is_some(),
                 gcs: Mutex::default(),
                 emulator,
                 emulator_writer: None,
@@ -382,36 +376,26 @@ impl Transport {
             client,
             auth,
             #[cfg(feature = "gcs-grpc")]
-            grpc: (!self.inner.custom_lookup
-                && self.config().gcs_transport.uses_grpc(provider.as_ref()))
-            .then(|| crate::gcs::grpc::Client {
-                direct,
-                auth: grpc_auth,
-                pool: self
-                    .inner
-                    .grpc
-                    .get_or_init(|| {
-                        Arc::new(crate::gcs::grpc::Pool::with_metrics(
-                            self.client().routes.clone(),
-                            self.config(),
-                            self.inner.emulator,
-                        ))
-                    })
-                    .clone(),
-            }),
+            grpc: self
+                .config()
+                .gcs_transport
+                .grpc()
+                .then(|| crate::gcs::grpc::Client {
+                    direct,
+                    auth: grpc_auth,
+                    pool: self
+                        .inner
+                        .grpc
+                        .get_or_init(|| {
+                            Arc::new(crate::gcs::grpc::Pool::with_metrics(
+                                self.client().routes.clone(),
+                                self.config(),
+                                self.inner.emulator,
+                            ))
+                        })
+                        .clone(),
+                }),
         })
-    }
-
-    pub(crate) async fn uses_gcs_grpc(&self, auth: &Auth) -> Result<bool, AttemptError> {
-        if self.config().gcs_transport.grpc() {
-            return Ok(true);
-        }
-        #[cfg(feature = "gcs-grpc")]
-        if self.config().gcs_transport == GcsTransportMode::Auto {
-            return Ok(self.gcs(auth).await?.grpc.is_some());
-        }
-        let _ = auth;
-        Ok(false)
     }
 
     /// Returns cumulative Cloud Storage data counters for this transport and its clones
@@ -1029,7 +1013,18 @@ mod tests {
                 io.write_all(reply.as_bytes()).await.unwrap();
             });
             let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(probe));
-            let Err(AttemptError::Fatal(error)) = transport.gcs(&auth).await else {
+            assert!(
+                transport
+                    .gcs(&auth)
+                    .await
+                    .is_ok_and(|client| client.grpc.is_none())
+            );
+            let preferred = Transport::new(TransportConfig {
+                gcs_transport: GcsTransportMode::Grpc,
+                ..TransportConfig::default()
+            })
+            .unwrap();
+            let Err(AttemptError::Fatal(error)) = preferred.gcs(&auth).await else {
                 panic!("expected a DirectPath setting error");
             };
             assert_eq!(
@@ -1213,7 +1208,7 @@ mod tests {
 
     #[cfg(feature = "gcs-grpc")]
     #[tokio::test]
-    async fn auto_with_custom_lookup_stays_on_http_for_default_gce() -> Result<()> {
+    async fn auto_stays_on_http_for_default_gce_with_either_lookup() -> Result<()> {
         use crate::dns::{Answer, HostLookup};
         use crate::gcs_auth::{BearerAuth, alts::test_support::attached};
         use futures::future::BoxFuture;
@@ -1244,12 +1239,6 @@ mod tests {
         let auth = Auth::Bearer(BearerAuth::MetadataOrUnsigned(attached(addr)));
         let custom = Transport::with_lookup(TransportConfig::default(), Arc::new(NoopLookup))?;
         assert!(
-            !custom
-                .uses_gcs_grpc(&auth)
-                .await
-                .map_err(|e| e.into_report(1))?
-        );
-        assert!(
             custom
                 .gcs(&auth)
                 .await
@@ -1259,12 +1248,24 @@ mod tests {
         );
 
         let plain = Transport::new(TransportConfig::default())?;
-        assert_eq!(
+        assert!(
             plain
-                .uses_gcs_grpc(&auth)
+                .gcs(&auth)
                 .await
-                .map_err(|e| e.into_report(1))?,
-            cfg!(target_os = "linux")
+                .map_err(|e| e.into_report(1))?
+                .grpc
+                .is_none()
+        );
+        let grpc = Transport::new(TransportConfig {
+            gcs_transport: GcsTransportMode::Grpc,
+            ..TransportConfig::default()
+        })?;
+        assert!(
+            grpc.gcs(&auth)
+                .await
+                .map_err(|e| e.into_report(1))?
+                .grpc
+                .is_some()
         );
 
         server.await?;
