@@ -96,9 +96,8 @@ pub fn source(dir: &Path, name: &str, len: u64, seed: u64) -> (PathBuf, Vec<u8>)
 pub fn job(path: &Path, target: S3ObjectTarget, overwrite: Overwrite) -> UploadJob {
     UploadJob {
         source: UploadSource::open(path).unwrap(),
-        target,
+        target: blob_beam::upload::UploadTarget::s3(target, overwrite),
         metadata: ObjectMetadata::new(),
-        overwrite,
         digest: ContentDigest::None,
     }
 }
@@ -247,7 +246,10 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
         panic!("expected multipart");
     };
     assert_eq!((plan.count(), plan.part_size()), (3, PART));
-    assert_eq!(prepared.checksum(), ChecksumMode::Crc64Nvme);
+    assert_eq!(
+        prepared.checksum(),
+        blob_beam::upload::UploadChecksum::Crc64Nvme
+    );
     // parts read around the page cache, the 123-byte tail as a whole block (on a temporary
     // directory that is not tmpfs)
     assert_eq!(prepared.read_mode(), DIRECT_HERE);
@@ -315,12 +317,18 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     assert!(mock.state.lock().unwrap().max_inflight >= 2);
 
     // HEAD reports the same object, marker included
-    let info = uploader
-        .head(&target(&mock, "dir/a b.bin"))
+    let blob_beam::upload::ObjectInfo::S3(info) = uploader
+        .head(&blob_beam::upload::ObjectTarget::S3(target(
+            &mock,
+            "dir/a b.bin",
+        )))
         .await
         .unwrap()
         .into_found()
-        .unwrap();
+        .unwrap()
+    else {
+        unreachable!()
+    };
     assert_eq!(info.size, bytes.len() as u64);
     assert_eq!(info.etag.as_str(), stored.etag);
     assert_eq!(info.crc64nvme.map(Crc64Nvme::value), Some(whole));
@@ -331,7 +339,9 @@ async fn multipart_object_equals_the_source_with_exact_crc_headers() {
     assert_eq!(head.headers["x-amz-checksum-mode"], "ENABLED");
     assert!(
         uploader
-            .head(&target(&mock, "missing"))
+            .head(&blob_beam::upload::ObjectTarget::S3(target(
+                &mock, "missing"
+            )))
             .await
             .unwrap()
             .into_option()
@@ -350,6 +360,7 @@ async fn single_put_and_multipart_follow_the_thresholds_and_the_budget() {
     let (uploader, _) = uploader_on(transport_config(), config(4 * PART, limit));
     let method = |prepared: &PreparedUpload| match prepared.method() {
         UploadMethod::Single => 1,
+        UploadMethod::Resumable { .. } => panic!("unexpected GCS job"),
         UploadMethod::Multipart { plan } => u32::from(plan.count()),
     };
 
@@ -438,9 +449,11 @@ async fn a_range_source_uploads_only_its_bytes() {
     };
     let job = UploadJob {
         source: UploadSource::open_range(&path, range).unwrap(),
-        target: target(&mock, "range.part-0002"),
+        target: blob_beam::upload::UploadTarget::s3(
+            target(&mock, "range.part-0002"),
+            Overwrite::Always,
+        ),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::Always,
         digest: ContentDigest::None,
     };
     let report = run(&uploader, job).await;

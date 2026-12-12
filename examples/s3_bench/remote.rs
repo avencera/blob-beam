@@ -133,7 +133,14 @@ impl S3Context {
 
     /// `HeadObject` in checksum mode
     pub async fn head(&self, key: &str) -> Result<Option<RemoteObjectInfo>> {
-        self.uploader.head(&self.target(key)?).await?.into_option()
+        self.uploader
+            .head(&blob_beam::upload::ObjectTarget::S3(self.target(key)?))
+            .await?
+            .try_map(|info| match info {
+                blob_beam::upload::ObjectInfo::S3(s) => Ok(s),
+                _ => unreachable!(),
+            })?
+            .into_option()
     }
 
     /// `DeleteObject`, retried on transient failures

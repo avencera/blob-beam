@@ -1,11 +1,11 @@
 # blob-beam
 
-Fast, resumable blob downloads and checksummed S3 uploads, as a Rust library and the
+Fast, resumable blob downloads and checksummed S3 and GCS uploads, as a Rust library and the
 `blob-beam` CLI.
 
 It downloads from AWS S3, S3-compatible stores (Cloudflare R2, Backblaze B2, MinIO, Wasabi,
 Tigris, GCS S3 interop), GCS, CloudFront signed URLs, and plain or presigned HTTPS. It uploads
-files, byte ranges, stdin streams and whole directory trees to S3 and S3-compatible stores.
+files, byte ranges, stdin streams and whole directory trees to S3, S3-compatible stores and Google Cloud Storage.
 
 There is no AWS or Google Cloud SDK: SigV4, CloudFront signing and Google OAuth are pure Rust. It runs on Linux and macOS.
 
@@ -36,6 +36,9 @@ blob-beam get s3://bucket/key out --endpoint-url https://<account>.r2.cloudflare
 # upload only if the key doesn't exist yet (otherwise writes nothing and exits 1)
 blob-beam put ./x.parquet s3://my-bucket/data/x.parquet --if-absent
 
+# replace only the GCS generation you inspected
+blob-beam put ./x.parquet gs://my-bucket/data/x.parquet --if-generation-match 1734567890123456
+
 # upload stdin
 tar -c ./pack | zstd | blob-beam put - s3://my-bucket/runs/r1/pack.tar.zst --size-hint 200GiB
 
@@ -54,30 +57,33 @@ blob-beam uploads abort s3://my-bucket/data/ --older-than 24h
 ```
 
 Credentials come from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or `~/.aws/credentials`
-(`--profile`). Without any, S3 requests go unsigned. `gs://` downloads use Google application
+(`--profile`). Without any, S3 requests go unsigned. `gs://` requests use Google application
 default credentials: `GOOGLE_APPLICATION_CREDENTIALS`, `gcloud auth application-default login`,
 or the GCE/GKE metadata server, with tokens refreshed on demand
 ([details](docs/cli.md#gcs-credentials)). `--json` prints a machine-readable
 report. The [CLI reference](docs/cli.md) has every command and flag.
 
-Use `gs://` with `get`, `sync`, or a mixed `manifest`. Each download checks the stored
+Use `gs://` with `get`, `sync`, a mixed `manifest`, `put`, `put -` and `put-tree`. Each download checks the stored
 object's generation and CRC32C before it publishes the file. Gzip objects stay compressed.
-Uploads and multipart administration require S3-compatible targets.
+GCS uploads require credentials and verify the stored generation, size and CRC32C.
+Use `--if-absent` to prevent replacement or `--skip-existing checksum` to avoid
+sending a matching file. Multipart administration remains S3-only.
 
 ## What it handles
 
-- **Resumes.** Kill a download or a file upload and run it again: finished chunks and parts
+- **Resumes.** Kill a download or an S3 file upload and run it again: finished chunks and parts
   are kept. If the remote object changed in between, the download starts over rather than
   mixing two versions. GCS uses generation numbers. Other downloads need range support and
-  a strong `ETag` or a supplied digest. Stdin uploads never resume.
+  a strong `ETag` or a supplied digest. GCS uploads recover lost replies during a run. Stdin and GCS uploads have no restart journal.
 - **Verifies.** Downloads check SHA-256 or BLAKE3, and the destination appears only once the
   check passes. BLAKE3 is hashed as chunks land, so a fresh download isn't read back. On AWS,
   uploads send CRC-64/NVME for every part and the whole object, and S3 checks it; `--blake3`
   prints each object's BLAKE3 from the upload's own reads.
 - **Shares one connection budget.** Many files download or upload under one limit, largest
   first, with small files kept moving beside large ones.
-- **Doesn't clobber.** `--if-absent` and `--if-match` make uploads conditional, and a lost
-  reply is settled with a `HEAD` instead of a blind retry.
+- **Doesn't clobber.** Use `--if-absent` to create, `--if-match` for an S3 ETag or
+  `--if-generation-match` for a GCS generation. After a lost reply, the uploader checks
+  which write landed.
 - **Keeps secrets out of logs.** Signatures and tokens are redacted from every error, progress
   line, JSON report and state file.
 

@@ -1,0 +1,781 @@
+//! Cloud Storage publication, metadata and generation-specific receipts
+
+mod stream;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use bytes::Bytes;
+use eyre::{Result, bail, ensure, eyre};
+use http::{HeaderMap, HeaderName, StatusCode};
+use serde::{Deserialize, Serialize};
+
+use super::scheduler::{FailureSignal, LargeLane, PlanActivity};
+use super::{
+    Confirmation, ContentHeader, GcsObjectTarget, Generation, GrowingJob, ObjectMetadata,
+    PartReads, PayloadSigning, PlanTerms, PreparedGrowing, PreparedKind, PreparedUpload, Provider,
+    ReadMode, StreamLayout, StreamPartSize, UploadChecksum, UploadJob, UploadMethod, UploadOutcome,
+    UploadReport, UploadTarget, UploadWriter, Uploader, WRITE_MARKER_NAME, WriteMarker, WriterJob,
+};
+use crate::checksum::Crc32c;
+use crate::gcs_auth::{BearerAuth, GcsAuth};
+use crate::retry::{AttemptError, GaveUp, retry};
+use crate::sigv4::{encode_path, encode_query_component};
+use crate::source::{Auth, RemoteObject};
+use crate::state::{AtomicWrite, write_atomic};
+use crate::transport::{
+    ObjectReply, RequestSlot, WriteBody, WriteMethod, WriteRequest, WriteResponse,
+};
+use crate::types::{Blake3Hex, RedactedUrl, parse_decimal};
+
+pub(super) use stream::{file, growing, writer};
+
+const CHUNK: u64 = 8 << 20;
+const SINGLE: u64 = 16 << 20;
+// both conditions were checked at finalization by live_resumable_finalization_barriers
+const GUARDED_RESUMABLE: bool = true;
+
+/// The destination condition on a Cloud Storage publication
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePrecondition {
+    /// Replace any live object
+    Unconditional,
+    /// Create only when no live object exists
+    IfAbsent,
+    /// Replace only the specified live generation
+    IfGenerationMatch(Generation),
+}
+impl WritePrecondition {
+    fn wire(self) -> Option<u64> {
+        match self {
+            Self::Unconditional => None,
+            Self::IfAbsent => Some(0),
+            Self::IfGenerationMatch(g) => Some(g.get()),
+        }
+    }
+}
+
+/// How to publish a Cloud Storage object
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcsWritePolicy {
+    /// Apply the condition when publishing
+    Write(WritePrecondition),
+    /// Compare first, then replace unconditionally on a miss
+    SkipIfChecksumMatches,
+}
+
+/// No protocol can enforce the requested condition at publication
+#[derive(Debug)]
+pub struct ConditionalWriteUnavailable;
+impl fmt::Display for ConditionalWriteUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "conditional GCS writes require a closed file that fits one PUT and the memory budget",
+        )
+    }
+}
+impl std::error::Error for ConditionalWriteUnavailable {}
+
+/// Evidence for a full, immutable object version
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GcsReceipt {
+    generation: Generation,
+    size: u64,
+    crc32c: Crc32c,
+}
+impl GcsReceipt {
+    /// Constructs a receipt for a complete object within the service limit
+    pub fn new(generation: Generation, size: u64, crc32c: Crc32c) -> Result<Self> {
+        check_size(size)?;
+        Ok(Self {
+            generation,
+            size,
+            crc32c,
+        })
+    }
+    /// The stored generation
+    pub fn generation(self) -> Generation {
+        self.generation
+    }
+    /// Size of the stored bytes
+    pub fn size(self) -> u64 {
+        self.size
+    }
+    /// Full CRC32C of the stored bytes
+    pub fn crc32c(self) -> Crc32c {
+        self.crc32c
+    }
+    fn verify(self, size: u64, crc: Crc32c) -> Result<Self> {
+        ensure!(
+            self.size == size && self.crc32c == crc,
+            "GCS stored size or CRC32C mismatch"
+        );
+        Ok(self)
+    }
+}
+
+/// Metadata of one live or selected Cloud Storage generation
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GcsInfo {
+    /// The object version
+    pub generation: Generation,
+    /// Size in bytes
+    pub size: u64,
+    /// Full checksum when supplied by the store
+    pub crc32c: Option<Crc32c>,
+    /// Custom metadata
+    pub metadata: BTreeMap<String, String>,
+    /// Content properties by HTTP header name
+    pub content: BTreeMap<String, String>,
+}
+
+impl GcsInfo {
+    fn receipt(&self) -> Result<GcsReceipt> {
+        GcsReceipt::new(
+            self.generation,
+            self.size,
+            self.crc32c
+                .ok_or_else(|| eyre!("missing full GCS CRC32C"))?,
+        )
+    }
+    fn candidate(&self, len: u64, wanted: &ObjectMetadata) -> Option<GcsReceipt> {
+        if self.size != len
+            || !wanted.is_carried_by(&self.metadata)
+            || !wanted
+                .1
+                .iter()
+                .all(|(k, v)| self.content.get(k.names().0) == Some(v))
+        {
+            return None;
+        }
+        self.receipt().ok()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Resource {
+    bucket: String,
+    name: String,
+    generation: String,
+    size: String,
+    crc32c: Option<Crc32c>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    content_language: Option<String>,
+    content_disposition: Option<String>,
+    cache_control: Option<String>,
+}
+
+fn resource(body: &[u8], target: &GcsObjectTarget, pin: Option<Generation>) -> Result<GcsInfo> {
+    let r: Resource =
+        serde_json::from_slice(body).map_err(|_| eyre!("invalid GCS object metadata"))?;
+    let id = target.identity();
+    let generation = r.generation.parse()?;
+    ensure!(
+        r.bucket == id.bucket.as_str()
+            && r.name == id.object.as_str()
+            && pin.is_none_or(|g| g == generation),
+        "GCS reply identifies a different object or generation"
+    );
+    let size = parse_decimal(&r.size).ok_or_else(|| eyre!("invalid GCS size"))?;
+    check_size(size)?;
+    let content = [
+        (ContentHeader::Type, r.content_type),
+        (ContentHeader::Encoding, r.content_encoding),
+        (ContentHeader::Language, r.content_language),
+        (ContentHeader::Disposition, r.content_disposition),
+        (ContentHeader::CacheControl, r.cache_control),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| Some((k.names().0.into(), v?)))
+    .collect();
+    Ok(GcsInfo {
+        generation,
+        size,
+        crc32c: r.crc32c,
+        metadata: r.metadata,
+        content,
+    })
+}
+
+fn check_size(len: u64) -> Result<()> {
+    ensure!(
+        len <= Provider::Gcs.max_object(),
+        "GCS objects cannot exceed 5 TiB"
+    );
+    Ok(())
+}
+
+pub(super) fn object_url(target: &GcsObjectTarget) -> Result<RedactedUrl> {
+    let id = target.identity();
+    RedactedUrl::parse(&format!(
+        "https://storage.googleapis.com/{}/{}",
+        id.bucket,
+        encode_path(id.object.as_str())
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Plan {
+    target: GcsObjectTarget,
+    policy: GcsWritePolicy,
+    single: u64,
+}
+impl Plan {
+    fn new(uploader: &Uploader, target: &UploadTarget) -> Result<Self> {
+        let UploadTarget::Gcs(target, policy) = target else {
+            unreachable!("GCS planner")
+        };
+        ensure!(
+            matches!(target.auth(), GcsAuth::Bearer(BearerAuth::Provider(_))),
+            "GCS writes require a credential provider"
+        );
+        let cfg = uploader.config();
+        ensure!(
+            cfg.checksum.is_none() && cfg.payload == PayloadSigning::Unsigned,
+            "GCS uses CRC32C and does not accept S3 checksum or signing options"
+        );
+        let single = cfg
+            .single_put_max
+            .get()
+            .min(SINGLE)
+            .min(cfg.budget.memory());
+        Ok(Self {
+            target: target.clone(),
+            policy: *policy,
+            single,
+        })
+    }
+    fn condition(&self) -> WritePrecondition {
+        match self.policy {
+            GcsWritePolicy::Write(c) => c,
+            GcsWritePolicy::SkipIfChecksumMatches => WritePrecondition::Unconditional,
+        }
+    }
+    fn allow_resumable(&self, uploader: &Uploader) -> Result<()> {
+        if !GUARDED_RESUMABLE && self.condition() != WritePrecondition::Unconditional {
+            return Err(ConditionalWriteUnavailable.into());
+        }
+        ensure!(
+            uploader.pool_fits(CHUNK),
+            "GCS resumable uploads need 8 MiB of memory"
+        );
+        Ok(())
+    }
+    fn stream(&self, uploader: &Uploader, sizing: StreamPartSize) -> Result<StreamLayout> {
+        ensure!(
+            self.policy != GcsWritePolicy::SkipIfChecksumMatches,
+            "checksum skip requires a closed file"
+        );
+        match sizing {
+            StreamPartSize::SizeHint(n) => check_size(n)?,
+            StreamPartSize::Exact(s) => ensure!(s.get() == CHUNK, "GCS resumable chunks are 8 MiB"),
+            StreamPartSize::Default => {}
+        }
+        self.allow_resumable(uploader)?;
+        Ok(StreamLayout::gcs(
+            if !matches!(sizing, StreamPartSize::Exact(_))
+                && self.single > CHUNK
+                && uploader.pool_fits(SINGLE)
+            {
+                SINGLE
+            } else {
+                CHUNK
+            },
+        ))
+    }
+}
+
+pub(super) fn prepare(
+    uploader: &Uploader,
+    job: UploadJob,
+    terms: PlanTerms,
+) -> Result<PreparedUpload> {
+    let plan = Plan::new(uploader, &job.target)?;
+    let len = job.source.len();
+    check_size(len)?;
+    let (method, reads) = if len <= plan.single && uploader.pool_fits(len) {
+        (UploadMethod::Single, PartReads::Buffered)
+    } else {
+        plan.allow_resumable(uploader)?;
+        let reads = if terms.hashed_ahead || job.digest.metadata_key().is_some() {
+            PartReads::Buffered
+        } else {
+            job.source.part_reads(uploader.config().read_mode, CHUNK)
+        };
+        (UploadMethod::Resumable { chunk_size: CHUNK }, reads)
+    };
+    Ok(PreparedUpload {
+        job,
+        kind: PreparedKind::Gcs(plan),
+        method,
+        reads,
+        workers: 1,
+    })
+}
+
+pub(super) fn prepare_growing(uploader: &Uploader, job: GrowingJob) -> Result<PreparedGrowing> {
+    let plan = Plan::new(uploader, &job.target)?;
+    let layout = plan.stream(uploader, StreamPartSize::SizeHint(job.expected_len))?;
+    Ok(PreparedGrowing {
+        job,
+        kind: PreparedKind::Gcs(plan),
+        layout,
+        workers: 1,
+    })
+}
+
+struct Endpoint {
+    origin: String,
+    auth: Auth,
+}
+impl Endpoint {
+    async fn new(uploader: &Uploader, target: &GcsObjectTarget) -> Result<Self> {
+        let client = uploader
+            .transport()
+            .gcs(&Auth::from(target.auth()))
+            .await
+            .map_err(|e| e.into_report(1))?;
+        let origin = client
+            .json("")?
+            .url()
+            .expose()
+            .origin()
+            .ascii_serialization();
+        Ok(Self {
+            origin,
+            auth: client.auth,
+        })
+    }
+    fn object(&self, target: &GcsObjectTarget) -> Result<RedactedUrl> {
+        RedactedUrl::parse(&format!(
+            "{}{}",
+            self.origin,
+            object_url(target)?.expose().path()
+        ))
+    }
+}
+
+pub(super) async fn head(
+    uploader: &Uploader,
+    target: &GcsObjectTarget,
+    pin: Option<Generation>,
+) -> Result<ObjectReply<GcsInfo>> {
+    let endpoint = Endpoint::new(uploader, target).await?;
+    let id = target.identity();
+    let pin_query = pin.map_or(String::new(), |g| format!("?generation={g}"));
+    let url = RedactedUrl::parse(&format!(
+        "{}/storage/v1/b/{}/o/{}{pin_query}",
+        endpoint.origin,
+        id.bucket,
+        encode_query_component(id.object.as_str())
+    ))?;
+    let remote = RemoteObject::new(url, endpoint.auth);
+    let headers = HeaderMap::new();
+    retry(
+        &uploader.config().retry,
+        |_| {},
+        |_| uploader.transport().get_bytes(&remote, &headers, 1 << 20),
+    )
+    .await
+    .map_err(GaveUp::into_report)?
+    .try_map(|bytes| resource(&bytes, target, pin))
+}
+
+pub(super) async fn delete(
+    uploader: &Uploader,
+    target: &GcsObjectTarget,
+    generation: Generation,
+) -> Result<()> {
+    let endpoint = Endpoint::new(uploader, target).await?;
+    ensure!(
+        matches!(endpoint.auth, Auth::Bearer(_)),
+        "GCS deletes require credentials"
+    );
+    let url = RedactedUrl::parse(&format!(
+        "{}?generation={generation}",
+        endpoint.object(target)?.expose()
+    ))?;
+    retry(
+        &uploader.config().retry,
+        |_| {},
+        |_| async {
+            let request = WriteRequest::new(
+                WriteMethod::Delete,
+                &url,
+                &endpoint.auth,
+                WriteBody::empty(),
+            );
+            let reply = uploader.transport().send_write(request).await?;
+            match reply.status {
+                StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+                _ if reply.has_transient_token_error() => Err(reply.into_error("GCS DELETE")),
+                status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+                    Err(AttemptError::transient(format!(
+                        "GCS DELETE returned {status}"
+                    )))
+                }
+                status => Err(AttemptError::fatal(eyre!("GCS DELETE returned {status}"))),
+            }
+        },
+    )
+    .await
+    .map_err(GaveUp::into_report)
+}
+
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Writer,
+    File(&'a super::file::ActiveFile),
+    Growing(&'a super::growing::GrowingOrigin),
+}
+impl Origin<'_> {
+    fn before_publish(self) -> Result<()> {
+        match self {
+            Self::Writer => Ok(()),
+            Self::Growing(source) => source.check_unchanged(),
+            Self::File(file) => file.source().check_unchanged(),
+        }
+    }
+}
+
+struct Publication {
+    uploader: Uploader,
+    plan: Plan,
+    endpoint: Endpoint,
+    marker: WriteMarker,
+    metadata: ObjectMetadata,
+    lane: Option<Arc<LargeLane>>,
+    activity: Option<Arc<PlanActivity>>,
+    stop: Option<Arc<FailureSignal>>,
+    sent: Arc<AtomicU64>,
+    confirmed: u64,
+    retries: u32,
+    started: Instant,
+}
+
+impl Publication {
+    async fn new(
+        uploader: Uploader,
+        plan: Plan,
+        metadata: ObjectMetadata,
+        lane: Option<Arc<LargeLane>>,
+        activity: Option<Arc<PlanActivity>>,
+        stop: Option<Arc<FailureSignal>>,
+    ) -> Result<Self> {
+        let endpoint = Endpoint::new(&uploader, &plan.target).await?;
+        Ok(Self {
+            uploader,
+            plan,
+            endpoint,
+            metadata,
+            lane,
+            activity,
+            stop,
+            marker: WriteMarker::new(),
+            sent: Arc::default(),
+            confirmed: 0,
+            retries: 0,
+            started: Instant::now(),
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.is_stopped())
+    }
+
+    fn confirm_up_to(&mut self, offset: u64) {
+        let delta = offset.saturating_sub(self.confirmed);
+        if delta > 0 {
+            self.confirmed = offset;
+            self.uploader
+                .inner
+                .bytes_confirmed
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    fn stop_plan(&self) {
+        if let Some(stop) = &self.stop {
+            stop.stop_only();
+        }
+    }
+
+    async fn send_request(
+        &self,
+        mut req: WriteRequest<'_>,
+        interruptible: bool,
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
+        let inner = &self.uploader.inner;
+        let data = req.method.as_method() == http::Method::PUT && !req.body.is_empty();
+        if data {
+            let sent = self.sent.clone();
+            let uploader = self.uploader.clone();
+            req.progress = Some(Arc::new(move |n| {
+                sent.fetch_add(n, Ordering::Relaxed);
+                uploader.inner.bytes_sent.fetch_add(n, Ordering::Relaxed);
+            }));
+        }
+        let chunk = req.headers.contains_key("content-range");
+        let active = if chunk {
+            &inner.active_parts
+        } else {
+            &inner.active_puts
+        };
+        let plan_active = self
+            .activity
+            .as_ref()
+            .map(|a| if chunk { a.parts_pair() } else { a.puts_pair() });
+        let lane = self.lane.as_ref().and_then(|l| l.requests.as_ref());
+        let stop = interruptible
+            .then(|| self.stop.as_deref().map(FailureSignal::stop_pair))
+            .flatten();
+        inner
+            .transport
+            .send_write_tracked(req, lane, Some(active), plan_active, stop)
+            .await
+    }
+
+    async fn send(
+        &self,
+        req: WriteRequest<'_>,
+    ) -> Result<Option<(WriteResponse, RequestSlot)>, AttemptError> {
+        self.send_request(req, true).await
+    }
+
+    async fn send_unstoppable(&self, req: WriteRequest<'_>) -> Result<WriteResponse, AttemptError> {
+        let (response, _) = self
+            .send_request(req, false)
+            .await?
+            .expect("no stop signal");
+        Ok(response)
+    }
+
+    async fn settle(&self, size: u64, crc: Crc32c) -> Result<UploadOutcome> {
+        if let Ok(ObjectReply::Found(info)) = head(&self.uploader, &self.plan.target, None).await
+            && info.metadata.get(WRITE_MARKER_NAME).map(String::as_str)
+                == Some(self.marker.as_str())
+            && let Ok(receipt) = info.receipt()
+        {
+            return Ok(UploadOutcome::GcsUploaded {
+                receipt: receipt.verify(size, crc)?,
+                confirmed_by: Confirmation::Head,
+            });
+        }
+        Ok(UploadOutcome::Unknown {
+            reason: "could not verify this write's generation, marker, size and CRC32C".into(),
+        })
+    }
+
+    async fn put(&mut self, body: Bytes, crc: Crc32c) -> Result<Option<UploadOutcome>> {
+        let url = self.endpoint.object(&self.plan.target)?;
+        let size = body.len() as u64;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-goog-hash", format!("crc32c={crc}").parse()?);
+        headers.insert("x-goog-meta-blob-beam-write", self.marker.as_str().parse()?);
+        if let Some(n) = self.plan.condition().wire() {
+            headers.insert("x-goog-if-generation-match", n.into());
+        }
+        for (key, value) in self.metadata.iter() {
+            headers.insert(
+                HeaderName::from_bytes(format!("x-goog-meta-{key}").as_bytes())?,
+                value.parse()?,
+            );
+        }
+        for (key, value) in &self.metadata.1 {
+            headers.insert(key.names().0, value.parse()?);
+        }
+        let response = loop {
+            let mut req = WriteRequest::new(
+                WriteMethod::Put,
+                &url,
+                &self.endpoint.auth,
+                WriteBody::unsigned(body.clone()),
+            );
+            req.headers = headers.clone();
+            match self.send(req).await {
+                Ok(None) => return Ok(None),
+                Ok(Some((r, permit)))
+                    if r.status == StatusCode::TOO_MANY_REQUESTS
+                        || r.status == StatusCode::CONFLICT
+                            && r.body.windows(16).any(|w| w == b"OperationAborted")
+                        || r.has_transient_token_error() =>
+                {
+                    drop(permit);
+                    if !self.backoff().await? {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some((r, _permit)))
+                    if r.status == StatusCode::PRECONDITION_FAILED
+                        && self.plan.condition().wire().is_some() =>
+                {
+                    return Ok(Some(UploadOutcome::Conflict));
+                }
+                Err(AttemptError::Transient { .. }) => {
+                    return self.settle(size, crc).await.map(Some);
+                }
+                Err(AttemptError::Fatal(e)) => return Err(e),
+                Ok(Some((r, permit)))
+                    if r.status.is_server_error() || r.status == StatusCode::REQUEST_TIMEOUT =>
+                {
+                    drop(permit);
+                    return self.settle(size, crc).await.map(Some);
+                }
+                Ok(Some((r, permit))) if r.status.is_success() => {
+                    drop(permit);
+                    break r;
+                }
+                Ok(Some((r, _permit))) => {
+                    self.stop_plan();
+                    bail!("GCS PUT returned {}", r.status);
+                }
+            }
+        };
+        let hash = Crc32c::from_headers(&response.headers)?;
+        ensure!(
+            hash.is_none_or(|value| value == crc),
+            "GCS PUT CRC32C mismatch"
+        );
+        let Some(generation) = response
+            .header("x-goog-generation")
+            .map(str::parse)
+            .transpose()?
+        else {
+            return self.settle(size, crc).await.map(Some);
+        };
+        let receipt = match (response.header("x-goog-stored-content-length"), hash) {
+            (Some(len), Some(hash)) => GcsReceipt::new(
+                generation,
+                parse_decimal(len).ok_or_else(|| eyre!("invalid GCS stored length"))?,
+                hash,
+            )?,
+            _ => match head(&self.uploader, &self.plan.target, Some(generation)).await {
+                Ok(ObjectReply::Found(info)) => info.receipt()?,
+                _ => return self.settle(size, crc).await.map(Some),
+            },
+        };
+        Ok(Some(UploadOutcome::GcsUploaded {
+            receipt: receipt.verify(size, crc)?,
+            confirmed_by: Confirmation::Reply,
+        }))
+    }
+
+    async fn backoff(&mut self) -> Result<bool> {
+        let retry = &self.uploader.config().retry;
+        if self.retries >= retry.max_retries {
+            self.stop_plan();
+            bail!("GCS upload retry limit reached");
+        }
+        self.retries += 1;
+        let delay = retry.delay(self.retries, None);
+        if let Some(stop) = &self.stop {
+            tokio::select! {
+                biased;
+                () = stop.wait_stopped() => return Ok(false),
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(true)
+    }
+
+    fn report(
+        &mut self,
+        outcome: UploadOutcome,
+        method: UploadMethod,
+        size: u64,
+        blake3: Option<Blake3Hex>,
+        origin: Origin<'_>,
+    ) -> Result<UploadReport> {
+        let (source, offset, read_mode) = match origin {
+            Origin::Writer => (None, 0, None),
+            Origin::File(file) => (
+                Some(file.source().path().to_owned()),
+                file.source().offset(),
+                Some(file.mode()),
+            ),
+            Origin::Growing(source) => {
+                (Some(source.path().to_owned()), 0, Some(ReadMode::Buffered))
+            }
+        };
+        let target = object_url(&self.plan.target)?;
+        if matches!(outcome, UploadOutcome::GcsUploaded { .. }) {
+            self.confirm_up_to(size);
+        }
+        let confirmed_bytes = self.confirmed;
+        let blake3 = blake3.filter(|_| outcome.holds_source());
+        let mut cleanup_pending = None;
+        if let Some(directory) = &self.uploader.config().gcs_sidecars
+            && let UploadOutcome::GcsUploaded { receipt, .. }
+            | UploadOutcome::GcsSkipped { receipt } = &outcome
+        {
+            let key = blake3::hash(target.expose().as_str().as_bytes());
+            let name = format!("{key}-{}.json", receipt.generation);
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"object":target,"receipt":receipt,"blake3":blake3}),
+            )?;
+            if let Err(error) = std::fs::create_dir_all(directory)
+                .and_then(|()| write_atomic(&directory.join(&name), &bytes, AtomicWrite::Replace))
+            {
+                self.uploader.emit(super::UploadEvent::Notice {
+                    target: target.clone(),
+                    message: format!("could not save {name}: {error}"),
+                });
+                cleanup_pending = Some(super::CleanupRef::Sidecar(name));
+            }
+        }
+        Ok(UploadReport {
+            target,
+            source,
+            offset,
+            size,
+            outcome,
+            method,
+            read_mode,
+            checksum: UploadChecksum::Crc32c,
+            cleanup_pending,
+            sent_bytes: self.sent.load(Ordering::Relaxed),
+            confirmed_bytes,
+            elapsed_secs: self.started.elapsed().as_secs_f64(),
+            retries: self.retries.into(),
+            restarts: 0,
+            resent_parts: 0,
+            parts_resumed: 0,
+            blake3,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gcs::GcsBucketTarget;
+    #[test]
+    fn conditions_and_receipts_cannot_use_a_zero_generation() {
+        let g = Generation::try_from(17).unwrap();
+        assert_eq!(WritePrecondition::Unconditional.wire(), None);
+        assert_eq!(WritePrecondition::IfAbsent.wire(), Some(0));
+        assert_eq!(WritePrecondition::IfGenerationMatch(g).wire(), Some(17));
+        assert!(Generation::try_from(0).is_err());
+        assert!(Generation::try_from(i64::MAX as u64 + 1).is_err());
+        let receipt = GcsReceipt::new(g, 9, Crc32c::of(b"123456789")).unwrap();
+        assert_eq!(
+            serde_json::to_value(receipt).unwrap(),
+            serde_json::json!({"generation":17,"size":9,"crc32c":"4waSgw=="})
+        );
+        assert!(GcsReceipt::new(g, (5 << 40) + 1, Crc32c::of(b"")).is_err());
+        let t = GcsBucketTarget::new("bucket".parse().unwrap(), GcsAuth::Unsigned)
+            .object("key".parse().unwrap());
+        let target = UploadTarget::gcs(t, GcsWritePolicy::SkipIfChecksumMatches);
+        assert_eq!(target.comparison(), UploadChecksum::Crc32c);
+        assert_eq!(target.to_string(), "gs://bucket/key");
+    }
+}

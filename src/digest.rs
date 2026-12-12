@@ -101,7 +101,7 @@ fn blake3_file_read(path: &Path) -> Result<Blake3Hex> {
     let (file, len) = open_regular(path)?;
     let whole = HashRange {
         range: LocalRange { offset: 0, len },
-        crc: false,
+        crc: crate::upload::UploadChecksum::None,
     };
     let digests = ChunkedHash::FILE
         .hash_ranges(

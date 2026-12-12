@@ -212,6 +212,7 @@ impl Default for TransportConfig {
 struct Inner {
     gcs: Mutex<HashMap<GcsCredentialKey, Arc<GcsClient>>>,
     emulator: Option<SocketAddr>,
+    emulator_writer: Option<GcsCredentialKey>,
     client: HttpClient,
     budget: Arc<Semaphore>,
     config: TransportConfig,
@@ -252,6 +253,19 @@ impl Transport {
         Self::build(config, None, Some(address))
     }
 
+    /// Enables authenticated writes to a loopback emulator with this test provider only
+    pub fn with_gcs_write_emulator(
+        config: TransportConfig,
+        address: SocketAddr,
+        provider: &crate::gcs_auth::GcsTokenProvider,
+    ) -> Result<Self> {
+        let mut transport = Self::with_gcs_emulator(config, address)?;
+        Arc::get_mut(&mut transport.inner)
+            .expect("new transport")
+            .emulator_writer = Some(GcsCredentialKey::of(Some(provider)));
+        Ok(transport)
+    }
+
     fn build(
         config: TransportConfig,
         lookup: Option<Arc<dyn HostLookup>>,
@@ -262,6 +276,7 @@ impl Transport {
             inner: Arc::new(Inner {
                 gcs: Mutex::default(),
                 emulator,
+                emulator_writer: None,
                 client: HttpClient::new(&config, lookup)?,
                 budget: Arc::new(Semaphore::new(config.connections.get())),
                 config,
@@ -273,6 +288,11 @@ impl Transport {
         let provider = match auth {
             Auth::None => None,
             Auth::Bearer(source) if self.inner.emulator.is_none() => source.provider().await?,
+            Auth::Bearer(crate::gcs_auth::BearerAuth::Provider(p))
+                if self.inner.emulator_writer == Some(GcsCredentialKey::of(Some(p))) =>
+            {
+                Some(p.clone())
+            }
             _ => {
                 return Err(AttemptError::fatal(eyre!(
                     "invalid credentials for Cloud Storage endpoint"
@@ -786,7 +806,6 @@ impl fmt::Debug for WriteRequest<'_> {
 }
 
 /// A write's response, read whole: any status but a redirect
-#[derive(Debug)]
 pub struct WriteResponse {
     /// The status
     pub status: StatusCode,
@@ -801,6 +820,14 @@ pub struct WriteResponse {
     pub token_error: Option<TokenError>,
 }
 
+impl fmt::Debug for WriteResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
 impl WriteResponse {
     /// A response header as text, if present and visible ASCII
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -812,15 +839,23 @@ impl WriteResponse {
         S3Error::parse(&self.body)
     }
 
+    /// Whether this `401` response carries a transient bearer-token replacement error
+    pub(crate) fn has_transient_token_error(&self) -> bool {
+        self.status == StatusCode::UNAUTHORIZED
+            && self
+                .token_error
+                .as_ref()
+                .is_some_and(TokenError::is_transient)
+    }
+
     /// Classifies an unexpected status like the read path does: `408`, `429` and `5xx` are
     /// transient (honoring `Retry-After`), as is a `401` with a transient token replacement
     /// error. Other statuses are fatal. The status message carries only the
     /// S3 error code and safe request ID, since an error `Message` can quote the request's
     /// query (an upload ID) that the redacted URL hides
     pub fn into_error(self, context: &str) -> AttemptError {
-        if self.status == StatusCode::UNAUTHORIZED
+        if self.has_transient_token_error()
             && let Some(error) = &self.token_error
-            && error.is_transient()
         {
             return AttemptError::transient(error.to_string());
         }

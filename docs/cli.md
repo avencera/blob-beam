@@ -35,12 +35,12 @@ part of the name. Slashes, including repeated slashes, are significant. The outp
 directory rules for `sync` still apply. A signed HTTPS URL uses ordinary HTTP rules.
 
 `--gcs-transport auto` and `--gcs-transport http` use HTTP. This build rejects
-`--gcs-transport grpc` before it opens a connection. GCS supports downloads only.
+`--gcs-transport grpc` before it opens a connection. GCS also supports authenticated writes.
 Every GCS download checks CRC32C, including composite objects without an MD5 hash.
 
 ### GCS credentials
 
-A `gs://` download looks for credentials in this order, the way Google's client libraries do:
+A `gs://` transfer looks for credentials in this order, the way Google's client libraries do:
 
 | Source | Tokens |
 |---|---|
@@ -55,7 +55,7 @@ A file that `GOOGLE_APPLICATION_CREDENTIALS` names but that is missing, unreadab
 the two supported types is an error, and so is a gcloud file that exists but cannot be read
 or parsed. Neither falls back to unsigned requests.
 
-Credentials are looked for only when a source is `gs://`, so S3 and HTTPS downloads never read
+Credentials are looked for only for `gs://` transfers, so S3 and HTTPS downloads never read
 Google files. The first `gs://` request that needs a token checks the metadata server.
 If nothing answers the first check within 2 s, or the VM has no service account, requests go unsigned.
 This also applies if the service account disappears and the cached token expires.
@@ -92,6 +92,38 @@ All transfer commands also accept `--dns-pool` (`--dns-refresh`, `--dns-pool-siz
 ([details](downloads.md#many-front-ends-the-dns-pool)).
 
 ## Uploads: `put`
+
+### Google Cloud Storage
+
+```sh
+blob-beam put log.gz gs://my-bucket/log.gz --if-absent --content-encoding gzip --json
+blob-beam put log.gz gs://my-bucket/log.gz --if-generation-match 1734567890123456
+tar -c ./pack | blob-beam put - gs://my-bucket/pack.tar --blake3
+blob-beam put-tree ./pack gs://my-bucket/run/ --skip-existing checksum --blake3-meta
+```
+
+GCS requires a Google credential provider. Use one condition per destination.
+`--if-absent` creates an object only if there is no live generation.
+`--if-generation-match N` replaces one object only at generation N, a decimal
+integer from 1 through 9223372036854775807. It cannot apply to a tree.
+The CLI rejects a condition with either skip mode. It also rejects
+`--if-match`, S3 endpoint and signing options, `--provider`, `--checksum` and
+`--no-sign-request` for GCS writes. AWS environment defaults have no effect.
+
+Use `--meta name=value` for custom metadata and `--content-type` or
+`--content-encoding` for stored content properties. `--blake3` reports the digest.
+`--blake3-meta[=KEY]` needs a closed file. `--gcs-sidecars DIR` saves an atomic
+JSON receipt with BLAKE3 for each confirmed or matching object generation.
+The name contains a hash of the object URL and the generation. A local write
+failure sets `cleanup_pending` and exits with status 1. The report still
+identifies the confirmed object.
+
+GCS reports `gcs_uploaded` or `gcs_skipped` with a receipt containing
+`generation`, `size` and `crc32c`. A failed condition gives `conflict`.
+An unconfirmed write gives `unknown`. Both exit with status 1.
+See [GCS uploads](uploads.md#google-cloud-storage) for limits and recovery.
+
+### S3 options
 
 ```sh
 # AWS: CRC-64/NVME end to end by default
@@ -143,7 +175,7 @@ zstd -c big.log | blob-beam put - s3://my-bucket/logs/big.log.zst --part-size 12
 ```
 
 `put -` reads stdin until it closes and uploads it as one object (see
-[Streams and growing files](uploads.md#streams-and-growing-files)). Without `--size-hint` the stream may
+[Streams and growing files](uploads.md#streams-and-growing-files)). GCS uses the same conditions as a file and fixed 8 MiB resumable chunks. On S3, without `--size-hint` the stream may
 reach 10,000 parts of `--part-size` (625 GiB at 64 MiB; `--blake3` first rounds the part
 size up to a power of two). A stream that ends within one part is
 one `PutObject`. `--if-absent`, `--if-match`, `--meta`, `--blake3`, `--json`, `-q` and the
@@ -181,6 +213,9 @@ blob-beam put-tree ./pack s3://my-bucket/runs/r1/ --if-absent
 `put-tree` walks `DIR` recursively, refusing symlinks under `DIR` (the root `DIR` itself may
 be a symlink), non-regular files and non-UTF-8 filenames before sending anything. Files are
 opened lazily as they run so trees of thousands of files stay well under `RLIMIT_NOFILE`.
+For GCS, `size` uses a JSON listing. `checksum` checks size, requested metadata and full
+CRC32C. A miss permits replacement. Use `--if-absent` to protect existing objects.
+The following table describes S3.
 
 | Flag | Default | Meaning |
 |---|---|---|

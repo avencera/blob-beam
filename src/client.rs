@@ -433,7 +433,12 @@ impl HttpClient {
         if status.is_server_error() {
             self.penalize(url, response.remote_addr());
         }
-        if status.is_redirection() {
+        // a resumable PUT reports its committed offset with 308, never a redirect to follow
+        let incomplete = status == StatusCode::PERMANENT_REDIRECT
+            && *method == Method::PUT
+            && matches!(auth, AttemptAuth::Bearer { .. })
+            && parts.headers.contains_key("content-range");
+        if status.is_redirection() && !incomplete {
             return Err(AttemptError::fatal(eyre!(
                 "{method} {url} returned {status}; writes never follow redirects"
             )));

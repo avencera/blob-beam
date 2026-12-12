@@ -102,25 +102,37 @@ async fn fetch_bytes_and_head_tell_404_from_403() {
 
     let (uploader, _events) =
         uploader_on(transport_config(), crate::upload::config(4 * PART, PART));
-    let ObjectReply::Found(info) = uploader.head(&target(&mock, "here")).await.unwrap() else {
+    let ObjectReply::Found(blob_beam::upload::ObjectInfo::S3(info)) = uploader
+        .head(&blob_beam::upload::ObjectTarget::S3(target(&mock, "here")))
+        .await
+        .unwrap()
+    else {
         panic!("expected the object");
     };
     assert_eq!(info.size, 7);
-    let ObjectReply::Missing(error) = uploader.head(&target(&mock, "gone")).await.unwrap() else {
+    let ObjectReply::Missing(error) = uploader
+        .head(&blob_beam::upload::ObjectTarget::S3(target(&mock, "gone")))
+        .await
+        .unwrap()
+    else {
         panic!("expected 404");
     };
     assert_eq!(error.status(), StatusCode::NOT_FOUND);
 
     // what a prefix-scoped grant gets for a missing key
     mock.fault_at(Op::HeadObject, "/bucket/gone", bare(403), 1);
-    let ObjectReply::Forbidden(error) = uploader.head(&target(&mock, "gone")).await.unwrap() else {
+    let ObjectReply::Forbidden(error) = uploader
+        .head(&blob_beam::upload::ObjectTarget::S3(target(&mock, "gone")))
+        .await
+        .unwrap()
+    else {
         panic!("expected 403");
     };
     assert_eq!(error.status(), StatusCode::FORBIDDEN);
     assert!(error.to_string().starts_with("HEAD: "), "{error}");
     mock.fault_at(Op::HeadObject, "/bucket/gone", bare(403), 1);
     let error = uploader
-        .head(&target(&mock, "gone"))
+        .head(&blob_beam::upload::ObjectTarget::S3(target(&mock, "gone")))
         .await
         .unwrap()
         .into_option()
@@ -128,7 +140,10 @@ async fn fetch_bytes_and_head_tell_404_from_403() {
     assert_eq!(status_of(&error), Some(StatusCode::FORBIDDEN));
 
     mock.fault_at(Op::HeadObject, "/bucket/here", bare(400), 1);
-    let error = uploader.head(&target(&mock, "here")).await.unwrap_err();
+    let error = uploader
+        .head(&blob_beam::upload::ObjectTarget::S3(target(&mock, "here")))
+        .await
+        .unwrap_err();
     assert_eq!(status_of(&error), Some(StatusCode::BAD_REQUEST));
 }
 

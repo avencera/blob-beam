@@ -151,7 +151,7 @@ Uploads go through an `Uploader`, which checks a job before anything is sent:
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::upload::{
     ContentDigest, ObjectMetadata, Overwrite, S3ObjectTarget, StateDir, UploadConfig, UploadJob,
-    UploadOutcome, UploadSource, Uploader,
+    UploadOutcome, UploadSource, UploadTarget, Uploader,
 };
 
 // multipart upload journals go here ($XDG_STATE_HOME/blob-beam/uploads, else
@@ -160,14 +160,13 @@ let config = UploadConfig::new(StateDir::user_default()?);
 let uploader = Uploader::with_transport(transport, config, blob_beam::upload::silent());
 let prepared = uploader.prepare(UploadJob {
     source: UploadSource::open("/data/x.bin")?,
-    target: S3ObjectTarget::new(
+    target: UploadTarget::s3(S3ObjectTarget::new(
         S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
         "my-bucket".parse()?,
         "data/x.bin".parse()?,
         S3Auth::Unsigned,
-    ),
+    ), Overwrite::IfAbsent),
     metadata: ObjectMetadata::new(),
-    overwrite: Overwrite::IfAbsent,
     digest: ContentDigest::Report,
 })?;
 let report = uploader.upload(&prepared).await?;
@@ -176,6 +175,8 @@ match report.outcome {
         println!("{etag} {crc64nvme:?} BLAKE3 {:?}, {} parts resumed", report.blake3, report.parts_resumed)
     }
     UploadOutcome::Skipped { etag, .. } => println!("{etag} already held these bytes"),
+    UploadOutcome::GcsUploaded { receipt, .. } | UploadOutcome::GcsSkipped { receipt } =>
+        println!("generation {}", receipt.generation()),
     UploadOutcome::Conflict => println!("the key already exists; nothing was written"),
     UploadOutcome::Unknown { reason } => println!("a reply was lost and HEAD could not settle it: {reason}"),
 }
@@ -186,10 +187,44 @@ in which case nothing is sent and the outcome is `UploadOutcome::Skipped` (see
 [Skipping objects already stored](uploads.md#skipping-objects-already-stored)). `Overwrite::Always`, the
 usual choice, sends no `HeadObject` before the upload (only resume recovery may send one).
 
+### Migrating upload jobs
+
+For `UploadJob`, `WriterJob` and `GrowingJob`, replace the old `target` and
+`overwrite` fields with one `UploadTarget::s3(target, overwrite)` or
+`UploadTarget::gcs(target, policy)`. The prepared and reported checksum is
+`UploadChecksum`. S3 keeps the JSON spellings `crc64nvme` and `none`.
+GCS uses `crc32c`. Handle `UploadMethod::Resumable` and both GCS outcomes
+in exhaustive matches. `holds_source()` covers both providers.
+
+```rust
+use blob_beam::gcs::GcsBucketTarget;
+use blob_beam::gcs_auth::{BearerAuth, GcsAuth};
+use blob_beam::upload::{GcsWritePolicy, UploadTarget, WritePrecondition};
+
+let auth = GcsAuth::discover(&|name: &str| std::env::var(name).ok())?.auth;
+let GcsAuth::Bearer(source) = auth else { eyre::bail!("credentials required") };
+let provider = source.provider().await?.ok_or_else(|| eyre::eyre!("credentials required"))?;
+let bucket = GcsBucketTarget::new("my-bucket".parse()?,
+    GcsAuth::Bearer(BearerAuth::Provider(provider)));
+let target = UploadTarget::gcs(bucket.object("data/x.bin".parse()?),
+    GcsWritePolicy::Write(WritePrecondition::IfAbsent));
+```
+
+Use `WritePrecondition::IfGenerationMatch(generation)` for a guarded replacement.
+For closed files, `GcsWritePolicy::SkipIfChecksumMatches` compares size,
+requested metadata and full CRC32C. `ObjectMetadata::set_content_header`
+sets GCS content properties. Set `UploadConfig::gcs_sidecars` to a directory
+to save local JSON receipts with BLAKE3. A local write failure leaves the verified
+receipt in the report and sets `cleanup_pending`. `BulkUploadReport::has_unsettled()`
+includes these failures.
+
 ## Inspecting and cleaning up objects
 
-`Uploader::head(&target)` returns what the store holds (size, ETag, CRC64NVME and its checksum
-type, version ID, user metadata) as an `ObjectReply`. `Uploader::delete_object` sends a
+Pass `ObjectTarget::S3(target)` or `ObjectTarget::Gcs(target)` to
+`Uploader::head` by reference. It returns `ObjectReply<ObjectInfo>` with
+`ObjectInfo::S3(RemoteObjectInfo)` or `ObjectInfo::Gcs(GcsInfo)`.
+For GCS, call `delete_object(DeleteTarget::Gcs(&target, generation))` to remove
+only that generation. For S3, `Uploader::delete_object` sends a
 `DeleteObject`, retrying transient failures (unconditionally, as the AWS SDKs do, so a retry
 after a lost reply can delete an object another writer put there meanwhile). `Uploader::list_uploads` and
 `Uploader::abort_upload` list and abort open multipart uploads in a bucket, and
@@ -234,7 +269,7 @@ which can fail before their status is classified:
 use blob_beam::transport::{ObjectReply, StatusError};
 
 match uploader.head(&target).await {
-    Ok(ObjectReply::Found(info)) => println!("{} bytes", info.size),
+    Ok(ObjectReply::Found(info)) => println!("{info:?}"),
     Ok(ObjectReply::Missing(_)) => println!("no such object"),
     Ok(ObjectReply::Forbidden(_)) => println!("denied, or missing under a prefix-scoped grant"),
     Err(err) => match err.downcast_ref::<StatusError>() {
@@ -259,7 +294,7 @@ build an `UploadPlan`:
 use blob_beam::source::{Addressing, S3Auth, S3Endpoint};
 use blob_beam::upload::{
     BulkUploadOptions, ContentDigest, LocalRange, ObjectMetadata, Overwrite, S3ObjectTarget,
-    UploadJob, UploadPlan, UploadSource, WholeFileDigest, WholeFileDigestMode,
+    UploadJob, UploadPlan, UploadSource, UploadTarget, WholeFileDigest, WholeFileDigestMode,
 };
 
 let endpoint = S3Endpoint::new(None, "us-east-1", Addressing::Auto)?;
@@ -277,9 +312,8 @@ let file_len = std::fs::metadata("/data/blocks.zst")?.len();
 for (i, (offset, len)) in [(0, split), (split, file_len - split)].into_iter().enumerate() {
     plan.jobs.push(UploadJob {
         source: UploadSource::deferred_range("/data/blocks.zst", LocalRange { offset, len })?,
-        target: target(&format!("run/blocks.zst.part-{i:04}"))?,
+        target: UploadTarget::s3(target(&format!("run/blocks.zst.part-{i:04}"))?, Overwrite::IfAbsent),
         metadata: ObjectMetadata::new(),
-        overwrite: Overwrite::IfAbsent,
         digest: ContentDigest::Report,
     });
 }
@@ -311,9 +345,8 @@ use tokio::sync::watch;
 
 // a stream: the part size is fixed now, from the size hint; finish() commits the object
 let mut writer = uploader.writer(WriterJob {
-    target: target("logs/run.zst")?,
+    target: UploadTarget::s3(target("logs/run.zst")?, Overwrite::IfAbsent),
     metadata: ObjectMetadata::new(),
-    overwrite: Overwrite::IfAbsent,
     digest: StreamDigest::Report,
     part_size: StreamPartSize::SizeHint(20 << 30),
 })?;
@@ -325,9 +358,8 @@ let (progress, follow) = watch::channel(GrowingLen::Committed(0));
 let mut plan = UploadPlan::default();
 plan.growing.push(GrowingJob {
     source: GrowingFile::open("/data/index.bin", follow)?,
-    target: target("run/index.bin")?,
+    target: UploadTarget::s3(target("run/index.bin")?, Overwrite::IfAbsent),
     metadata: ObjectMetadata::new(),
-    overwrite: Overwrite::IfAbsent,
     digest: StreamDigest::None,
     expected_len: 40 << 30,
 });
@@ -341,7 +373,7 @@ plan.growing.push(GrowingJob {
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE`; `ObjectReply` and `StatusError` |
 | `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
 | `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
-| `upload` | `Uploader`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
+| `upload` | `Uploader`, `UploadTarget`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver`, `Auth`, `BearerToken` |
 | `gcs` | `GcsBucketTarget`, `GcsObjectTarget`, `GcsPrefixUrl`, `GcsSelection`, `Generation`, `GcsSnapshot` |
 | `gcs_auth` | `GcsAuth::discover` (Google application default credentials), `GcsTokenProvider` (cached, single-flight, refreshed tokens), `CredentialsFile`, `MetadataProbe`/`MetadataServer`, `TokenEndpoint`, `TokenError` |

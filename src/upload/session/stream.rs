@@ -13,25 +13,22 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::{
-    Hashing, Inflight, MultipartCtx, ObjectSpec, Origin, PartAck, PartQueue, PartSpec, Session,
-    SessionParts, SessionRun, Shape, Start, WholeHashing,
+    Hashing, Inflight, MultipartCtx, ObjectSpec, Origin, PartAck, PartQueue, PartResult, PartSpec,
+    Session, SessionParts, SessionRun, Shape, Start, WholeHashing,
 };
 use crate::pool::PoolBuffer;
 use crate::s3proto::{PartNumber, UploadId};
 use crate::upload::growing::{Growth, PreparedGrowing};
 use crate::upload::limits::PartPlan;
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
-use crate::upload::scheduler::{
-    FailureSignal, LargePartQueue, PartResult, PlanActivity, SessionOutput,
-};
-use crate::upload::streaming::{StreamDigest, StreamLayout, WriterLink};
+use crate::upload::scheduler::{FailureSignal, LargePartQueue, PlanActivity, SessionOutput};
+use crate::upload::streaming::{StreamLayout, WriterLink};
 use crate::upload::{UploadLeftOpen, UploadMethod, UploadReport, Uploader};
 
 /// What an [`crate::upload::UploadWriter`] hands its pipeline
 pub(crate) enum WriterMsg {
     /// A full part, which more bytes follow
     Part {
-        number: PartNumber,
         buffer: PoolBuffer,
         slot: OwnedSemaphorePermit,
     },
@@ -117,10 +114,13 @@ impl Pipeline {
         let mut upload: Option<UploadId> = None;
         let mut sends: JoinSet<PartResult> = JoinSet::new();
         let mut acks: Vec<PartAck> = Vec::new();
+        let mut sent = 0u16;
         let ended = loop {
             tokio::select! {
                 message = messages.recv() => match message {
-                    Some(WriterMsg::Part { number, buffer, slot }) => {
+                    Some(WriterMsg::Part { buffer, slot }) => {
+                        sent += 1;
+                        let number = PartNumber::new(sent).expect("S3 stream layout limits part numbers");
                         let id = match &upload {
                             Some(id) => id.clone(),
                             None => match self.session.create(None, self.signal()).await {
@@ -390,12 +390,7 @@ pub(crate) async fn run_growing(
     let session = Arc::new(
         Session::new(SessionParts {
             uploader: init.uploader.clone(),
-            spec: ObjectSpec {
-                target: job.target.clone(),
-                overwrite: job.overwrite.clone(),
-                reporting: job.digest == StreamDigest::Report,
-                checksum: init.prepared.checksum,
-            },
+            spec: init.prepared.kind.s3().clone(),
             origin: Origin::Growing(origin),
             shape: None,
             metadata: job.metadata.clone(),
@@ -457,7 +452,11 @@ pub(crate) async fn run_growing(
             return Err(session.abort_after(&upload, error).await.wrap_err(context));
         }
     };
-    let plan = match PartPlan::with_exact_part_size(len, part_size, job.target.provider.into()) {
+    let plan = match PartPlan::with_exact_part_size(
+        len,
+        part_size,
+        init.prepared.kind.s3().target.provider.into(),
+    ) {
         Ok(plan) => plan,
         Err(error) => return Err(session.abort_after(&upload, error).await.wrap_err(context)),
     };

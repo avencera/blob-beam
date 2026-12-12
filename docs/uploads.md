@@ -2,6 +2,40 @@
 
 What `put`, `put -` and `put-tree` (and `Uploader`) do on the wire and on disk.
 
+## Google Cloud Storage
+
+GCS accepts up to 5 TiB. Files up to 16 MiB use one XML PUT if they fit
+`--single-put-max` and the buffer budget. Larger objects use a JSON resumable
+session with ordered 8 MiB chunks and a possibly shorter final chunk. A stream
+holds a bounded window until another byte arrives or the producer finishes.
+The uploader keeps this window until GCS acknowledges it. A growing file
+supplies only flushed, committed bytes. A failed producer cancels its session.
+The session URL stays in memory. A new process starts from the beginning.
+
+A PUT carries CRC32C, a fresh write marker, the requested metadata and any
+generation condition. A resumable session takes the condition and metadata
+on initiation. The last PUT sends the total length and the full CRC32C.
+Both paths check the returned generation, stored length and CRC32C. GCS can
+return the size in a separate metadata read pinned to the returned generation.
+
+After a lost chunk reply, an empty PUT asks for the stored offset. A 308
+acknowledges the inclusive byte range, or zero bytes if the range is absent.
+Only unacknowledged bytes are sent again. If the final reply is lost and
+status cannot prove success, the uploader checks the current object. Only the
+attempt's marker, a valid generation and matching size and CRC32C prove the
+write. A different marker gives `unknown`. A checksum mismatch on the
+identified write fails integrity verification.
+
+`--skip-existing checksum` compares the stored size, full CRC32C and each
+requested metadata and content property. It ignores extra properties and the
+write marker. A missing checksum or a 403 or 404 causes an unconditional
+upload. Malformed metadata fails the check. A concurrent writer can replace
+the object between comparison and publication. Use a generation condition
+when replacement must be guarded. The tree-only `size` option skips on size
+alone. Neither skip mode applies to stdin or a growing file.
+
+The remaining sections describe S3 multipart uploads and shared scheduling.
+
 ## Steps
 
 1. **Prepare.** `Uploader::prepare` refuses a job that cannot run before sending anything:

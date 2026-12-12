@@ -257,22 +257,23 @@ impl Binding {
         metadata: &ObjectMetadata,
     ) -> Self {
         let job = &prepared.job;
+        let spec = prepared.kind.s3();
         Self {
-            endpoint: endpoint_label(&job.target.endpoint),
-            bucket: job.target.bucket.to_string(),
-            key: job.target.key.to_string(),
-            provider: job.target.provider.into(),
+            endpoint: endpoint_label(&spec.target.endpoint),
+            bucket: spec.target.bucket.to_string(),
+            key: spec.target.key.to_string(),
+            provider: spec.target.provider.into(),
             source: source_digest(job.source.canonical_path()),
             offset: job.source.offset(),
             len: job.source.len(),
             identity: job.source.identity(),
             part_size: plan.part_size(),
             parts: plan.count(),
-            checksum: prepared.checksum,
+            checksum: spec.checksum,
             payload,
             digest: job.digest.clone(),
             metadata: metadata.fingerprint(),
-            overwrite: OverwriteBinding::from(&job.overwrite),
+            overwrite: OverwriteBinding::from(&spec.overwrite),
         }
     }
 
@@ -488,10 +489,11 @@ pub(crate) struct Journal {
 impl Journal {
     /// Takes the lock of the journal for `job`, creating the state directory as needed; fails
     /// at once when another invocation holds it
-    pub(crate) fn open(dir: &StateDir, job: &UploadJob) -> Result<Self> {
+    pub(crate) fn open(dir: &StateDir, prepared: &PreparedUpload) -> Result<Self> {
+        let job = &prepared.job;
         create_durably(dir.path())
             .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
-        let name = journal_name(&job.target, job);
+        let name = journal_name(&prepared.kind.s3().target, job);
         let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
         let lock_path = dir.path().join(format!("{name}{LOCK_SUFFIX}"));
         let lock = open_locked(
