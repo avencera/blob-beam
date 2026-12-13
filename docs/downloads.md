@@ -78,27 +78,33 @@ the finished file.
    - A retry resumes mid-chunk, after the last byte received. If every byte of a chunk arrived
      but the body still failed, the whole chunk is fetched again.
    - There is no whole-request timeout, and decompression is off, so lengths are exact.
-5. **Write.** Bytes are coalesced into 2 MiB buffers (`FetchConfig::write_buffer`) and written with
-   `pwrite` on the blocking pool. The buffers come from one page-aligned pool of about
-   `connections × 3 × 2 MiB` and are not zeroed before use. A buffer is taken while its
-   connection fills it and returned once its write lands, so a write still in flight can keep
-   a buffer after its request has given its connection back; the pool's size bounds memory
-   either way, however many files run.
+5. **Write.** Bytes are coalesced into aligned buffers (`FetchConfig::write_buffer`, default 2 MiB)
+   from one page-aligned pool of about `connections × 3 × write_buffer` (not zeroed before use) and
+   written with `pwrite` on the blocking pool. A buffer is taken while its connection fills it and
+   returned once its write lands, so a write still in flight can keep a buffer after its request has
+   given its connection back; the pool's size bounds memory either way, however many files run.
    - `--write-mode direct` (the default) writes ranged downloads around the page cache: a
      second descriptor opened with `O_DIRECT` on Linux (through `/proc/self/fd`, so it is the
      locked file), `F_NOCACHE` on macOS. Many workers writing one large file through the page
      cache contend on that file's mapping lock and fill memory with pages that are only dropped
-     again. A buffer is written direct up to the last multiple of the file system's alignment
-     (`statx` `STATX_DIOALIGN`); the rest waits for the chunk's next bytes, and the file's
-     unaligned last block is written through the cache. A direct write the file system refuses
-     (`EINVAL`) is written through the cache instead.
+     again. A direct write uses the full `write_buffer` up to the last multiple of the file
+     system's alignment (`statx` `STATX_DIOALIGN`); the rest waits for the chunk's next bytes,
+     and the file's unaligned last block is written through the cache. A direct write the file
+     system refuses (`EINVAL`) is written through the cache instead.
    - A download writes through the page cache when its file system reports no direct-I/O
      alignment (tmpfs, most network and FUSE file systems, Linux before 6.1), when its chunks
      are off that alignment, when it streams one response, when `--write-mode buffered` asks
      for it, and when it must read the file back to check it (step 7). `--json` reports the
      mode used as `write_mode`.
+   - Buffered writes cap their coalesce buffer at 512 KiB (values above 512 KiB only apply to
+     direct writes) so buffers stay hot in L2/L3 cache across cores. Each file drains its
+     buffered writes serially on one self-draining blocking worker in ascending file-offset
+     order—avoiding per-inode kernel write-lock contention (`i_rwsem`)—with an 8 MiB per-file
+     write-ahead limit so one slow buffered file cannot exhaust the shared buffer pool.
    - With `--blake3`, each chunk is hashed as it is written, in order, as one subtree of the
-     file's BLAKE3 tree (BLAKE3's `hazmat` API), on the same blocking task that writes it.
+     file's BLAKE3 tree (BLAKE3's `hazmat` API), on a blocking task before the write lands. For
+     buffered downloads that only check GCS CRC32C (no BLAKE3), CRC32C is updated inline as
+     bytes are copied in.
 6. **Checkpoint.** About once a second the engine `fsync`s the part file, then atomically
    rewrites `<dest>.blob-beam.state.json`. The state records:
    - the redacted source, for people reading the file
@@ -160,9 +166,13 @@ connection budget in two lanes:
   that lane's limits.
 - **Large files** download `--file-concurrency` at a time, largest first, so the biggest file
   does not start last and set the run's tail. A file probed for its size joins the queue when
-  its probe returns, and each free slot takes the largest file queued by then. While small files remain, the large lane holds
-  at most `connections - min(small_streams, connections / 4)` requests, so small files always
-  have connections; it gets them back once the small lane is done.
+  its probe returns, and each free slot takes the largest file queued by then. Concurrent large
+  files split the lane's connections with work-conserving max-min fairness: a file starting up
+  reserves its estimated share during its initial probe (releasing it while rehashing a resumed
+  file on disk), active files scale to their live non-sleeping worker count, and any unused
+  share flows immediately to the other active files. While small files remain, the large lane
+  holds at most `connections - min(small_streams, connections / 4)` requests, so small files
+  always have connections; it gets them back once the small lane is done.
 - **Joins.** A file split into parts (an `ASSEMBLE` line, a manifest `assemble` entry) is
   downloaded straight into `<base>.blob-beam.part` at each part's offset, as one download of
   several sources with one resume state, so the parts never touch the disk and nothing is

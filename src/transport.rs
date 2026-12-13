@@ -613,6 +613,20 @@ impl Transport {
         })
     }
 
+    /// Waits for a slot in `gate` (either a raw [`LaneCap`] or a fair-share [`LaneShare`]), when
+    /// given, and then for one in the request budget
+    pub(crate) async fn request_slot_in(&self, gate: Option<&LaneGate>) -> Result<RequestSlot> {
+        let lane = match gate {
+            Some(LaneGate::Cap(cap)) => Some(cap.acquire().await),
+            Some(LaneGate::Share(share)) => Some(share.acquire().await),
+            None => None,
+        };
+        Ok(RequestSlot {
+            _permit: self.request_permit().await?,
+            _lane: lane,
+        })
+    }
+
     /// Like [`Transport::send_write`], counting this request in `active` (and updating `peak`)
     /// while it holds its request permit on the wire, holding a slot in `lane`'s cap as well
     /// when given, and cancelling cleanly before admission (returning `Ok(None)`) if `stop`
@@ -686,13 +700,24 @@ pub(crate) struct RequestSlot {
     _lane: Option<LanePermit>,
 }
 
-/// A cap on how many requests one lane of an upload plan holds or waits for on the
+/// Either a shared [`LaneCap`] or one participant's fair-share handle on it
+#[derive(Clone)]
+pub(crate) enum LaneGate {
+    Cap(Arc<LaneCap>),
+    Share(Arc<LaneShare>),
+}
+
+/// A cap on how many requests one lane of an upload or download plan holds or waits for on the
 /// [`Transport`] at once, which another lane lowers while it has work so it always finds
 /// requests free
 ///
 /// A lane takes a slot here before its request permit, so its requests holding or queued for
 /// permits never exceed the cap. Lowering the cap waits for nothing: requests over the new cap
 /// finish as usual and no new one starts until the lane is back under it.
+///
+/// Participants that join through [`LaneCap::join`] share the cap with work-conserving max-min
+/// fairness so one large file cannot monopolize every connection while other files start up or
+/// run beside it.
 pub(crate) struct LaneCap {
     state: Mutex<LaneState>,
     freed: Notify,
@@ -701,14 +726,196 @@ pub(crate) struct LaneCap {
 struct LaneState {
     held: usize,
     limit: usize,
+    members: HashMap<u64, MemberState>,
+    next_id: u64,
+}
+
+enum MemberPhase {
+    /// Probing or preparing before range workers spawn; reserves up to `estimated` slots
+    Starting { estimated: usize },
+    /// Workers spawned; demand tracks live non-sleeping workers
+    Active { workers: usize },
+}
+
+struct MemberState {
+    held: usize,
+    waiting: usize,
+    phase: MemberPhase,
+    notify: Arc<Notify>,
+}
+
+impl MemberState {
+    fn demand(&self, limit: usize) -> usize {
+        match self.phase {
+            MemberPhase::Starting { estimated } => estimated.max(self.held).min(limit),
+            MemberPhase::Active { workers } => workers.max(self.held).min(limit),
+        }
+    }
+}
+
+enum WakePlan {
+    None,
+    One(Arc<Notify>),
+    Many(Vec<Arc<Notify>>),
+}
+
+impl WakePlan {
+    fn notify(self) {
+        match self {
+            Self::None => {}
+            Self::One(notify) => notify.notify_one(),
+            Self::Many(notifies) => {
+                for notify in notifies {
+                    notify.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
+fn effective_member_limit(state: &LaneState) -> usize {
+    let member_held: usize = state.members.values().map(|m| m.held).sum();
+    let untracked = state.held.saturating_sub(member_held);
+    state.limit.saturating_sub(untracked)
+}
+
+fn water_level(members: &HashMap<u64, MemberState>, limit: usize) -> usize {
+    let mut remaining = limit;
+    let mut level = 0usize;
+    loop {
+        let mut uncapped = 0usize;
+        let mut next_cap = usize::MAX;
+        for member in members.values() {
+            let demand = member.demand(limit);
+            if demand > level {
+                uncapped += 1;
+                next_cap = next_cap.min(demand);
+            }
+        }
+        if uncapped == 0 {
+            return level;
+        }
+        let step = (remaining / uncapped).min(next_cap - level);
+        if step == 0 {
+            return level;
+        }
+        level += step;
+        remaining -= step * uncapped;
+    }
+}
+
+fn can_admit_member_at(state: &LaneState, id: u64, member_limit: usize, base: usize) -> bool {
+    let Some(me) = state.members.get(&id) else {
+        return true;
+    };
+    if state.members.len() <= 1 {
+        return true;
+    }
+    if me.held < base {
+        return true;
+    }
+    if me.held > base {
+        return false;
+    }
+    let other_reserved: usize = state
+        .members
+        .iter()
+        .filter(|(other_id, _)| **other_id != id)
+        .map(|(_, other)| other.demand(member_limit).min(base).max(other.held))
+        .sum();
+    me.held + 1 + other_reserved <= member_limit
+}
+
+fn can_admit_member(state: &LaneState, id: u64) -> bool {
+    if state.held >= state.limit {
+        return false;
+    }
+    if state.members.len() <= 1 {
+        return true;
+    }
+    let member_limit = effective_member_limit(state);
+    let base = water_level(&state.members, member_limit);
+    can_admit_member_at(state, id, member_limit, base)
+}
+
+/// Computes which waiting members can take a slot now; O(members^2) under the lane lock
+/// (bounded by `--file-concurrency`, typically 4-32)
+fn wake_plan(state: &LaneState) -> WakePlan {
+    if state.held >= state.limit || state.members.is_empty() {
+        return WakePlan::None;
+    }
+    let member_limit = effective_member_limit(state);
+    let base = water_level(&state.members, member_limit);
+    let free = state.limit - state.held;
+    if free == 1 {
+        let best = state
+            .members
+            .iter()
+            .filter(|(id, member)| {
+                member.waiting > 0 && can_admit_member_at(state, **id, member_limit, base)
+            })
+            .min_by_key(|(id, member)| (member.held, **id))
+            .map(|(_, member)| member.notify.clone());
+        match best {
+            Some(notify) => WakePlan::One(notify),
+            None => WakePlan::None,
+        }
+    } else {
+        let targets: Vec<Arc<Notify>> = state
+            .members
+            .iter()
+            .filter(|(id, member)| {
+                member.waiting > 0 && can_admit_member_at(state, **id, member_limit, base)
+            })
+            .map(|(_, member)| member.notify.clone())
+            .collect();
+        if targets.is_empty() {
+            WakePlan::None
+        } else {
+            WakePlan::Many(targets)
+        }
+    }
 }
 
 impl LaneCap {
     /// A cap of `limit` requests
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(LaneState { held: 0, limit }),
+            state: Mutex::new(LaneState {
+                held: 0,
+                limit,
+                members: HashMap::new(),
+                next_id: 0,
+            }),
             freed: Notify::new(),
+        })
+    }
+
+    /// Registers one file as a fair-share participant in this lane until the returned handle
+    /// drops; `estimated_demand` reserves its share during startup before workers spawn
+    pub(crate) fn join(self: &Arc<Self>, estimated_demand: usize) -> Arc<LaneShare> {
+        let notify = Arc::new(Notify::new());
+        let id = {
+            let mut state = self.state.lock().expect("lane cap lock");
+            let id = state.next_id;
+            state.next_id += 1;
+            state.members.insert(
+                id,
+                MemberState {
+                    held: 0,
+                    waiting: 0,
+                    phase: MemberPhase::Starting {
+                        estimated: estimated_demand.max(1),
+                    },
+                    notify: notify.clone(),
+                },
+            );
+            id
+        };
+        Arc::new(LaneShare {
+            cap: self.clone(),
+            id,
+            notify,
         })
     }
 
@@ -722,7 +929,10 @@ impl LaneCap {
                 let mut state = self.state.lock().expect("lane cap lock");
                 if state.held < state.limit {
                     state.held += 1;
-                    return LanePermit { cap: self.clone() };
+                    return LanePermit {
+                        cap: self.clone(),
+                        member: None,
+                    };
                 }
             }
             freed.await;
@@ -731,27 +941,209 @@ impl LaneCap {
 
     /// Moves the cap to `limit`; raising it wakes every waiter, since several may fit now
     pub(crate) fn set_limit(&self, limit: usize) {
-        let raised = {
+        let (raised, wake) = {
             let mut state = self.state.lock().expect("lane cap lock");
             let raised = limit > state.limit;
             state.limit = limit;
-            raised
+            let wake = if raised {
+                wake_plan(&state)
+            } else {
+                WakePlan::None
+            };
+            (raised, wake)
         };
         if raised {
             self.freed.notify_waiters();
+            wake.notify();
         }
+    }
+}
+
+/// One file's fair-share membership in a [`LaneCap`], unregistered on drop
+pub(crate) struct LaneShare {
+    cap: Arc<LaneCap>,
+    id: u64,
+    notify: Arc<Notify>,
+}
+
+impl LaneShare {
+    /// Adjusts this member's startup reservation (for example, `0` while reading a resumed file
+    /// from disk before workers spawn) and wakes any member whose share grows
+    pub(crate) fn set_starting(&self, estimated: usize) {
+        let wake = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            if let Some(member) = state.members.get_mut(&self.id) {
+                member.phase = MemberPhase::Starting { estimated };
+            }
+            wake_plan(&state)
+        };
+        wake.notify();
+    }
+
+    /// Transitions this member from startup estimation to live worker demand and returns one
+    /// guard per worker; each guard releases its worker's demand when dropped or paused
+    pub(crate) fn enter_active(self: &Arc<Self>, workers: usize) -> Vec<WorkerDemandGuard> {
+        let wake = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            if let Some(member) = state.members.get_mut(&self.id) {
+                member.phase = MemberPhase::Active { workers };
+            }
+            wake_plan(&state)
+        };
+        wake.notify();
+        (0..workers)
+            .map(|_| WorkerDemandGuard {
+                share: self.clone(),
+                active: true,
+            })
+            .collect()
+    }
+
+    async fn acquire(self: &Arc<Self>) -> LanePermit {
+        struct WaitGuard<'a> {
+            cap: &'a LaneCap,
+            id: u64,
+            waiting: bool,
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                if self.waiting {
+                    let wake = {
+                        let mut state = self.cap.state.lock().expect("lane cap lock");
+                        if let Some(member) = state.members.get_mut(&self.id) {
+                            member.waiting -= 1;
+                        }
+                        wake_plan(&state)
+                    };
+                    wake.notify();
+                }
+            }
+        }
+
+        let mut guard = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            if can_admit_member(&state, self.id) {
+                state.held += 1;
+                if let Some(member) = state.members.get_mut(&self.id) {
+                    member.held += 1;
+                }
+                return LanePermit {
+                    cap: self.cap.clone(),
+                    member: Some(self.id),
+                };
+            }
+            if let Some(member) = state.members.get_mut(&self.id) {
+                member.waiting += 1;
+            }
+            WaitGuard {
+                cap: &self.cap,
+                id: self.id,
+                waiting: true,
+            }
+        };
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.cap.state.lock().expect("lane cap lock");
+                if can_admit_member(&state, self.id) {
+                    state.held += 1;
+                    if let Some(member) = state.members.get_mut(&self.id) {
+                        member.held += 1;
+                        member.waiting -= 1;
+                    }
+                    guard.waiting = false;
+                    return LanePermit {
+                        cap: self.cap.clone(),
+                        member: Some(self.id),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for LaneShare {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            state.members.remove(&self.id);
+            wake_plan(&state)
+        };
+        wake.notify();
+    }
+}
+
+/// Counts one active download worker in its [`LaneShare`], releasing that demand on drop or
+/// while paused during retry backoff
+pub(crate) struct WorkerDemandGuard {
+    share: Arc<LaneShare>,
+    active: bool,
+}
+
+impl WorkerDemandGuard {
+    /// Temporarily releases this worker's demand (e.g. while sleeping on retry backoff)
+    pub(crate) fn pause(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let wake = {
+            let mut state = self.share.cap.state.lock().expect("lane cap lock");
+            if let Some(member) = state.members.get_mut(&self.share.id)
+                && let MemberPhase::Active { workers } = &mut member.phase
+            {
+                *workers = workers.saturating_sub(1);
+            }
+            wake_plan(&state)
+        };
+        wake.notify();
+    }
+
+    /// Restores this worker's demand after a pause
+    pub(crate) fn resume(&mut self) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        let mut state = self.share.cap.state.lock().expect("lane cap lock");
+        if let Some(member) = state.members.get_mut(&self.share.id)
+            && let MemberPhase::Active { workers } = &mut member.phase
+        {
+            *workers += 1;
+        }
+    }
+}
+
+impl Drop for WorkerDemandGuard {
+    fn drop(&mut self) {
+        self.pause();
     }
 }
 
 /// A slot in a [`LaneCap`], given back on drop
 struct LanePermit {
     cap: Arc<LaneCap>,
+    member: Option<u64>,
 }
 
 impl Drop for LanePermit {
     fn drop(&mut self) {
-        self.cap.state.lock().expect("lane cap lock").held -= 1;
+        let wake = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            state.held -= 1;
+            if let Some(id) = self.member
+                && let Some(member) = state.members.get_mut(&id)
+            {
+                member.held -= 1;
+            }
+            wake_plan(&state)
+        };
         self.cap.freed.notify_one();
+        wake.notify();
     }
 }
 
@@ -1205,6 +1597,140 @@ mod tests {
             .await
             .expect("a release wakes a waiter")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fair_lane_splits_slots_across_concurrent_members_and_reclaims_unused() {
+        let cap = LaneCap::new(10);
+        let a = cap.join(10);
+        let b = cap.join(10);
+        let _guards_a = a.enter_active(10);
+        let _guards_b = b.enter_active(10);
+
+        // `a` can take its fair share of 5 immediately, and the 6th blocks because `b` needs 5
+        let mut held_a = Vec::new();
+        for _ in 0..5 {
+            held_a.push(a.acquire().await);
+        }
+        let extra_a = tokio::spawn({
+            let a = a.clone();
+            async move { a.acquire().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!extra_a.is_finished(), "a must leave b's 5 slots free");
+
+        // `b` takes 2 slots, then reduces its live workers to 2 (releasing 3 unused slots to `a`)
+        let mut held_b = Vec::new();
+        for _ in 0..2 {
+            held_b.push(b.acquire().await);
+        }
+        let mut guards_b = _guards_b;
+        guards_b.truncate(2);
+
+        let sixth = tokio::time::timeout(Duration::from_secs(1), extra_a)
+            .await
+            .expect("reducing b's demand wakes a")
+            .unwrap();
+        held_a.push(sixth);
+        for _ in 0..2 {
+            held_a.push(a.acquire().await);
+        }
+        assert_eq!(held(&cap), 10);
+
+        drop(held_b);
+        drop(guards_b);
+        drop(b);
+        // once `b` is gone, `a` can take all 10 slots
+        for _ in 0..2 {
+            held_a.push(a.acquire().await);
+        }
+        assert_eq!(held(&cap), 10);
+        drop(held_a);
+        assert_eq!(held(&cap), 0);
+    }
+
+    #[tokio::test]
+    async fn fair_lane_reserves_starting_member_share_and_handles_cancellation() {
+        let cap = LaneCap::new(5);
+        // `b` is still probing (`Starting`) with estimated demand 5
+        let a = cap.join(5);
+        let b = cap.join(5);
+        let _guards_a = a.enter_active(5);
+
+        // `water_level([5, 5], 5) == 2`, plus 1 remainder slot leaves 2 for `b`
+        let mut held_a = Vec::new();
+        for _ in 0..3 {
+            held_a.push(a.acquire().await);
+        }
+        let fourth_a = tokio::spawn({
+            let a = a.clone();
+            async move { a.acquire().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!fourth_a.is_finished(), "starting member keeps its 2 slots");
+
+        // cancelling a waiter updates waiting count cleanly
+        fourth_a.abort();
+        let _ = fourth_a.await;
+
+        // dropping `b`'s startup reservation to 0 (e.g. while rehashing on disk) releases its slots
+        b.set_starting(0);
+        let a4 = a.acquire().await;
+        let a5 = a.acquire().await;
+        assert_eq!(held(&cap), 5);
+        drop((a4, a5));
+        b.set_starting(5);
+
+        // `b` gets both of its reserved slots immediately
+        let b1 = b.acquire().await;
+        let b2 = b.acquire().await;
+        assert_eq!(held(&cap), 5);
+
+        // lowering the cap under held and then raising it wakes waiters cleanly
+        cap.set_limit(3);
+        let waiter_b = tokio::spawn({
+            let b = b.clone();
+            async move { b.acquire().await }
+        });
+        drop(held_a.pop());
+        drop(held_a.pop());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter_b.is_finished());
+
+        cap.set_limit(6);
+        let b3 = tokio::time::timeout(Duration::from_secs(1), waiter_b)
+            .await
+            .expect("raising the cap wakes waiting fair-share member")
+            .unwrap();
+        drop((b1, b2, b3, held_a));
+        assert_eq!(held(&cap), 0);
+    }
+
+    #[tokio::test]
+    async fn fair_lane_gives_single_member_full_budget_and_pauses_retry_demand() {
+        let cap = LaneCap::new(4);
+        let a = cap.join(4);
+        let mut guards_a = a.enter_active(4);
+        let mut held_a = Vec::new();
+        for _ in 0..4 {
+            held_a.push(a.acquire().await);
+        }
+        assert_eq!(held(&cap), 4);
+
+        // `b` joins and starts active with 4 workers; pausing 2 of `a`'s workers lets `b` take
+        // their slots as `a` releases them
+        let b = cap.join(4);
+        let _guards_b = b.enter_active(4);
+        guards_a[0].pause();
+        guards_a[1].pause();
+        held_a.truncate(2);
+        let b1 = b.acquire().await;
+        let b2 = b.acquire().await;
+        assert_eq!(held(&cap), 4);
+        guards_a[0].resume();
+        guards_a[1].resume();
+        drop((b1, b2, held_a));
+        assert_eq!(held(&cap), 0);
     }
 
     #[cfg(feature = "gcs-grpc")]

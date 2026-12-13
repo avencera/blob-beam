@@ -12,7 +12,14 @@ with 3.3× less CPU and 46% fewer GET requests. The 9,213-file full tree passed
 In RAM (`tmpfs`, removing the local SSD ceiling), optimized HTTP upload hit
 **8.19 GiB/s** (**70.32 Gbps** end-to-end, **97.43 Gbps** 10–90% steady) at
 16.0 GiB RSS, **+12.7%** over `v0.6.0` (7.26 GiB/s at 24.7 GiB RSS) and
-**4.41×** faster than stock `gcloud storage` (1.86 GiB/s).
+**4.41×** faster than stock `gcloud storage` (1.86 GiB/s). After adding a
+per-file self-draining buffered writer (512 KiB L2/L3-hot cap, 8 MiB per-file
+write-ahead, inline hardware CRC32C) and work-conserving fair connection
+sharing across bulk files (Host E), `tmpfs` downloads jumped from **3.49 GiB/s**
+to **5.45 GiB/s** on DirectPath ALTS (repeat **5.38 GiB/s**) and **5.32 GiB/s**
+on HTTP (`256 KiB` write buffer; **5.12 GiB/s** at the default `2 MiB` flag),
+beating stock `gcloud storage` on the same VM (**4.90 GiB/s**) by **+11.1%**
+with 2.3× less kernel `sys` time and 32% less total CPU.
 
 On an earlier 100 Gbps VM running `v0.6.0` (Host C), blob-beam uploaded the
 154 GiB large set at **4.47 GiB/s** (49.3 GiB RSS) and downloaded it at
@@ -429,12 +436,45 @@ Input was generated directly into a 140 GiB `tmpfs` mount (`--seed 1 --scale
 | D ram-opt-http-c256 | Down | opt HTTP (`c256`, `k64`) | 19.30 | 2.794 | 24.00 | 23.98 | 21.51 (29.4 / 385.7) | 3,910.5 | 259 | 163 | 3,218 | Http |
 
 Optimized HTTP upload saturated the 100 Gbps NIC (`97.43 Gbps` 10–90% steady)
-while holding peak RSS at 16.0 GiB even with `--memory 48GiB`. On `tmpfs`
-downloads, Linux lacks `O_DIRECT`, so 192–256 concurrent `pwrite` workers to a
-shared large file contended on the exclusive per-inode `i_rwsem` lock
-(`482–610 s` kernel `sys` time); stock `gcloud` wrote sliced temporary files
-before composing (`96.6 s` `sys`). On local NVMe SSDs below, `O_DIRECT`
-eliminates that lock contention completely.
+while holding peak RSS at 16.0 GiB even with `--memory 48GiB`. On Host D `tmpfs`
+downloads (before the buffered-write optimization below), Linux lacks `O_DIRECT`
+on `tmpfs`, so 192–256 concurrent `pwrite` workers contending on a shared large
+file's exclusive per-inode `i_rwsem` lock burned `482–610 s` of kernel `sys`
+time while stock `gcloud` (`96.6 s` `sys`) bounded per-file slices and shared
+connections across files. On local NVMe SSDs below, `O_DIRECT` eliminates that
+lock contention completely.
+
+#### Follow-up: buffered `tmpfs` downloads (Host E, same 53.92 GiB `tmpfs` manifest)
+
+Host E ran on December 12, 2026 on a fresh `c4n-standard-48-lssd` in
+`us-central1-a` (same OS, kernel, NIC, and `tmpfs` manifest SHA256
+`4548fabc3beff02db84470f50fb02b1ef3bb62d65fae34e802fd476f20210497`) comparing
+the Host D build (`3cb9870`) against the buffered-writer + fair-lane build
+(`44734f1`: per-file self-draining blocking `BufferedQueue`, 512 KiB buffered
+write cap, 8 MiB per-file write-ahead budget, inline hardware CRC32C when no
+BLAKE3 is computed, and work-conserving max-min fair connection sharing via
+`LaneShare`). All 13/13 runs passed full verification with 0 errors, 0 retries,
+and 0 HTTP 503s; the shared seed upload hit `8.186 GiB/s` (`99.70 Gbps` 10–90%
+steady).
+
+| Run | Client / config | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | RSS MiB | Sock | P10 | Calls | Route / ALTS |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| E ram-before-http | `3cb9870` HTTP (`c192`, `k16`, `w2`) | 15.47 | 3.486 | 29.94 | 35.34 | 29.32 (30.1 / 423.5) | 1,768 | 195 | 134 | 4,718 | Http |
+| E ram-after-http-w2 | `44734f1` HTTP (`c192`, `k16`, `w2`→512K) | 10.53 | **5.120** | 43.98 | 51.74 | 12.05 (55.3 / 71.6) | 821 | 213 | 140 | 4,718 | Http |
+| E ram-after-http-w256k | `44734f1` HTTP (`c192`, `k16`, `w256k`) | 10.13 | **5.322** | 45.71 | 52.77 | 13.07 (54.8 / 77.6) | **780** | 330 | 172 | 4,718 | Http |
+| E ram-after-http-c256 | `44734f1` HTTP (`c256`, `k32`, `w4`→512K) | 10.93 | 4.931 | 42.36 | 48.30 | 11.98 (48.8 / 82.2) | 1,192 | 392 | 227 | 3,531 | Http |
+| **E ram-after-direct-w2** | **`44734f1` DirectPath (`c192`, `k16`, `w2`→512K)** | **9.90** | **5.445** | **46.77** | **55.49** | **11.17** (54.1 / **56.5**) | 4,718 | 37 | 31 | 4,718 | `34.126.0.0/18`, ALTS |
+| E ram-after-direct-w256k | `44734f1` DirectPath (`c192`, `k16`, `w256k`) | 9.93 | **5.431** | 46.65 | 54.77 | 12.26 (62.1 / 59.6) | 5,214 | 39 | 31 | 4,718 | `34.126.0.0/18`, ALTS |
+| **E ram-after-repeat** | **`44734f1` DirectPath (`c192`, `k16`, `w2` repeat)** | **10.03** | **5.378** | **46.19** | **54.34** | **11.19** (54.7 / **57.5**) | 5,107 | 37 | 31 | 4,718 | `34.126.0.0/18`, ALTS |
+| E ram-gcloud | stock `gcloud storage` (same VM) | 11.00 | 4.903 | 42.12 | 62.29 | 16.39 (47.8 / 132.4) | 94 | 66 | 19 | — | gcloud |
+
+Every `44734f1` configuration beat same-VM `gcloud` (`4.903 GiB/s`): DirectPath
+ALTS led at **5.445 GiB/s** (**+11.1%** over `gcloud`, **+56.2%** over
+`3cb9870`, cutting kernel `sys` time 7.5× from `423.5 s` to `56.5 s`), and HTTP
+reached **5.322 GiB/s** (`w256k`, **+8.5%** over `gcloud`, `780 MiB` RSS) and
+**5.120 GiB/s** at the default `2 MiB` flag (**+4.4%** over `gcloud`, `821 MiB`
+RSS). Note that the `5.075 GiB/s` direct-read `fio` probe above was measured on
+Host C, not Host D.
 
 ### 8× local SSDs (exact 154 GiB tree, manifest SHA256 `b670c036...`)
 

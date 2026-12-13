@@ -25,18 +25,20 @@
 //! file is never read back to check it. The hasher travels with each write and comes back once
 //! it has hashed, so hashing one buffer overlaps the network filling the next
 
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::checksum::Crc32c;
 use blake3::Hasher;
 use bytes::Bytes;
 use eyre::Result;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::cache::drop_page_cache;
@@ -47,6 +49,23 @@ use crate::workfile::{LockedFile, open_locked};
 
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
 const MAX_IN_FLIGHT: u32 = 1 << 16;
+
+/// Largest buffer coalesced per buffered `pwrite` so buffers passed to [`BufferedQueue::drain`]
+/// stay hot in L2/L3 cache across cores; direct (`O_DIRECT`) writes keep the caller's full
+/// `write_buffer`
+const BUFFERED_WRITE_MAX: usize = 512 * 1024;
+
+/// Maximum queued buffered write-ahead per file (in `BUFFER_ALIGN` pages), so one slow buffered
+/// inode cannot hoard the fetcher's shared [`BufferPool`] or leave a long drain tail
+const BUFFERED_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const BUFFERED_QUEUE_PAGES: u32 = (BUFFERED_QUEUE_BYTES / BUFFER_ALIGN) as u32;
+
+fn buffered_pages(len: usize) -> u32 {
+    let pages = len.div_ceil(BUFFER_ALIGN).max(1);
+    u32::try_from(pages)
+        .unwrap_or(BUFFERED_QUEUE_PAGES)
+        .min(BUFFERED_QUEUE_PAGES)
+}
 
 /// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
@@ -59,8 +78,158 @@ pub(crate) struct PartFile {
     pool: BufferPool,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,
+    /// Bounds queued buffered writes per file before submitting to [`Self::buffered_queue`]
+    buffered_slots: Arc<Semaphore>,
+    /// Self-draining serial writer for buffered `pwrite` calls on this file, avoiding kernel
+    /// `i_rwsem` contention across threads and per-buffer blocking-thread hops
+    buffered_queue: Arc<BufferedQueue>,
     /// Whether any write has landed, and whether any went around the page cache
     wrote: Arc<Wrote>,
+}
+
+/// One queued buffered write drained by [`BufferedQueue`]
+struct BufferedWrite {
+    offset: u64,
+    seq: u64,
+    data: Bytes,
+    reply: oneshot::Sender<io::Result<()>>,
+    /// Released after `data` drops so pool memory returns before another write queues
+    slot: OwnedSemaphorePermit,
+    /// Released only after the writer drops its handle to the locked file
+    in_flight: OwnedSemaphorePermit,
+}
+
+impl PartialEq for BufferedWrite {
+    fn eq(&self, other: &Self) -> bool {
+        self.offset == other.offset && self.seq == other.seq
+    }
+}
+
+impl Eq for BufferedWrite {}
+
+impl PartialOrd for BufferedWrite {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BufferedWrite {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // min-heap by file offset (then FIFO sequence) for sequential page-cache locality
+        other
+            .offset
+            .cmp(&self.offset)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+#[derive(Default)]
+struct BufferedQueueState {
+    running: bool,
+    next_seq: u64,
+    pending: BinaryHeap<BufferedWrite>,
+}
+
+/// Drains buffered writes for one [`PartFile`] sequentially on a single blocking worker while
+/// queued writes exist, then exits so idle files hold no blocking thread or file handle
+#[derive(Default)]
+struct BufferedQueue {
+    state: Mutex<BufferedQueueState>,
+}
+
+impl std::fmt::Debug for BufferedQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufferedQueue").finish_non_exhaustive()
+    }
+}
+
+impl BufferedQueue {
+    fn enqueue(
+        self: &Arc<Self>,
+        file: Arc<LockedFile>,
+        wrote: Arc<Wrote>,
+        mut write: BufferedWrite,
+    ) {
+        let start = {
+            let mut state = self.state.lock().expect("buffered queue lock");
+            write.seq = state.next_seq;
+            state.next_seq = write.seq.wrapping_add(1);
+            state.pending.push(write);
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if start {
+            let queue = self.clone();
+            tokio::task::spawn_blocking(move || queue.drain(file, wrote));
+        }
+    }
+
+    fn drain(self: Arc<Self>, file: Arc<LockedFile>, wrote: Arc<Wrote>) {
+        // if a write ever panicked, clear `running` and drop pending replies so `settle` and
+        // `quiesce` fail cleanly instead of hanging
+        struct DrainGuard<'a> {
+            queue: &'a BufferedQueue,
+            armed: bool,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let drained = {
+                        let mut state = self
+                            .queue
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.running = false;
+                        std::mem::take(&mut state.pending)
+                    };
+                    drop(drained);
+                }
+            }
+        }
+
+        // declare `last_in_flight` before `file` so `file` drops first even on unwind; once
+        // `PartFile::quiesce` returns, no drain task still holds the locked file open
+        let mut last_in_flight: Option<OwnedSemaphorePermit> = None;
+        let file = file;
+        let mut guard = DrainGuard {
+            queue: &self,
+            armed: true,
+        };
+        loop {
+            let next = {
+                let mut state = self.state.lock().expect("buffered queue lock");
+                match state.pending.pop() {
+                    Some(write) => Some(write),
+                    None => {
+                        state.running = false;
+                        guard.armed = false;
+                        None
+                    }
+                }
+            };
+            let Some(write) = next else {
+                drop(file);
+                drop(last_in_flight);
+                return;
+            };
+            // drop the previous write's permit now that this write's permit keeps quiesce waiting
+            drop(last_in_flight);
+            let result = file.write_all_at(&write.data, write.offset);
+            if result.is_ok() {
+                wrote.any.store(true, Ordering::Relaxed);
+            }
+            // release pool memory first, then the per-file queue slot, then notify the writer
+            drop(write.data);
+            drop(write.slot);
+            let _ = write.reply.send(result);
+            last_in_flight = Some(write.in_flight);
+        }
+    }
 }
 
 /// What this run's writes to a file have done so far
@@ -98,6 +267,8 @@ impl PartFile {
             direct,
             pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
+            buffered_slots: Arc::new(Semaphore::new(BUFFERED_QUEUE_PAGES as usize)),
+            buffered_queue: Arc::default(),
             wrote: Arc::default(),
         })
     }
@@ -169,27 +340,36 @@ impl PartFile {
         sink: Sink,
         hasher: ChunkHasher,
     ) -> ChunkWriter<'_> {
-        let block = match sink {
+        let (buffer_len, hasher, inline_crc) = match sink {
             Sink::Direct(align) => {
                 debug_assert!(
                     self.direct.is_some(),
                     "a direct sink needs a direct descriptor"
                 );
                 debug_assert_eq!(offset % align.get(), 0, "direct writes start aligned");
-                usize::try_from(align.get()).unwrap_or(BUFFER_ALIGN)
+                let block = usize::try_from(align.get()).unwrap_or(BUFFER_ALIGN);
+                let len = coalesce.max(1).next_multiple_of(block.max(BUFFER_ALIGN));
+                (len, hasher.slot(), None)
             }
-            Sink::Buffered => 1,
+            Sink::Buffered => {
+                let len = coalesce
+                    .clamp(1, BUFFERED_WRITE_MAX)
+                    .next_multiple_of(BUFFER_ALIGN);
+                let (hasher, inline_crc) = split_buffered_hasher(hasher);
+                (len, hasher, inline_crc)
+            }
         };
         ChunkWriter {
             part: self,
             sink,
-            buffer_len: coalesce.max(1).next_multiple_of(block.max(BUFFER_ALIGN)),
+            buffer_len,
             buffer: None,
             filled: 0,
             carry: Vec::new(),
             next_offset: offset,
             pending: Vec::new(),
-            hasher: hasher.slot(),
+            hasher,
+            inline_crc,
         }
     }
 }
@@ -238,6 +418,33 @@ enum HasherSlot {
     Busy(oneshot::Receiver<Box<ChunkHasher>>),
 }
 
+/// Keeps hardware-accelerated CRC32C inline on L1-hot slices when a buffered writer has no
+/// BLAKE3 digest to compute, avoiding a `spawn_blocking` hop per buffer
+fn split_buffered_hasher(hasher: ChunkHasher) -> (Option<HasherSlot>, Option<Crc32c>) {
+    if hasher.blake3.is_none() {
+        (None, hasher.crc)
+    } else {
+        (hasher.slot(), None)
+    }
+}
+
+/// A submitted write awaiting completion
+enum PendingWrite {
+    Direct(JoinHandle<io::Result<()>>),
+    Buffered(oneshot::Receiver<io::Result<()>>),
+}
+
+impl PendingWrite {
+    async fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Direct(handle) => handle.await.map_err(io::Error::other)?,
+            Self::Buffered(reply) => reply
+                .await
+                .map_err(|_| io::Error::other("a buffered write task failed"))?,
+        }
+    }
+}
+
 /// Copies one range's bytes into pool buffers and submits them as positional writes
 pub(crate) struct ChunkWriter<'a> {
     part: &'a PartFile,
@@ -251,8 +458,10 @@ pub(crate) struct ChunkWriter<'a> {
     carry: Vec<u8>,
     /// The offset just past every byte accepted so far (held or submitted)
     next_offset: u64,
-    pending: Vec<JoinHandle<io::Result<()>>>,
+    pending: Vec<PendingWrite>,
     hasher: Option<HasherSlot>,
+    /// Inline CRC32C computed as bytes are copied in, used for buffered writers without BLAKE3
+    inline_crc: Option<Crc32c>,
 }
 
 impl ChunkWriter<'_> {
@@ -283,7 +492,11 @@ impl ChunkWriter<'_> {
                 }
             };
             let take = (self.buffer_len - self.filled).min(data.len());
-            buffer.copy_in(self.filled, &data[..take]);
+            let slice = &data[..take];
+            buffer.copy_in(self.filled, slice);
+            if let Some(crc) = &mut self.inline_crc {
+                *crc = crc.combine(Crc32c::of(slice), take as u64);
+            }
             self.filled += take;
             data = &data[take..];
             if self.filled == self.buffer_len {
@@ -324,6 +537,23 @@ impl ChunkWriter<'_> {
 
     /// Hashes `data` (when this writer hashes) and writes it at `offset` on the blocking pool
     async fn submit(&mut self, data: Bytes, offset: u64, sink: Sink) -> io::Result<()> {
+        let direct = match sink {
+            Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
+            Sink::Buffered => None,
+        };
+        // bound queued buffered writes per file before taking an in-flight permit or hashing
+        let buffered_slot = if direct.is_none() {
+            Some(
+                self.part
+                    .buffered_slots
+                    .clone()
+                    .acquire_many_owned(buffered_pages(data.len()))
+                    .await
+                    .map_err(io::Error::other)?,
+            )
+        } else {
+            None
+        };
         let in_flight = self
             .part
             .in_flight
@@ -342,48 +572,118 @@ impl ChunkWriter<'_> {
         };
         let buffered = self.part.file.clone();
         let wrote = self.part.wrote.clone();
-        let direct = match sink {
-            Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
-            Sink::Buffered => None,
-        };
-        self.pending.push(tokio::task::spawn_blocking(move || {
+        if let Some(direct) = direct {
+            self.pending
+                .push(PendingWrite::Direct(tokio::task::spawn_blocking(
+                    move || {
+                        if let Some((mut hasher, back)) = hasher {
+                            hasher.update(&data);
+                            // the writer may be gone after a failed request; its hash goes with it
+                            let _ = back.send(hasher);
+                        }
+                        let result = match direct.write_all_at(&data, offset) {
+                            Ok(()) => {
+                                wrote.direct.store(true, Ordering::Relaxed);
+                                Ok(())
+                            }
+                            // a file system that refuses this direct write takes it through the cache;
+                            // no direct write ever covers these bytes again unless this range is
+                            // fetched again, and a direct write first drops any cached page it covers
+                            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                                buffered.write_all_at(&data, offset)
+                            }
+                            Err(err) => Err(err),
+                        };
+                        if result.is_ok() {
+                            wrote.any.store(true, Ordering::Relaxed);
+                        }
+                        // the handles go before the in-flight permit: once `quiesce` returns, no write
+                        // still holds the locked file open, so a download that gives up releases its lock
+                        // at once
+                        drop((buffered, direct, data));
+                        drop(in_flight);
+                        result
+                    },
+                )));
+        } else {
+            let slot = buffered_slot.expect("buffered write holds a queue slot");
+            let queue = self.part.buffered_queue.clone();
+            let (reply_tx, reply_rx) = oneshot::channel();
             if let Some((mut hasher, back)) = hasher {
-                hasher.update(&data);
-                // the writer may be gone after a failed request; its hash goes with it
-                let _ = back.send(hasher);
+                tokio::task::spawn_blocking(move || {
+                    // declare `in_flight` before `buffered` so `buffered` drops first on unwind
+                    let in_flight = in_flight;
+                    let buffered = buffered;
+                    hasher.update(&data);
+                    // the writer may be gone after a failed request; its hash goes with it
+                    let _ = back.send(hasher);
+                    queue.enqueue(
+                        buffered,
+                        wrote,
+                        BufferedWrite {
+                            offset,
+                            seq: 0,
+                            data,
+                            reply: reply_tx,
+                            slot,
+                            in_flight,
+                        },
+                    );
+                });
+            } else {
+                queue.enqueue(
+                    buffered,
+                    wrote,
+                    BufferedWrite {
+                        offset,
+                        seq: 0,
+                        data,
+                        reply: reply_tx,
+                        slot,
+                        in_flight,
+                    },
+                );
             }
-            let result = match &direct {
-                Some(direct) => match direct.write_all_at(&data, offset) {
-                    Ok(()) => {
-                        wrote.direct.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    // a file system that refuses this direct write takes it through the cache;
-                    // no direct write ever covers these bytes again unless this range is
-                    // fetched again, and a direct write first drops any cached page it covers
-                    Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
-                        buffered.write_all_at(&data, offset)
-                    }
-                    Err(err) => Err(err),
-                },
-                None => buffered.write_all_at(&data, offset),
-            };
-            if result.is_ok() {
-                wrote.any.store(true, Ordering::Relaxed);
-            }
-            // the handles go before the in-flight permit: once `quiesce` returns, no write still
-            // holds the locked file open, so a download that gives up releases its lock at once
-            drop((buffered, direct, data));
-            drop(in_flight);
-            result
-        }));
+            self.pending.push(PendingWrite::Buffered(reply_rx));
+        }
         // reap finished writes so the list stays short on long ranges
         if self.pending.len() >= 16 {
-            let (done, running): (Vec<_>, Vec<_>) =
-                self.pending.drain(..).partition(JoinHandle::is_finished);
+            let mut running = Vec::with_capacity(self.pending.len());
+            let mut first_error = None;
+            for write in self.pending.drain(..) {
+                match write {
+                    PendingWrite::Direct(handle) if handle.is_finished() => {
+                        let result = handle.await.map_err(io::Error::other).and_then(|done| done);
+                        if let Err(err) = result
+                            && first_error.is_none()
+                        {
+                            first_error = Some(err);
+                        }
+                    }
+                    PendingWrite::Buffered(mut reply) => match reply.try_recv() {
+                        Ok(result) => {
+                            if let Err(err) = result
+                                && first_error.is_none()
+                            {
+                                first_error = Some(err);
+                            }
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            running.push(PendingWrite::Buffered(reply));
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            if first_error.is_none() {
+                                first_error =
+                                    Some(io::Error::other("a buffered write task failed"));
+                            }
+                        }
+                    },
+                    other => running.push(other),
+                }
+            }
             self.pending = running;
-            for handle in done {
-                handle.await.map_err(io::Error::other)??;
+            if let Some(err) = first_error {
+                return Err(err);
             }
         }
         Ok(())
@@ -392,8 +692,8 @@ impl ChunkWriter<'_> {
     /// Waits for this writer's submitted writes, returning the first failure
     pub(crate) async fn settle(&mut self) -> io::Result<()> {
         let mut first = Ok(());
-        for handle in self.pending.drain(..) {
-            let result = handle.await.map_err(io::Error::other).and_then(|done| done);
+        for write in self.pending.drain(..) {
+            let result = write.finish().await;
             if first.is_ok() {
                 first = result;
             }
@@ -409,7 +709,17 @@ impl ChunkWriter<'_> {
         self.carry.clear();
         let settled = self.settle().await;
         // a hash still running belongs to the bytes thrown away
-        self.hasher = hasher.slot();
+        match self.sink {
+            Sink::Buffered => {
+                let (hasher, inline_crc) = split_buffered_hasher(hasher);
+                self.hasher = hasher;
+                self.inline_crc = inline_crc;
+            }
+            Sink::Direct(_) => {
+                self.hasher = hasher.slot();
+                self.inline_crc = None;
+            }
+        }
         settled?;
         self.next_offset = offset;
         Ok(())
@@ -427,7 +737,10 @@ impl ChunkWriter<'_> {
         let settled = self.settle().await;
         result.and(settled)?;
         match self.hasher.take() {
-            None => Ok(ChunkHasher::new(None, false)),
+            None => Ok(ChunkHasher {
+                blake3: None,
+                crc: self.inline_crc,
+            }),
             Some(slot) => Ok(*take_hasher(slot).await?),
         }
     }
@@ -440,5 +753,140 @@ async fn take_hasher(slot: HasherSlot) -> io::Result<Box<ChunkHasher>> {
         HasherSlot::Busy(back) => back
             .await
             .map_err(|_| io::Error::other("a write's hashing task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_buffered_writers_serialize_pwrite_and_preserve_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.part");
+        let chunk = 64 * 1024usize;
+        let chunks = 16usize;
+        let total = (chunk * chunks) as u64;
+        let pool = BufferPool::new(total);
+        let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
+        part.reset(Some(total)).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..chunks {
+            let part = part.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = vec![(i as u8).wrapping_mul(17).wrapping_add(3); chunk];
+                let mut writer = part.writer(
+                    (i * chunk) as u64,
+                    16 * 1024,
+                    Sink::Buffered,
+                    ChunkHasher::new(Some(Hasher::new()), true),
+                );
+                writer.push(&payload[..20_000]).await.unwrap();
+                writer.push(&payload[20_000..]).await.unwrap();
+                let hashed = writer.finish().await.unwrap();
+                assert_eq!(hashed.blake3.unwrap().finalize(), blake3::hash(&payload));
+                assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+                (i, payload)
+            }));
+        }
+
+        let mut expected = vec![0u8; chunk * chunks];
+        for handle in handles {
+            let (i, payload) = handle.await.unwrap();
+            expected[i * chunk..(i + 1) * chunk].copy_from_slice(&payload);
+        }
+        part.quiesce().await;
+        assert_eq!(part.written_mode(), Some(WriteMode::Buffered));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_works_without_blake3_and_releases_slots_before_quiesce() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nohash.part");
+        let block = 16 * 1024usize;
+        let count = 32usize;
+        let total = (block * count) as u64;
+        let pool = BufferPool::new((block * 12) as u64);
+        let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
+        part.reset(Some(total)).unwrap();
+
+        let mut handles = Vec::new();
+        for i in (0..count).rev() {
+            let part = part.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = vec![(i as u8).wrapping_mul(31).wrapping_add(7); block];
+                let with_crc = i % 2 == 0;
+                let mut writer = part.writer(
+                    (i * block) as u64,
+                    block,
+                    Sink::Buffered,
+                    ChunkHasher::new(None, with_crc),
+                );
+                writer.push(&payload).await.unwrap();
+                let hashed = writer.finish().await.unwrap();
+                assert!(hashed.blake3.is_none());
+                if with_crc {
+                    assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+                } else {
+                    assert!(hashed.crc.is_none());
+                }
+                (i, payload)
+            }));
+        }
+
+        let mut expected = vec![0u8; block * count];
+        for handle in handles {
+            let (i, payload) = handle.await.unwrap();
+            expected[i * block..(i + 1) * block].copy_from_slice(&payload);
+        }
+        part.quiesce().await;
+        assert_eq!(
+            part.buffered_slots.available_permits(),
+            BUFFERED_QUEUE_PAGES as usize
+        );
+        assert_eq!(part.written_mode(), Some(WriteMode::Buffered));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_caps_write_size_and_resets_inline_crc_on_rewind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rewind.part");
+        let total = (BUFFERED_WRITE_MAX + 12_345) as u64;
+        let pool = BufferPool::new((BUFFERED_WRITE_MAX * 4) as u64);
+        let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
+        part.reset(Some(total)).unwrap();
+
+        let mut writer = part.writer(
+            0,
+            4 * 1024 * 1024,
+            Sink::Buffered,
+            ChunkHasher::new(None, true),
+        );
+        assert_eq!(writer.buffer_len, BUFFERED_WRITE_MAX);
+
+        let wrong = vec![0xAAu8; 32 * 1024];
+        writer.push(&wrong).await.unwrap();
+        writer.park().await.unwrap();
+        writer
+            .rewind(0, ChunkHasher::new(None, true))
+            .await
+            .unwrap();
+
+        let payload: Vec<u8> = (0..total as usize)
+            .map(|i| (i.wrapping_mul(29) ^ (i >> 8)) as u8)
+            .collect();
+        writer.push(&payload[..100_000]).await.unwrap();
+        writer.park().await.unwrap();
+        writer.push(&payload[100_000..]).await.unwrap();
+        let hashed = writer.finish().await.unwrap();
+        assert!(hashed.blake3.is_none());
+        assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+        part.quiesce().await;
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }
