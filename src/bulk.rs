@@ -760,7 +760,7 @@ pub fn join_parts(
     }
     let partial = with_suffix(dest, PARTIAL_SUFFIX);
     // held until the rename, so two joins of the same file never write one partial
-    let out = open_locked(&partial, "download of the same file")?;
+    let out = Arc::new(open_locked(&partial, "download of the same file")?);
     out.set_len(0)?;
     // parts are opened by the copy threads, so a join holds at most one descriptor per thread
     // however many parts it has
@@ -776,6 +776,10 @@ pub fn join_parts(
             .ok_or_else(|| eyre!("the parts of {} overflow a file", dest.display()))?;
     }
     out.set_len(offset)?;
+    // declared after `out` so the tmpfs reservation drops before the locked descriptor, while
+    // staying alive across every scoped copy thread
+    let _tmpfs_guard = crate::writer::reserve_tmpfs_file(&out, offset)
+        .wrap_err_with(|| format!("reserving space for {}", partial.display()))?;
     let next = AtomicUsize::new(0);
     let copy = || -> Result<()> {
         while let Some(&(path, at, len)) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -826,6 +830,7 @@ pub fn join_parts(
     }
     std::fs::rename(&partial, dest)
         .wrap_err_with(|| format!("moving {} into place", partial.display()))?;
+    drop(_tmpfs_guard);
     drop(out);
     Ok(())
 }

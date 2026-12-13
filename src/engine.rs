@@ -76,6 +76,9 @@ pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
 /// check it (a SHA-256, or a BLAKE3 whose chunk hashes are not all known), so that read finds
 /// the pages it just wrote. The file's unaligned last block is always written through the
 /// cache. [`DownloadReport::write_mode`] says which mode a download used
+///
+/// [`WriteMode::Mmap`] is an opt-in for downloads into a Linux tmpfs (such as `/dev/shm`), which
+/// has no direct I/O; see its own documentation for when it applies and the risk it carries
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
@@ -85,6 +88,29 @@ pub enum WriteMode {
     /// Through the page cache, dropping each file's pages once it is finished (with
     /// [`FetchConfig::drop_page_cache`])
     Buffered,
+    /// Copied by every range worker into one shared memory mapping of the file, on Linux tmpfs
+    /// only
+    ///
+    /// On tmpfs, `pwrite` holds the file's exclusive write lock, so a single large file written
+    /// through the page cache tops out at about one core's copy rate (around 2.2 GiB/s); copies
+    /// from bounded 512 KiB pool buffers into disjoint parts of a `MAP_SHARED` mapping run on
+    /// every core at once.
+    ///
+    /// A ranged download maps its file only on Linux, when the file is on tmpfs, is not empty,
+    /// and tmpfs has room for every byte not yet allocated across concurrent mapped and buffered
+    /// downloads (including checkpoint files) in this process on that filesystem plus 64 MiB.
+    /// Anywhere else (another file system or OS, too little free space, a failed `mmap`), and for
+    /// downloads streamed in one response, it writes as [`WriteMode::Buffered`] does, which
+    /// [`DownloadReport::write_mode`] then reports.
+    ///
+    /// The risk: a mapped page that tmpfs has no room for when it is first written raises
+    /// `SIGBUS`, which kills the process rather than failing the download. Concurrent downloads
+    /// in this process share a per-filesystem tmpfs reservation (a buffered download or fallback
+    /// that would encroach on a live mapping's reserved space fails with storage-full instead of
+    /// writing), so only an unrelated process filling the same tmpfs while it runs (or a tmpfs
+    /// size lowered with `mount -o remount`) can crash it; so can another process truncating the
+    /// locked `.blob-beam.part` file
+    Mmap,
 }
 
 impl FromStr for WriteMode {
@@ -94,7 +120,8 @@ impl FromStr for WriteMode {
         match text {
             "direct" => Ok(Self::Direct),
             "buffered" => Ok(Self::Buffered),
-            other => bail!("a write mode is `direct` or `buffered`, not `{other}`"),
+            "mmap" => Ok(Self::Mmap),
+            other => bail!("a write mode is `direct`, `buffered` or `mmap`, not `{other}`"),
         }
     }
 }
@@ -104,6 +131,7 @@ impl fmt::Display for WriteMode {
         f.write_str(match self {
             Self::Direct => "direct",
             Self::Buffered => "buffered",
+            Self::Mmap => "mmap",
         })
     }
 }
@@ -121,14 +149,15 @@ pub struct FetchConfig {
     pub min_parallel_size: u64,
     /// Retry and backoff settings
     pub retry: RetryPolicy,
-    /// Bytes coalesced per positional write (direct writes use the full size; buffered writes
-    /// cap at 512 KiB)
+    /// Bytes coalesced per positional write (direct writes use the full size; buffered and
+    /// mapped writes cap at 512 KiB)
     pub write_buffer: NonZeroUsize,
     /// How often completed chunks are synced and recorded in the resume state
     pub checkpoint_interval: Duration,
     /// Drop downloaded bytes from the page cache once nothing reads them back
     pub drop_page_cache: bool,
-    /// Whether ranged downloads write around the page cache
+    /// Whether ranged downloads write around the page cache, through it, or (on Linux tmpfs)
+    /// through a shared mapping
     pub write_mode: WriteMode,
 }
 
@@ -312,9 +341,10 @@ pub struct DownloadReport {
     pub retries: u64,
     /// The digest checked, if any
     pub verified: Option<String>,
-    /// How this run wrote the file: [`WriteMode::Direct`] if any write went around the page
-    /// cache, else [`WriteMode::Buffered`]; `None` when it wrote nothing (a file already in
-    /// place, an empty one, or a resume that found every chunk done)
+    /// How this run wrote the file: [`WriteMode::Mmap`] if any write went through a mapping,
+    /// else [`WriteMode::Direct`] if any went around the page cache, else
+    /// [`WriteMode::Buffered`]; `None` when it wrote nothing (a file already in place, an empty
+    /// one, or a resume that found every chunk done)
     pub write_mode: Option<WriteMode>,
     /// The remote objects the file was made of: 1, or a joined file's part count
     pub sources: usize,
@@ -1203,6 +1233,7 @@ impl Fetcher {
                 // a failed attempt's writes have all landed before the part is cut back
                 part.quiesce().await;
                 part.reset(expected)?;
+                part.reserve_buffered(expected)?;
                 let mut writer = part.writer(
                     0,
                     self.inner.config.write_buffer.get(),
@@ -1460,6 +1491,13 @@ impl Fetcher {
             });
         }
 
+        let has_gcs_crc = segments
+            .iter()
+            .any(|segment| matches!(segment.meta.version, SourceVersion::Gcs(_)));
+        let checkpoint_reserve =
+            checkpoint_storage_bound(&state, plan.count(), tree.is_some(), has_gcs_crc)?;
+        // held on `part` across `part.unmap()` until `part` drops after all checkpoint writes end
+        part.reserve_checkpoint(checkpoint_reserve)?;
         let reads_back = verification.digest().is_some() && tree.is_none();
         let sink = match (self.inner.config.write_mode, part.direct_align()) {
             (WriteMode::Direct, Some(align))
@@ -1469,8 +1507,12 @@ impl Fetcher {
             {
                 Sink::Direct(align)
             }
+            (WriteMode::Mmap, _) => part.map_shared(total).unwrap_or(Sink::Buffered),
             _ => Sink::Buffered,
         };
+        if matches!(sink, Sink::Buffered) {
+            part.reserve_buffered(Some(total))?;
+        }
 
         state
             .chunk_crc32c
@@ -1548,6 +1590,9 @@ impl Fetcher {
         // an aborted worker may have left writes on the blocking pool; they land before the
         // error goes up, so nothing writes into the part once this download has given up
         part.quiesce().await;
+        // every mapped write has let the mapping go, so this unmaps before the file is checked,
+        // renamed or removed
+        part.unmap();
         // every sender is gone now, so the checkpointer records what finished and exits
         let checkpoint = checkpointer
             .await
@@ -2175,7 +2220,7 @@ async fn checkpoint_loop(
     Ok(checkpoint)
 }
 
-async fn persist(part: &PartFile, checkpoint: &mut Checkpoint, path: &Path) -> Result<()> {
+async fn persist(part: &Arc<PartFile>, checkpoint: &mut Checkpoint, path: &Path) -> Result<()> {
     part.sync().await.wrap_err("syncing the partial download")?;
     checkpoint.state.set_completed(&checkpoint.flags);
     checkpoint
@@ -2183,10 +2228,36 @@ async fn persist(part: &PartFile, checkpoint: &mut Checkpoint, path: &Path) -> R
         .set_chunk_hashes(&checkpoint.flags, &checkpoint.hashes);
     let snapshot = checkpoint.state.clone();
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || snapshot.save_atomic(&path))
-        .await?
-        .wrap_err("writing resume state")?;
+    // keep the part locked and its checkpoint reservation alive until `save_atomic` finishes even
+    // if the download future is cancelled mid-save
+    let locked = part.clone();
+    tokio::task::spawn_blocking(move || {
+        let saved = snapshot.save_atomic(&path);
+        drop(locked);
+        saved
+    })
+    .await?
+    .wrap_err("writing resume state")?;
     Ok(())
+}
+
+/// Upper bound for two copies of `<dest>.blob-beam.state.json` (the existing file plus the
+/// replacement temp file during `write_atomic`) on the same filesystem, measuring the actual
+/// serialized sources and validators
+fn checkpoint_storage_bound(
+    state: &ResumeState,
+    chunks: u64,
+    has_blake3: bool,
+    has_gcs_crc: bool,
+) -> Result<u64> {
+    let sources_bytes = serde_json::to_vec_pretty(&state.sources)
+        .wrap_err("measuring resume state sources")?
+        .len() as u64;
+    let base = sources_bytes.saturating_add(64 * 1024);
+    let per_chunk = 64u64 + if has_blake3 { 320 } else { 0 } + if has_gcs_crc { 64 } else { 0 };
+    Ok(base
+        .saturating_add(chunks.saturating_mul(per_chunk))
+        .saturating_mul(2))
 }
 
 /// Removes a file, treating "already gone" as success
@@ -2330,9 +2401,46 @@ mod tests {
 
     #[test]
     fn write_modes_parse_and_print() {
-        for mode in [WriteMode::Direct, WriteMode::Buffered] {
+        for mode in [WriteMode::Direct, WriteMode::Buffered, WriteMode::Mmap] {
             assert_eq!(mode.to_string().parse::<WriteMode>().unwrap(), mode);
         }
         assert!("o_direct".parse::<WriteMode>().is_err());
+    }
+
+    #[test]
+    fn checkpoint_storage_bound_covers_long_sources_validators_and_two_copies() {
+        let long_path = "a".repeat(4096);
+        let long_etag = format!("\"{}\"", "e".repeat(2048));
+        let sources: Vec<SourceRecord> = (0..16)
+            .map(|i| {
+                let url =
+                    RedactedUrl::parse(&format!("https://example.test/{i}/{long_path}")).unwrap();
+                SourceRecord::new(
+                    &url,
+                    1 << 20,
+                    Validator {
+                        etag: Some(long_etag.clone()),
+                        last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+                    },
+                )
+            })
+            .collect();
+        let mut state = ResumeState::new(sources, 4096);
+        let chunks = 64u64;
+        // populate worst-case checkerboard runs, BLAKE3 hashes, and GCS CRCs
+        let flags: Vec<bool> = (0..chunks).map(|i| i % 2 == 0).collect();
+        let hash = PartHash::whole(b"chunk");
+        let hashes: Vec<Option<PartHash>> = flags.iter().map(|&d| d.then_some(hash)).collect();
+        state.set_completed(&flags);
+        state.set_chunk_hashes(&flags, &hashes);
+        for i in 0..chunks {
+            state.chunk_crc32c.insert(i, Crc32c::of(b"test"));
+        }
+        let actual_two_copies = (serde_json::to_vec_pretty(&state).unwrap().len() as u64) * 2;
+        let bound = checkpoint_storage_bound(&state, chunks, true, true).unwrap();
+        assert!(
+            bound >= actual_two_copies,
+            "bound {bound} must cover two serialized state copies ({actual_two_copies})"
+        );
     }
 }

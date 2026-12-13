@@ -1,4 +1,4 @@
-//! The download write path: direct and buffered writes, BLAKE3 hashed in memory and resumed
+//! The download write path: direct, buffered and mapped writes, BLAKE3 hashed in memory and resumed
 //! chunks hashed again from disk, small files beside large ones, and joined files
 
 use std::num::NonZeroUsize;
@@ -902,4 +902,255 @@ async fn kept_parts_are_copied_into_joined_files_in_parallel_and_checked() {
     // only b's parts were needed this time
     assert_eq!(report.files.len(), 2);
     assert!(report.files.iter().all(|file| file.sources == 1));
+}
+
+/// A fetcher on the test config that asks for mapped writes, with `concurrency` range workers
+fn mapped_fetcher(concurrency: usize) -> blob_beam::Fetcher {
+    let mut mapped = config();
+    mapped.write_mode = WriteMode::Mmap;
+    mapped.concurrency = NonZeroUsize::new(concurrency).unwrap();
+    fetcher(mapped).0
+}
+
+/// Whether `dir` is on a Linux tmpfs, where mapped writes apply
+#[cfg(target_os = "linux")]
+fn on_tmpfs(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a zeroed statfs is a valid value of the plain C struct
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is NUL-terminated and `stat` is a writable statfs
+    let found = unsafe { libc::statfs(path.as_ptr(), &mut stat) } == 0;
+    found && stat.f_type == libc::TMPFS_MAGIC
+}
+
+#[cfg(target_os = "linux")]
+fn on_tmpfs_with_room(dir: &Path, min_bytes: u64) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !on_tmpfs(dir) {
+        return false;
+    }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a zeroed statvfs is a valid value of the plain C struct
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is NUL-terminated and `vfs` is a writable statvfs
+    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+        return false;
+    }
+    fn widen<T: TryInto<u64>>(value: T) -> Option<u64> {
+        value.try_into().ok()
+    }
+    let avail = widen(vfs.f_bavail)
+        .zip(widen(vfs.f_frsize))
+        .map_or(0, |(blocks, size)| blocks.saturating_mul(size));
+    // production requires unallocated bytes + 64 MiB headroom
+    avail >= min_bytes.saturating_add(64 << 20)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_tmpfs_with_room(_dir: &Path, _min_bytes: u64) -> bool {
+    false
+}
+
+/// A temporary directory on `/dev/shm`, when that is a Linux tmpfs with room for the test files
+/// plus the 64 MiB headroom mapped writes require
+fn shm_dir() -> Option<tempfile::TempDir> {
+    let dir = tempfile::tempdir_in("/dev/shm").ok()?;
+    if on_tmpfs_with_room(dir.path(), 16 << 20) {
+        Some(dir)
+    } else {
+        eprintln!("skipped: /dev/shm is not a tmpfs with enough headroom here");
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_writes_on_tmpfs_land_exact_bytes_with_blake3_and_read_back_digests() {
+    let Some(dir) = shm_dir() else { return };
+    let server = TestServer::start().await;
+    let fetcher = mapped_fetcher(4);
+    // whole chunks, then an odd tail
+    for (name, len) in [
+        ("aligned", 8 * CHUNK as usize),
+        ("tail", 13 * CHUNK as usize + 4097),
+    ] {
+        let path = format!("/bucket/{name}.bin");
+        let body = data(len, len as u64);
+        server.put(&path, body.clone(), Some(ETAG));
+        let dest = dir.path().join(format!("{name}.bin"));
+        let report = fetcher
+            .download(&job(&server.url(&path), &dest, blake(&body)))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body, "{name}");
+        assert_eq!(report.write_mode, Some(WriteMode::Mmap), "{name}");
+        assert_eq!(
+            report.verified,
+            Some(format!("blake3:{}", Blake3Hex::digest(&body)))
+        );
+        let (part, state) = part_paths(&dest);
+        assert!(!part.exists() && !state.exists());
+    }
+
+    // a SHA-256 reads the mapped file back through the same pages
+    let body = data(9 * CHUNK as usize + 11, 31);
+    server.put("/bucket/s.bin", body.clone(), Some(ETAG));
+    let dest = dir.path().join("s.bin");
+    let sha = Verification::Digest(ExpectedDigest::Sha256(Sha256Hex::digest(&body)));
+    let report = fetcher
+        .download(&job(&server.url("/bucket/s.bin"), &dest, sha))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(report.write_mode, Some(WriteMode::Mmap));
+
+    // a corrupted byte fails the BLAKE3 and never reaches dest
+    let mut corrupted = body.clone();
+    corrupted[4 * CHUNK as usize + 3] ^= 0x10;
+    server.put("/bucket/c.bin", corrupted, Some(ETAG));
+    let dest = dir.path().join("c.bin");
+    let err = fetcher
+        .download(&job(&server.url("/bucket/c.bin"), &dest, blake(&body)))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not match its blake3"),
+        "{err:#}"
+    );
+    assert!(!dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_writes_keep_bytes_across_mid_chunk_retries_and_refetch_whole_chunks() {
+    let Some(dir) = shm_dir() else { return };
+    let server = TestServer::start().await;
+    let body = data(10 * CHUNK as usize + 999, 32);
+    let path = "/bucket/retry.bin";
+    server.put(path, body.clone(), Some(ETAG));
+    // a connection cut mid-chunk resumes after the bytes that arrived, and a body that sent
+    // every byte but failed is fetched again from the chunk's start
+    server.fault(path, Some(2 * CHUNK), Fault::DropAfter(20_000), 1);
+    server.fault(path, Some(6 * CHUNK), Fault::UnterminatedChunked, 1);
+    let dest = dir.path().join("retry.bin");
+    let report = mapped_fetcher(4)
+        .download(&job(&server.url(path), &dest, blake(&body)))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!(report.write_mode, Some(WriteMode::Mmap));
+    assert!(report.retries >= 2, "{report:?}");
+    let starts = range_starts(&server, path);
+    assert!(starts.contains(&(2 * CHUNK + 20_000)), "{starts:?}");
+    assert_eq!(
+        starts.iter().filter(|&&start| start == 6 * CHUNK).count(),
+        2,
+        "{starts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mapped_download_resumes_and_refetches_a_changed_chunk() {
+    let Some(dir) = shm_dir() else { return };
+    let server = TestServer::start().await;
+    let body = data(11 * CHUNK as usize + 300, 33);
+    let path = "/bucket/r.bin";
+    server.put(path, body.clone(), Some(ETAG));
+    let dest = dir.path().join("r.bin");
+
+    // one mapped worker stops at chunk 5
+    server.fault(
+        path,
+        Some(5 * CHUNK),
+        Fault::Status {
+            status: 403,
+            retry_after: None,
+        },
+        1,
+    );
+    assert!(
+        mapped_fetcher(1)
+            .download(&job(&server.url(path), &dest, blake(&body)))
+            .await
+            .is_err()
+    );
+    let (part, state_path) = part_paths(&dest);
+    assert_eq!(
+        ResumeState::load(&state_path).unwrap().completed,
+        vec![[0, 4]]
+    );
+    tamper(&part, 2 * CHUNK + 5);
+
+    server.clear_log();
+    let report = mapped_fetcher(4)
+        .download(&job(&server.url(path), &dest, blake(&body)))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert_eq!((report.chunks_resumed, report.chunks_total), (4, 12));
+    assert_eq!(report.write_mode, Some(WriteMode::Mmap));
+    assert_eq!(
+        range_starts(&server, path),
+        [2].into_iter()
+            .chain(5..12)
+            .map(|i| i * CHUNK)
+            .collect::<Vec<_>>()
+    );
+    assert!(!part.exists() && !state_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_gcs_downloads_check_crc32c_per_chunk() {
+    use blob_beam::checksum::Crc32c;
+
+    let Some(dir) = shm_dir() else { return };
+    let body = data(7 * CHUNK as usize + 5, 34);
+    let served = body.clone();
+    let server = crate::mock_gcs::server(move |req| {
+        let crc = if req.path().contains("bad") {
+            Crc32c::of(b"other")
+        } else {
+            Crc32c::of(&served)
+        };
+        Some(crate::mock_gcs::object(req, &served, 17, crc))
+    })
+    .await;
+    let transport =
+        blob_beam::Transport::with_gcs_emulator(transport_config(), server.addr).unwrap();
+    let mut mapped = config();
+    mapped.write_mode = WriteMode::Mmap;
+    let fetcher =
+        blob_beam::Fetcher::with_transport(transport, mapped, blob_beam::engine::silent());
+
+    let good = crate::mock_gcs::job("good", &dir.path().join("good"), None);
+    let report = fetcher.download(&good).await.unwrap();
+    assert_eq!(std::fs::read(&good.dest).unwrap(), body);
+    assert_eq!(report.write_mode, Some(WriteMode::Mmap));
+    assert!(report.chunks_total > 1, "{report:?}");
+
+    let bad = crate::mock_gcs::job("bad", &dir.path().join("bad"), None);
+    let err = fetcher.download(&bad).await.unwrap_err();
+    assert!(format!("{err:#}").contains("CRC32C"), "{err:#}");
+    assert!(!bad.dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_writes_fall_back_to_the_page_cache_off_tmpfs() {
+    let server = TestServer::start().await;
+    let dir = direct_dir();
+    let body = data(9 * CHUNK as usize + 77, 35);
+    server.put("/bucket/f.bin", body.clone(), Some(ETAG));
+    let dest = dir.path().join("f.bin");
+    let report = mapped_fetcher(4)
+        .download(&job(&server.url("/bucket/f.bin"), &dest, blake(&body)))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    let expected = if on_tmpfs_with_room(dir.path(), body.len() as u64) {
+        WriteMode::Mmap
+    } else {
+        WriteMode::Buffered
+    };
+    assert_eq!(report.write_mode, Some(expected));
 }

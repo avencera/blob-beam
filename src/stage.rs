@@ -361,6 +361,8 @@ pub async fn pull_stage(
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = with_suffix(path, PARTIAL_SUFFIX);
     let mut file = open_locked(&tmp, "download of the same file")?;
+    let _tmpfs_guard = crate::writer::reserve_tmpfs_bytes(&file, data.len() as u64)
+        .wrap_err_with(|| format!("reserving space for {}", tmp.display()))?;
     file.set_len(0)
         .and_then(|()| file.write_all(data))
         .and_then(|()| file.sync_data())
