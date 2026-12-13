@@ -49,7 +49,10 @@ use crate::pool::{BUFFER_ALIGN, BufferPool};
 use crate::retry::{AttemptError, GaveUp, RetryNotice, RetryPolicy, retry};
 use crate::source::RemoteObject;
 use crate::state::{ResumeState, SourceRecord, SourceVersion, Validator};
-use crate::transport::{LaneCap, ObjectReply, RequestSlot, Transport, TransportConfig};
+use crate::transport::{
+    LaneCap, LaneGate, LaneShare, ObjectReply, RequestSlot, Transport, TransportConfig,
+    WorkerDemandGuard,
+};
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
 use crate::writer::{ChunkHasher, ChunkWriter, PartFile, Sink};
 
@@ -633,7 +636,7 @@ impl Fetcher {
     }
 
     /// Probes `object`, holding each request's slot under `lane` as well as the budget
-    async fn probe(&self, object: &RemoteObject, lane: Option<&Arc<LaneCap>>) -> Result<Probe> {
+    async fn probe(&self, object: &RemoteObject, lane: Option<&LaneGate>) -> Result<Probe> {
         self.with_retries(object.url(), None, || self.probe_once(object, lane))
             .await
     }
@@ -662,7 +665,8 @@ impl Fetcher {
         verification: &Verification,
         lane: Option<&Arc<LaneCap>>,
     ) -> Result<Option<ProbedSource>> {
-        Ok(match self.probe(object, lane).await? {
+        let gate = lane.cloned().map(LaneGate::Cap);
+        Ok(match self.probe(object, gate.as_ref()).await? {
             Probe::Known(meta) if meta.ranges_are_safe(verification) => Some(ProbedSource {
                 object: object.clone(),
                 meta,
@@ -674,13 +678,13 @@ impl Fetcher {
     async fn probe_once(
         &self,
         object: &RemoteObject,
-        lane: Option<&Arc<LaneCap>>,
+        lane: Option<&LaneGate>,
     ) -> Result<Probe, AttemptError> {
         let client = self.inner.transport.client();
         let slot = self
             .inner
             .transport
-            .request_slot(lane)
+            .request_slot_in(lane)
             .await
             .map_err(AttemptError::Fatal)?;
         if let Some((identity, selection)) = object.gcs() {
@@ -840,16 +844,26 @@ impl Fetcher {
             }
         }
 
+        let estimated_demand = job
+            .size
+            .map_or(self.inner.config.concurrency.get(), |size| {
+                let chunk = self.inner.config.chunk_size_for(size).max(1);
+                size.div_ceil(chunk)
+                    .clamp(1, self.inner.config.concurrency.get() as u64) as usize
+            });
+        let share = lane.map(|cap| cap.join(estimated_demand));
+        let gate = share.as_ref().cloned().map(LaneGate::Share);
+
         // a small file of known size is one GET: no probe, no ranges, nothing to resume
         let probe = match job.size {
             Some(size) if size <= self.inner.config.min_parallel_size => {
                 if job.object.gcs().is_some() && self.transport().config().gcs_transport.grpc() {
-                    Some(self.probe(&job.object, lane).await?)
+                    Some(self.probe(&job.object, gate.as_ref()).await?)
                 } else {
                     None
                 }
             }
-            _ => Some(self.probe(&job.object, lane).await?),
+            _ => Some(self.probe(&job.object, gate.as_ref()).await?),
         };
         let remote_total = match &probe {
             None => job.size,
@@ -876,7 +890,7 @@ impl Fetcher {
         let (size, outcome) = match probe {
             None => {
                 let size = self
-                    .stream_whole(job, &part, None, job.size, lane, &stats)
+                    .stream_whole(job, &part, None, job.size, share.as_ref(), &stats)
                     .await?;
                 (size, RangeOutcome::streamed())
             }
@@ -886,7 +900,14 @@ impl Fetcher {
                 total,
             }) => {
                 let size = self
-                    .stream_whole(job, &part, Some((response, slot)), total, lane, &stats)
+                    .stream_whole(
+                        job,
+                        &part,
+                        Some((response, slot)),
+                        total,
+                        share.as_ref(),
+                        &stats,
+                    )
                     .await?;
                 (size, RangeOutcome::streamed())
             }
@@ -897,7 +918,7 @@ impl Fetcher {
             }
             Some(Probe::Known(meta)) if !meta.ranges_are_safe(&job.verification) => {
                 let size = self
-                    .stream_whole(job, &part, None, Some(meta.total), lane, &stats)
+                    .stream_whole(job, &part, None, Some(meta.total), share.as_ref(), &stats)
                     .await?;
                 (size, RangeOutcome::streamed())
             }
@@ -909,11 +930,21 @@ impl Fetcher {
                     offset: 0,
                 }];
                 let outcome = self
-                    .download_ranges(&paths, &part, segments, &job.verification, lane, &stats)
+                    .download_ranges(
+                        &paths,
+                        &part,
+                        segments,
+                        &job.verification,
+                        share.as_ref(),
+                        &stats,
+                    )
                     .await?;
                 (total, outcome)
             }
         };
+        // release this file's fair-share membership before local verification and rename
+        drop(gate);
+        drop(share);
         if let Some(expected) = job.size
             && expected != size
         {
@@ -992,8 +1023,23 @@ impl Fetcher {
             part.reset(Some(0))?;
             RangeOutcome::streamed()
         } else {
-            self.download_ranges(&paths, &part, segments, &job.verification, lane, &stats)
-                .await?
+            let chunk = self.inner.config.chunk_size_for(size).max(1);
+            let estimated_demand =
+                size.div_ceil(chunk)
+                    .clamp(1, self.inner.config.concurrency.get() as u64) as usize;
+            let share = lane.map(|cap| cap.join(estimated_demand));
+            let outcome = self
+                .download_ranges(
+                    &paths,
+                    &part,
+                    segments,
+                    &job.verification,
+                    share.as_ref(),
+                    &stats,
+                )
+                .await?;
+            drop(share);
+            outcome
         };
         let write_mode = part.written_mode();
         self.finalize(&paths, &first, &job.verification, outcome.digest, part)
@@ -1106,14 +1152,17 @@ impl Fetcher {
         part: &PartFile,
         mut first: Option<(Response, RequestSlot)>,
         total: Option<u64>,
-        lane: Option<&Arc<LaneCap>>,
+        lane: Option<&Arc<LaneShare>>,
         stats: &RunStats,
     ) -> Result<u64> {
+        let _worker_demand = lane.map(|share| share.enter_active(1));
+        let gate = lane.cloned().map(LaneGate::Share);
         // a stream is never resumed, so no state may outlive it
         remove_if_exists(&PartPaths::for_dest(&job.dest).state)?;
         let client = self.inner.transport.client();
         self.with_retries(job.object.url(), Some(stats), || {
             let first = first.take();
+            let gate = gate.as_ref();
             async move {
                 let (mut response, _slot, snapshot) = match first {
                     Some((response, slot)) => (response, slot, None),
@@ -1121,7 +1170,7 @@ impl Fetcher {
                         let slot = self
                             .inner
                             .transport
-                            .request_slot(lane)
+                            .request_slot_in(gate)
                             .await
                             .map_err(AttemptError::Fatal)?;
                         let (response, snapshot) = self
@@ -1302,7 +1351,7 @@ impl Fetcher {
         part: &Arc<PartFile>,
         segments: Vec<Segment>,
         verification: &Verification,
-        lane: Option<&Arc<LaneCap>>,
+        lane: Option<&Arc<LaneShare>>,
         stats: &Arc<RunStats>,
     ) -> Result<RangeOutcome> {
         let source = segments[0].object.url().clone();
@@ -1451,6 +1500,10 @@ impl Fetcher {
             self.inner.config.checkpoint_interval,
         ));
 
+        let mut demand_guards: Vec<Option<WorkerDemandGuard>> = match lane {
+            Some(share) => share.enter_active(workers).into_iter().map(Some).collect(),
+            None => (0..workers).map(|_| None).collect(),
+        };
         let task = Arc::new(RangeTask {
             fetcher: self.clone(),
             segments,
@@ -1461,11 +1514,11 @@ impl Fetcher {
             stats: stats.clone(),
             sink,
             tree,
-            lane: lane.cloned(),
+            lane: lane.cloned().map(LaneGate::Share),
         });
         let mut set = JoinSet::new();
-        for _ in 0..workers {
-            set.spawn(task.clone().run());
+        for guard in demand_guards.drain(..) {
+            set.spawn(task.clone().run(guard));
         }
         drop(task);
         let mut first_error = None;
@@ -1646,23 +1699,27 @@ struct RangeTask {
     sink: Sink,
     /// The file's BLAKE3 tree, when chunks are hashed as they arrive
     tree: Option<PartTree>,
-    lane: Option<Arc<LaneCap>>,
+    lane: Option<LaneGate>,
 }
 
 impl RangeTask {
-    async fn run(self: Arc<Self>) -> Result<()> {
+    async fn run(self: Arc<Self>, mut demand: Option<WorkerDemandGuard>) -> Result<()> {
         loop {
             let next = self.queue.lock().expect("queue lock").pop_front();
             let Some(index) = next else {
                 return Ok(());
             };
-            let hash = self.download_chunk(index).await?;
+            let hash = self.download_chunk(index, demand.as_mut()).await?;
             // the checkpointer only goes away once every worker is done
             let _ = self.done.send(ChunkEvent::Complete(index, hash));
         }
     }
 
-    async fn download_chunk(&self, index: u64) -> Result<ChunkDigest> {
+    async fn download_chunk(
+        &self,
+        index: u64,
+        mut demand: Option<&mut WorkerDemandGuard>,
+    ) -> Result<ChunkDigest> {
         let chunk = self.plan.chunk(index);
         let range = chunk.range;
         let segment = &self.segments[chunk.segment];
@@ -1690,7 +1747,7 @@ impl RangeTask {
                     .fetcher
                     .inner
                     .transport
-                    .request_slot(self.lane.as_ref())
+                    .request_slot_in(self.lane.as_ref())
                     .await?;
                 let fetched = self
                     .fetch_range(chunk.segment, remaining, &mut writer)
@@ -1736,7 +1793,13 @@ impl RangeTask {
                             writer.next_offset() - segment.offset
                         ),
                     });
+                    if let Some(guard) = demand.as_deref_mut() {
+                        guard.pause();
+                    }
                     tokio::time::sleep(delay).await;
+                    if let Some(guard) = demand.as_deref_mut() {
+                        guard.resume();
+                    }
                 }
             }
         }
