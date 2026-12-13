@@ -6,6 +6,8 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-12
+
 ### Changed
 
 - Scaled GCS gRPC transport pools up to 32 channels (8 streams per channel) and up to 32 control
@@ -336,7 +338,8 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/avencera/blob-beam/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/avencera/blob-beam/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/avencera/blob-beam/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/avencera/blob-beam/compare/v0.4.0...v0.4.1
