@@ -59,6 +59,9 @@ pub(crate) struct PartFile {
     pool: BufferPool,
     /// One permit per write submitted to the blocking pool and not yet landed
     in_flight: Arc<Semaphore>,
+    /// Serializes buffered `pwrite` calls on this file so concurrent range workers do not
+    /// contend on the kernel's exclusive per-inode write lock (`i_rwsem` on Linux `tmpfs`/ext4)
+    buffered_write: Arc<Semaphore>,
     /// Whether any write has landed, and whether any went around the page cache
     wrote: Arc<Wrote>,
 }
@@ -98,6 +101,7 @@ impl PartFile {
             direct,
             pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
+            buffered_write: Arc::new(Semaphore::new(1)),
             wrote: Arc::default(),
         })
     }
@@ -346,14 +350,14 @@ impl ChunkWriter<'_> {
             Sink::Direct(_) => self.part.direct.as_ref().map(|direct| direct.file.clone()),
             Sink::Buffered => None,
         };
-        self.pending.push(tokio::task::spawn_blocking(move || {
-            if let Some((mut hasher, back)) = hasher {
-                hasher.update(&data);
-                // the writer may be gone after a failed request; its hash goes with it
-                let _ = back.send(hasher);
-            }
-            let result = match &direct {
-                Some(direct) => match direct.write_all_at(&data, offset) {
+        if let Some(direct) = direct {
+            self.pending.push(tokio::task::spawn_blocking(move || {
+                if let Some((mut hasher, back)) = hasher {
+                    hasher.update(&data);
+                    // the writer may be gone after a failed request; its hash goes with it
+                    let _ = back.send(hasher);
+                }
+                let result = match direct.write_all_at(&data, offset) {
                     Ok(()) => {
                         wrote.direct.store(true, Ordering::Relaxed);
                         Ok(())
@@ -365,18 +369,53 @@ impl ChunkWriter<'_> {
                         buffered.write_all_at(&data, offset)
                     }
                     Err(err) => Err(err),
-                },
-                None => buffered.write_all_at(&data, offset),
-            };
-            if result.is_ok() {
-                wrote.any.store(true, Ordering::Relaxed);
-            }
-            // the handles go before the in-flight permit: once `quiesce` returns, no write still
-            // holds the locked file open, so a download that gives up releases its lock at once
-            drop((buffered, direct, data));
-            drop(in_flight);
-            result
-        }));
+                };
+                if result.is_ok() {
+                    wrote.any.store(true, Ordering::Relaxed);
+                }
+                // the handles go before the in-flight permit: once `quiesce` returns, no write
+                // still holds the locked file open, so a download that gives up releases its lock
+                // at once
+                drop((buffered, direct, data));
+                drop(in_flight);
+                result
+            }));
+        } else {
+            let buffered_write = self.part.buffered_write.clone();
+            self.pending.push(tokio::spawn(async move {
+                // declare `in_flight` first so `buffered` drops before it if this task exits early
+                let in_flight = in_flight;
+                let buffered = buffered;
+                let data = if let Some((mut hasher, back)) = hasher {
+                    tokio::task::spawn_blocking(move || {
+                        hasher.update(&data);
+                        // the writer may be gone after a failed request; its hash goes with it
+                        let _ = back.send(hasher);
+                        data
+                    })
+                    .await
+                    .map_err(io::Error::other)?
+                } else {
+                    data
+                };
+                let write_permit = buffered_write
+                    .acquire_owned()
+                    .await
+                    .map_err(io::Error::other)?;
+                tokio::task::spawn_blocking(move || {
+                    let result = buffered.write_all_at(&data, offset);
+                    if result.is_ok() {
+                        wrote.any.store(true, Ordering::Relaxed);
+                    }
+                    drop((buffered, data));
+                    drop(write_permit);
+                    drop(in_flight);
+                    result
+                })
+                .await
+                .map_err(io::Error::other)?
+            }));
+        }
         // reap finished writes so the list stays short on long ranges
         if self.pending.len() >= 16 {
             let (done, running): (Vec<_>, Vec<_>) =
@@ -440,5 +479,53 @@ async fn take_hasher(slot: HasherSlot) -> io::Result<Box<ChunkHasher>> {
         HasherSlot::Busy(back) => back
             .await
             .map_err(|_| io::Error::other("a write's hashing task failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_buffered_writers_serialize_pwrite_and_preserve_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.part");
+        let chunk = 64 * 1024usize;
+        let chunks = 16usize;
+        let total = (chunk * chunks) as u64;
+        let pool = BufferPool::new(total);
+        let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
+        part.reset(Some(total)).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..chunks {
+            let part = part.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = vec![(i as u8).wrapping_mul(17).wrapping_add(3); chunk];
+                let mut writer = part.writer(
+                    (i * chunk) as u64,
+                    16 * 1024,
+                    Sink::Buffered,
+                    ChunkHasher::new(Some(Hasher::new()), true),
+                );
+                writer.push(&payload[..20_000]).await.unwrap();
+                writer.push(&payload[20_000..]).await.unwrap();
+                let hashed = writer.finish().await.unwrap();
+                assert_eq!(hashed.blake3.unwrap().finalize(), blake3::hash(&payload));
+                assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+                (i, payload)
+            }));
+        }
+
+        let mut expected = vec![0u8; chunk * chunks];
+        for handle in handles {
+            let (i, payload) = handle.await.unwrap();
+            expected[i * chunk..(i + 1) * chunk].copy_from_slice(&payload);
+        }
+        part.quiesce().await;
+        assert_eq!(part.written_mode(), Some(WriteMode::Buffered));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
 }
