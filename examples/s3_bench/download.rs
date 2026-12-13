@@ -657,12 +657,18 @@ impl ResidenceStats {
         }
         let mut sorted = values.to_vec();
         sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        let median = if sorted.len().is_multiple_of(2) {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        } else {
+            sorted[mid]
+        };
         let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
         let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
         Self {
             count: sorted.len(),
             min: sorted[0],
-            median: pct(50),
+            median,
             p90: pct(90),
             max: sorted[sorted.len() - 1],
             mean,
@@ -1896,6 +1902,150 @@ mod tests {
             load.object_residence_secs.min >= 0.14,
             "residence must include the failed attempt and retry wait while buffer stayed allocated: {:?}",
             load.object_residence_secs
+        );
+    }
+
+    #[test]
+    fn residence_stats_averages_even_median() {
+        let even = ResidenceStats::of(&[1.0, 3.0]);
+        assert_eq!(even.median, 2.0);
+        let odd = ResidenceStats::of(&[1.0, 3.0, 10.0]);
+        assert_eq!(odd.median, 3.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn to_bytes_parallel_ranges_across_stripe_boundary() {
+        use blob_beam::source::RemoteObject;
+        use blob_beam::types::RedactedUrl;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 5 MiB + 17 bytes crosses BytesSink's 4 MiB stripe boundary and splits into 6 1 MiB ranges
+        let obj_len = (5 << 20) + 17usize;
+        let payload = Arc::new(
+            (0..obj_len)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 9)) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let range_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let range_requests_srv = range_requests.clone();
+        let payload_srv = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let payload = payload_srv.clone();
+                let range_requests = range_requests_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let method = text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().next())
+                        .unwrap_or("");
+                    let range = text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("range") {
+                            let spec = v.trim().strip_prefix("bytes=")?;
+                            let (a, b) = spec.split_once('-')?;
+                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                        } else {
+                            None
+                        }
+                    });
+                    let total = payload.len();
+                    if let Some((start, end)) = range {
+                        let end = end.min(total - 1);
+                        let slice = &payload[start..=end];
+                        range_requests.fetch_add(1, Ordering::Relaxed);
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {start}-{end}/{total}\r\netag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = sock.write_all(slice).await;
+                        }
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {total}\r\netag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = sock.write_all(&payload).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let digest = Blake3Hex::digest(&payload);
+        let make_plan = |wrong_digest: bool| BulkPlan {
+            files: vec![BulkFile {
+                object: RemoteObject::plain(
+                    RedactedUrl::parse(&format!("http://{addr}/large.bin")).unwrap(),
+                ),
+                rel_path: "large.bin".parse().unwrap(),
+                verification: Verification::Digest(ExpectedDigest::Blake3(if wrong_digest {
+                    Blake3Hex::digest(b"wrong")
+                } else {
+                    digest
+                })),
+                size: Some(obj_len as u64),
+            }],
+            joins: Vec::new(),
+        };
+
+        let cfg = FetchConfig {
+            concurrency: NonZeroUsize::new(4).unwrap(),
+            chunk_size: NonZeroU64::new(1 << 20).unwrap(),
+            min_parallel_size: 1 << 20,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(cfg, blob_beam::engine::silent()).unwrap();
+        let options = BulkOptions::default();
+
+        // per-object mode across parallel 206 ranges + 4 MiB stripe boundary
+        let per_obj = to_bytes(&fetcher, make_plan(false), options, false)
+            .await
+            .unwrap();
+        assert_eq!(per_obj.bytes, obj_len as u64);
+        assert_eq!(per_obj.verified, 1);
+        assert!(
+            range_requests.load(Ordering::Relaxed) >= 6,
+            "expected multiple 206 range requests"
+        );
+        let load = per_obj.bytes_load.unwrap();
+        assert_eq!(load.retention, "per-object");
+        assert_eq!(load.retained_objects, 0);
+        assert_eq!(load.peak_live_bytes, obj_len as u64);
+
+        // retain-all mode across parallel 206 ranges
+        let all_obj = to_bytes(&fetcher, make_plan(false), options, true)
+            .await
+            .unwrap();
+        assert_eq!(all_obj.verified, 1);
+        let load = all_obj.bytes_load.unwrap();
+        assert_eq!(load.retention, "all-objects");
+        assert_eq!(load.retained_objects, 1);
+        assert_eq!(load.retained_bytes, obj_len as u64);
+        assert_eq!(load.peak_live_bytes, obj_len as u64);
+
+        // wrong digest on parallel ranged object fails closed
+        let err = to_bytes(&fetcher, make_plan(true), options, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("assembled BytesSink BLAKE3 mismatch"),
+            "{err:#}"
         );
     }
 }
