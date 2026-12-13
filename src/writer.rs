@@ -50,9 +50,22 @@ use crate::workfile::{LockedFile, open_locked};
 /// Writes one file can have in flight; [`PartFile::quiesce`] takes them all to wait for the rest
 const MAX_IN_FLIGHT: u32 = 1 << 16;
 
-/// Queued buffered writes one file may hold ahead of its serial writer, so one slow buffered
+/// Largest buffer coalesced per buffered `pwrite` so buffers passed to [`BufferedQueue::drain`]
+/// stay hot in L2/L3 cache across cores; direct (`O_DIRECT`) writes keep the caller's full
+/// `write_buffer`
+const BUFFERED_WRITE_MAX: usize = 512 * 1024;
+
+/// Maximum queued buffered write-ahead per file (in `BUFFER_ALIGN` pages), so one slow buffered
 /// inode cannot hoard the fetcher's shared [`BufferPool`] or leave a long drain tail
-const BUFFERED_QUEUE_SLOTS: usize = 8;
+const BUFFERED_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const BUFFERED_QUEUE_PAGES: u32 = (BUFFERED_QUEUE_BYTES / BUFFER_ALIGN) as u32;
+
+fn buffered_pages(len: usize) -> u32 {
+    let pages = len.div_ceil(BUFFER_ALIGN).max(1);
+    u32::try_from(pages)
+        .unwrap_or(BUFFERED_QUEUE_PAGES)
+        .min(BUFFERED_QUEUE_PAGES)
+}
 
 /// The locked `.blob-beam.part` file shared by every range worker of one download
 #[derive(Debug)]
@@ -226,7 +239,7 @@ impl PartFile {
             direct,
             pool,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize)),
-            buffered_slots: Arc::new(Semaphore::new(BUFFERED_QUEUE_SLOTS)),
+            buffered_slots: Arc::new(Semaphore::new(BUFFERED_QUEUE_PAGES as usize)),
             buffered_queue: Arc::default(),
             wrote: Arc::default(),
         })
@@ -299,27 +312,36 @@ impl PartFile {
         sink: Sink,
         hasher: ChunkHasher,
     ) -> ChunkWriter<'_> {
-        let block = match sink {
+        let (buffer_len, hasher, inline_crc) = match sink {
             Sink::Direct(align) => {
                 debug_assert!(
                     self.direct.is_some(),
                     "a direct sink needs a direct descriptor"
                 );
                 debug_assert_eq!(offset % align.get(), 0, "direct writes start aligned");
-                usize::try_from(align.get()).unwrap_or(BUFFER_ALIGN)
+                let block = usize::try_from(align.get()).unwrap_or(BUFFER_ALIGN);
+                let len = coalesce.max(1).next_multiple_of(block.max(BUFFER_ALIGN));
+                (len, hasher.slot(), None)
             }
-            Sink::Buffered => 1,
+            Sink::Buffered => {
+                let len = coalesce
+                    .clamp(1, BUFFERED_WRITE_MAX)
+                    .next_multiple_of(BUFFER_ALIGN);
+                let (hasher, inline_crc) = split_buffered_hasher(hasher);
+                (len, hasher, inline_crc)
+            }
         };
         ChunkWriter {
             part: self,
             sink,
-            buffer_len: coalesce.max(1).next_multiple_of(block.max(BUFFER_ALIGN)),
+            buffer_len,
             buffer: None,
             filled: 0,
             carry: Vec::new(),
             next_offset: offset,
             pending: Vec::new(),
-            hasher: hasher.slot(),
+            hasher,
+            inline_crc,
         }
     }
 }
@@ -368,6 +390,16 @@ enum HasherSlot {
     Busy(oneshot::Receiver<Box<ChunkHasher>>),
 }
 
+/// Keeps hardware-accelerated CRC32C inline on L1-hot slices when a buffered writer has no
+/// BLAKE3 digest to compute, avoiding a `spawn_blocking` hop per buffer
+fn split_buffered_hasher(hasher: ChunkHasher) -> (Option<HasherSlot>, Option<Crc32c>) {
+    if hasher.blake3.is_none() {
+        (None, hasher.crc)
+    } else {
+        (hasher.slot(), None)
+    }
+}
+
 /// A submitted write awaiting completion
 enum PendingWrite {
     Direct(JoinHandle<io::Result<()>>),
@@ -400,6 +432,8 @@ pub(crate) struct ChunkWriter<'a> {
     next_offset: u64,
     pending: Vec<PendingWrite>,
     hasher: Option<HasherSlot>,
+    /// Inline CRC32C computed as bytes are copied in, used for buffered writers without BLAKE3
+    inline_crc: Option<Crc32c>,
 }
 
 impl ChunkWriter<'_> {
@@ -430,7 +464,11 @@ impl ChunkWriter<'_> {
                 }
             };
             let take = (self.buffer_len - self.filled).min(data.len());
-            buffer.copy_in(self.filled, &data[..take]);
+            let slice = &data[..take];
+            buffer.copy_in(self.filled, slice);
+            if let Some(crc) = &mut self.inline_crc {
+                *crc = crc.combine(Crc32c::of(slice), take as u64);
+            }
             self.filled += take;
             data = &data[take..];
             if self.filled == self.buffer_len {
@@ -481,7 +519,7 @@ impl ChunkWriter<'_> {
                 self.part
                     .buffered_slots
                     .clone()
-                    .acquire_owned()
+                    .acquire_many_owned(buffered_pages(data.len()))
                     .await
                     .map_err(io::Error::other)?,
             )
@@ -643,7 +681,17 @@ impl ChunkWriter<'_> {
         self.carry.clear();
         let settled = self.settle().await;
         // a hash still running belongs to the bytes thrown away
-        self.hasher = hasher.slot();
+        match self.sink {
+            Sink::Buffered => {
+                let (hasher, inline_crc) = split_buffered_hasher(hasher);
+                self.hasher = hasher;
+                self.inline_crc = inline_crc;
+            }
+            Sink::Direct(_) => {
+                self.hasher = hasher.slot();
+                self.inline_crc = None;
+            }
+        }
         settled?;
         self.next_offset = offset;
         Ok(())
@@ -661,7 +709,10 @@ impl ChunkWriter<'_> {
         let settled = self.settle().await;
         result.and(settled)?;
         match self.hasher.take() {
-            None => Ok(ChunkHasher::new(None, false)),
+            None => Ok(ChunkHasher {
+                blake3: None,
+                crc: self.inline_crc,
+            }),
             Some(slot) => Ok(*take_hasher(slot).await?),
         }
     }
@@ -731,7 +782,7 @@ mod tests {
         let block = 16 * 1024usize;
         let count = 32usize;
         let total = (block * count) as u64;
-        let pool = BufferPool::new((block * (BUFFERED_QUEUE_SLOTS + 4)) as u64);
+        let pool = BufferPool::new((block * 12) as u64);
         let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
         part.reset(Some(total)).unwrap();
 
@@ -744,10 +795,11 @@ mod tests {
                     (i * block) as u64,
                     block,
                     Sink::Buffered,
-                    ChunkHasher::new(None, false),
+                    ChunkHasher::new(None, true),
                 );
                 writer.push(&payload).await.unwrap();
-                writer.finish().await.unwrap();
+                let hashed = writer.finish().await.unwrap();
+                assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
                 (i, payload)
             }));
         }
@@ -760,9 +812,47 @@ mod tests {
         part.quiesce().await;
         assert_eq!(
             part.buffered_slots.available_permits(),
-            BUFFERED_QUEUE_SLOTS
+            BUFFERED_QUEUE_PAGES as usize
         );
         assert_eq!(part.written_mode(), Some(WriteMode::Buffered));
         assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_caps_write_size_and_resets_inline_crc_on_rewind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rewind.part");
+        let total = (BUFFERED_WRITE_MAX + 12_345) as u64;
+        let pool = BufferPool::new((BUFFERED_WRITE_MAX * 4) as u64);
+        let part = Arc::new(PartFile::lock(&path, pool, false).unwrap());
+        part.reset(Some(total)).unwrap();
+
+        let mut writer = part.writer(
+            0,
+            4 * 1024 * 1024,
+            Sink::Buffered,
+            ChunkHasher::new(None, true),
+        );
+        assert_eq!(writer.buffer_len, BUFFERED_WRITE_MAX);
+
+        let wrong = vec![0xAAu8; 32 * 1024];
+        writer.push(&wrong).await.unwrap();
+        writer.park().await.unwrap();
+        writer
+            .rewind(0, ChunkHasher::new(None, true))
+            .await
+            .unwrap();
+
+        let payload: Vec<u8> = (0..total as usize)
+            .map(|i| (i.wrapping_mul(29) ^ (i >> 8)) as u8)
+            .collect();
+        writer.push(&payload[..100_000]).await.unwrap();
+        writer.park().await.unwrap();
+        writer.push(&payload[100_000..]).await.unwrap();
+        let hashed = writer.finish().await.unwrap();
+        assert!(hashed.blake3.is_none());
+        assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+        part.quiesce().await;
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }
