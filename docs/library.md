@@ -71,6 +71,92 @@ let transport = Transport::new(TransportConfig {
 let fetcher = Fetcher::with_transport(transport.clone(), FetchConfig::default(), blob_beam::engine::silent());
 ```
 
+### Downloads into memory
+
+`Fetcher::download_to_sink` fetches one object into a `RangeSink` instead of a file.
+Use it for GPU weight loaders, in-memory Parquet or tar readers, and any other consumer
+that should not touch disk or `/dev/shm`. It uses the same probe, version pinning,
+parallel ranges, retries, connection budget and integrity checks as `download`. There is
+no resume state, so a failed download starts over.
+
+```rust
+use std::sync::Arc;
+
+use blob_beam::{BytesSink, SinkJob, SinkVerification};
+
+let job = SinkJob {
+    object: resolver.resolve(&"gs://my-bucket/model/shard-00001.safetensors".parse()?)?,
+    verification: SinkVerification::Blake3("<64 hex>".parse()?),
+    size: None,
+};
+// refuses a shard over 8 GiB before any byte is fetched
+let sink = Arc::new(BytesSink::new(8 << 30));
+let report = fetcher.download_to_sink(&job, sink.clone()).await?;
+let shard = sink.take(); // one contiguous `Bytes`, joined without a copy
+```
+
+A sink sees two calls:
+
+- `prepare(ObjectLen)` runs before the first write, once the length is known. Allocate
+  exactly that much, or return an error to refuse the object. `ObjectLen::Unknown` comes
+  only from a whole-body stream without a length, whose writes arrive in order. A
+  whole-body retry calls `prepare` again and starts over at offset 0.
+- `write_at(offset, Bytes)` runs concurrently from up to `FetchConfig::concurrency` range
+  workers with the network buffers themselves. Each worker waits for its write before it
+  reads more, so a slow sink slows the download instead of filling memory.
+
+A retried range can write the same offsets again with the same bytes, as `pwrite` would.
+Treat the bytes as unverified until `download_to_sink` returns `Ok`. By then the BLAKE3
+(from each range's subtree hash, computed as the bytes arrive) and a GCS object's
+generation and CRC32C have been checked. `SinkVerification` holds `None` or a BLAKE3 only:
+a SHA-256 needs the bytes read back in order. `SinkVerification::try_from` converts a
+file download's `Verification` and refuses a SHA-256.
+
+A GPU loader can write each buffer into page-locked host memory and copy the shard to
+the device once the download returns:
+
+```rust
+use std::io;
+use std::sync::OnceLock;
+
+use blob_beam::{ObjectLen, RangeSink};
+use bytes::Bytes;
+
+// `PinnedHost` stands in for your CUDA binding's page-locked allocation (`cudaHostAlloc`)
+struct PinnedSink {
+    limit: u64,
+    buffer: OnceLock<PinnedHost>,
+}
+
+impl RangeSink for PinnedSink {
+    async fn prepare(&self, len: ObjectLen) -> io::Result<()> {
+        let ObjectLen::Known(len) = len else {
+            return Err(io::Error::other("a shard needs a known length"));
+        };
+        if len > self.limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "shard too large"));
+        }
+        self.buffer.get_or_init(|| PinnedHost::alloc(len as usize));
+        Ok(())
+    }
+
+    async fn write_at(&self, offset: u64, data: Bytes) -> io::Result<()> {
+        let buffer = self.buffer.get().ok_or_else(|| io::Error::other("not prepared"))?;
+        // workers write disjoint ranges, apart from a retried range rewriting its own bytes
+        buffer.copy_from(offset as usize, &data);
+        Ok(())
+    }
+}
+
+let sink = Arc::new(PinnedSink { limit: 8 << 30, buffer: OnceLock::new() });
+fetcher.download_to_sink(&job, sink.clone()).await?;
+// only now are the bytes verified; start the host-to-device copy
+```
+
+To load many shards, run several `download_to_sink` calls at once on one fetcher, for
+example with `futures::future::try_join_all`. Their requests share the transport's
+connection budget, as file downloads do.
+
 ### Cloud Storage reads
 
 Use `SourceResolver::resolve` for the current generation or `resolve_gcs` with
@@ -429,7 +515,7 @@ plan.growing.push(GrowingJob {
 |---|---|
 | `transport` | `Transport` and `TransportConfig`: the HTTP client, its settings and the request budget, shared by every engine on it; `send_write` for `PUT`/`POST`/`DELETE`; `ObjectReply` and `StatusError` |
 | `retry` | `retry`, `RetryPolicy`, `AttemptError`, `GaveUp`: the backoff loop every request uses, for callers' own requests |
-| `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file |
+| `engine` | `Fetcher`, `FetchConfig`, `DownloadJob`, events and reports for one file; `Fetcher::download_to_sink` with `RangeSink`, `ObjectLen`, `SinkJob`, `SinkVerification`, `SinkReport` and `BytesSink` for downloads into memory |
 | `upload` | `Uploader`, `UploadTarget`, `UploadJob`/`PreparedUpload`, `UploadPlan`/`BulkUploadOptions`/`BulkUploadReport`/`WholeFileDigest`, `UploadSource` (open or deferred, whole file or range), `UploadConfig` (`UploadBudget`, `PartSize`, `SinglePutMax`, `ChecksumMode`, `StateDir`), `Overwrite`, `ObjectMetadata`/`MetadataName`, `ContentDigest` (`None`/`Report`/`Metadata`), `UploadWriter`/`WriterJob`/`StreamPartSize`/`StreamDigest` (streams of unknown length), `GrowingFile`/`GrowingJob`/`GrowingLen` (files still being written), `Provider`, `UploadOutcome`/`UploadReport`/`UploadEvent`/`UploadCounters`, `walk_tree`, `Uploader::head`/`delete_object`/`list_objects`, `Uploader::list_uploads`/`abort_upload` |
 | `source` | `ObjectSource` (`s3://`, `gs://`, `https://`), `S3Endpoint`, `S3Auth`, `SourceResolver`, `Auth`, `BearerToken` |
 | `gcs` | `GcsBucketTarget`, `GcsObjectTarget`, `GcsPrefixUrl`, `GcsSelection`, `Generation`, `GcsSnapshot` |

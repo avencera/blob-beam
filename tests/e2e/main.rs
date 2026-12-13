@@ -29,6 +29,7 @@ mod object_reply;
 mod resume;
 mod s3;
 mod server;
+mod sink;
 mod skip_matching;
 mod stage;
 mod stream_upload;

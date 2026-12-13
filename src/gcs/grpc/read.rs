@@ -125,6 +125,8 @@ pub(crate) enum Sink<'a, 'b> {
         &'a mut crate::writer::ChunkWriter<'b>,
         &'a (dyn Fn(usize) + Sync),
     ),
+    /// Each message's bytes, in order, for a download into a caller's sink
+    Bytes(&'a mut dyn crate::engine::sink::BytesOut),
 }
 impl Sink<'_, '_> {
     async fn push(&mut self, bytes: Bytes) -> std::io::Result<()> {
@@ -134,6 +136,7 @@ impl Sink<'_, '_> {
                 count(bytes.len());
                 writer.push(&bytes).await?;
             }
+            Self::Bytes(out) => out.push(bytes).await?,
         }
         Ok(())
     }

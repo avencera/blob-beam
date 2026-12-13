@@ -13,13 +13,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use blob_beam::checksum::Crc32c;
+use blob_beam::engine::{BytesSink, SinkJob, SinkVerification};
 use blob_beam::gcs::{GcsBucketTarget, GcsSelection, GcsTransportMode, Generation};
 use blob_beam::gcs_auth::{BearerAuth, GcsAuth, GcsTokenProvider, MetadataServer};
 use blob_beam::upload::{
     self, DeleteTarget, GcsWritePolicy, ObjectMetadata, StreamDigest, StreamPartSize,
     UploadOutcome, UploadTarget, Uploader, WritePrecondition, WriterJob,
 };
-use blob_beam::{Fetcher, SourceResolver, Transport};
+use blob_beam::{Blake3Hex, Fetcher, SourceResolver, Transport};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
@@ -768,6 +769,48 @@ async fn interleaved_ranges_match_http_and_reject_corruption() {
     let state = state.lock().unwrap();
     for name in ["ReadObject", "BidiReadObject"] {
         assert!(state.calls.iter().filter(|v| *v == name).count() >= 3);
+    }
+}
+
+#[tokio::test]
+async fn sink_reads_over_grpc_verify_and_reject_corruption() {
+    let (addr, _) = server().await;
+    for (mode, good, bad) in [
+        (
+            GcsTransportMode::GrpcTls,
+            "file",
+            &["generation", "bad-crc", "whole-crc", "trailers"][..],
+        ),
+        (
+            GcsTransportMode::GrpcBidi,
+            "redirect",
+            &["bad-id", "error-id", "gap"][..],
+        ),
+    ] {
+        let mut cfg = support::transport_config();
+        cfg.gcs_transport = mode;
+        let transport = Transport::with_gcs_emulator(cfg, addr).unwrap();
+        let fetch =
+            Fetcher::with_transport(transport, support::config(), blob_beam::engine::silent());
+        let job = |key: &str| SinkJob {
+            object: mock_gcs::job(key, std::path::Path::new("unused"), None).object,
+            verification: SinkVerification::Blake3(Blake3Hex::digest(&body())),
+            size: None,
+        };
+        let sink = Arc::new(BytesSink::new(1 << 30));
+        let report = fetch
+            .download_to_sink(&job(good), sink.clone())
+            .await
+            .unwrap();
+        assert_eq!(sink.take(), body(), "{mode:?}");
+        assert_eq!(report.chunks_total, 3, "{mode:?}");
+        assert_eq!(report.verified, Some(Blake3Hex::digest(&body())));
+        assert_eq!(report.gcs.unwrap().crc32c(), Crc32c::of(&body()));
+        for name in bad {
+            let sink = Arc::new(BytesSink::new(1 << 30));
+            let err = fetch.download_to_sink(&job(name), sink).await.unwrap_err();
+            assert!(!format!("{err:?}").contains("SECRET"), "{name}");
+        }
     }
 }
 

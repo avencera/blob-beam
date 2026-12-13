@@ -447,6 +447,10 @@ struct Transfer {
     gcs: Evidence,
     dest: Option<PathBuf>,
     mode: Option<String>,
+    /// `memory` for a download that streamed every object into memory
+    sink: Option<String>,
+    /// Objects a memory download checked against their BLAKE3 as they arrived
+    verified_objects: Option<usize>,
     wall_secs: f64,
 }
 
@@ -489,6 +493,8 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
         "invalid process or TCP counters"
     );
     let mut layout = "objects";
+    // a memory download checked every object's BLAKE3 in process and left no directory
+    let mut in_memory = false;
     match Input::of(args)? {
         Input::Upload(result)
         | Input::Download {
@@ -516,6 +522,10 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
             if transfer.mode.as_deref() == Some("stage") {
                 layout = "files";
             }
+            in_memory = flow == Flow::Download
+                && transfer.sink.as_deref() == Some("memory")
+                && transfer.dest.is_none()
+                && transfer.verified_objects == Some(count);
         }
         Input::Net(_) => {
             let uri = format!("gs://{}/{}", listing.bucket, listing.prefix);
@@ -543,6 +553,7 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
     }
     match (net.direction, &args.check_download, &net.sync_dir) {
         (Direction::Send, None, None) => {}
+        (Direction::Receive, None, None) if in_memory => {}
         (Direction::Receive, Some(path), Some(dir)) => {
             let disk: Disk = read_json(path)?;
             // recursive gcloud copies create a prefix directory inside the empty destination
@@ -576,7 +587,10 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
                 "incomplete download verification"
             );
         }
-        _ => bail!("GCS downloads require a synced directory and full BLAKE3 check"),
+        _ => bail!(
+            "GCS downloads require a synced directory and full BLAKE3 check, or a memory sink \
+             that checked every object's BLAKE3"
+        ),
     }
     Rate::measured(bytes, net.wall_secs, args.nic_gbps)
 }

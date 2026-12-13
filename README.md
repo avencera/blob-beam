@@ -139,13 +139,14 @@ let job = DownloadJob {
 let report = fetcher.download(&job).await?;
 ```
 
-The [library guide](docs/library.md) covers uploads, upload plans with split files, streams,
-files still being written, and the module map.
+The [library guide](docs/library.md) covers downloads into memory (for example GPU weight
+streaming), uploads, upload plans with split files, streams, files still being written, and the
+module map.
 
 ## Docs
 
 - [CLI reference](docs/cli.md): every command, flag and environment variable
-- [Library guide](docs/library.md): upload, plan, stream and retry examples
+- [Library guide](docs/library.md): in-memory download, upload, plan, stream and retry examples
 - [How downloads work](docs/downloads.md): probing, ranges, resume state, joins, redirects
 - [How uploads work](docs/uploads.md): multipart, journals, resume, skipping stored objects,
   streams
