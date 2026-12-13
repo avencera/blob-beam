@@ -114,7 +114,9 @@ struct EngineArgs {
     #[arg(long, global = true, default_value_t = true, action = ArgAction::Set)]
     drop_page_cache: bool,
     /// How ranged downloads write: `direct` (around the page cache, where the file system
-    /// allows it) or `buffered`
+    /// allows it), `buffered`, or `mmap` (Linux tmpfs only: every worker copies into one shared
+    /// mapping; elsewhere it writes as `buffered`, and another process filling the tmpfs
+    /// mid-download can crash blob-beam with SIGBUS)
     #[arg(long, global = true, default_value = "direct", value_parser = parse_write_mode)]
     write_mode: WriteMode,
     /// Print only errors and the final summary

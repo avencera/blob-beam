@@ -96,6 +96,30 @@ the finished file.
      are off that alignment, when it streams one response, when `--write-mode buffered` asks
      for it, and when it must read the file back to check it (step 7). `--json` reports the
      mode used as `write_mode`.
+   - `--write-mode mmap` is an opt-in for downloads into a Linux tmpfs such as `/dev/shm`.
+     tmpfs has no direct I/O, and `pwrite` holds the file's exclusive write lock, so one large
+     file written through the page cache tops out at about one core's copy rate (around
+     2.2 GiB/s). In this mode the part file is mapped `MAP_SHARED` once, and each range worker
+     coalesces received bytes into bounded 512 KiB pool buffers (or `write_buffer`, if smaller)
+     and copies them into its own part of the mapping on the blocking pool, so the copies run on
+     every core. For BLAKE3 downloads, each buffer is hashed on the blocking pool before it is
+     copied; for GCS CRC32C without BLAKE3, CRC32C is updated inline as bytes are copied in. The
+     mapping is released once every write has landed, before the file is checked or renamed,
+     while checkpoint storage stays reserved until all state writes finish.
+     - It applies only on Linux, to a ranged download whose part file is on tmpfs, is not
+       empty, and fits: tmpfs must have room for every byte not yet allocated across all live
+       mapped and buffered downloads (plus their checkpoint files) in this process on that
+       filesystem plus 64 MiB. Anywhere else (another file system or OS, too little free space,
+       a failed `mmap`), and for a download streamed in one response, it writes as `buffered`
+       does, and `write_mode` reports `buffered`.
+     - The risk: writing a mapped page that tmpfs has no room for raises `SIGBUS`, which
+       kills the process instead of failing the download. Concurrent mapped and buffered
+       downloads in this process share a per-filesystem space reservation—if a buffered download
+       or fallback would encroach on space reserved by a live mapping, it fails with storage-full
+       instead of writing—so only an unrelated process filling the same tmpfs while it runs (or
+       the tmpfs shrunk with `mount -o remount`) can crash blob-beam. So can another process
+       truncating the locked `.blob-beam.part` file. Use it where nothing else competes for the
+       tmpfs.
    - Buffered writes cap their coalesce buffer at 512 KiB (values above 512 KiB only apply to
      direct writes) so buffers stay hot in L2/L3 cache across cores. Each file drains its
      buffered writes serially on one self-draining blocking worker in ascending file-offset

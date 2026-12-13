@@ -57,6 +57,22 @@ The gRPC modes require the default `gcs-grpc` feature. A CLI built without it re
 these modes before I/O. A forced gRPC request never switches to HTTP. Use HTTP for
 `uploads list` and `uploads abort`. The `--http2` option applies only to HTTP requests.
 
+Use `--write-mode` to choose how ranged downloads write their files.
+
+| Value | Writes |
+|---|---|
+| `direct` (default) | Around the page cache (`O_DIRECT`, `F_NOCACHE`) where the file system allows it, else through it |
+| `buffered` | Through the page cache |
+| `mmap` | Linux tmpfs only: every range worker copies into one shared memory mapping of the file |
+
+`mmap` speeds up large downloads into tmpfs such as `/dev/shm`, where `pwrite` holds a per-file
+write lock and caps one file at about one core's copy rate. It falls back to `buffered` on any
+other file system or OS, and when tmpfs has less free space than the rest of the file plus
+64 MiB. It carries a crash risk: if another process fills the tmpfs during the download,
+blob-beam is killed by `SIGBUS` instead of failing with an error. See
+[Downloads](downloads.md) for details. `--json` reports the mode a download used as
+`write_mode`.
+
 
 Every GCS download checks CRC32C, including composite objects without an MD5 hash.
 

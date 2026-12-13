@@ -18,8 +18,17 @@ All notable changes to blob-beam are listed here. The format follows
   `BytesSink` assembles an object in one striped allocation and returns it as `Bytes` without
   a copy. `s3-bench download --sink memory` measures the path without disk, and `steady`
   accepts its in-process BLAKE3 checks in place of `check-download`.
+- `WriteMode::Mmap` and `--write-mode mmap` (also in `s3-bench download`): opt-in mapped writes for
+  ranged downloads into Linux tmpfs. Range workers coalesce received bytes into bounded 512 KiB
+  pool buffers and copy them into a shared mapping of the locked part file across cores on the
+  blocking pool, instead of `pwrite`, whose per-inode write lock caps one tmpfs file at about
+  2.2 GiB/s. It falls back to buffered writes off tmpfs, on other OSes, and when tmpfs lacks room
+  for concurrent mapped and buffered downloads (plus checkpoint files) in this process plus 64 MiB.
+  Another process exhausting the tmpfs mid-download can crash the process with `SIGBUS`.
+  `DownloadReport::write_mode` reports `mmap` when it was used.
 
 ## [0.6.1] - 2026-12-12
+
 ### Changed
 
 - Scaled GCS gRPC transport pools up to 32 channels (8 streams per channel) and up to 32 control

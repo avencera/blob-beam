@@ -114,10 +114,11 @@ pub struct DownloadArgs {
     /// Small files downloaded at once beside the large ones
     #[arg(long, default_value_t = 64)]
     pub small_streams: usize,
-    /// How ranged downloads write: `direct` (around the page cache) or `buffered`
+    /// How ranged downloads write: `direct` (around the page cache), `buffered`, or `mmap`
+    /// (a shared mapping on Linux tmpfs, else `buffered`)
     #[arg(long, default_value = "direct")]
     pub write_mode: WriteMode,
-    /// Bytes coalesced per positional disk write (buffered writes cap at 512 KiB)
+    /// Bytes coalesced per positional disk write (buffered and mmap writes cap at 512 KiB)
     #[arg(long, default_value = "2MiB")]
     pub write_buffer: ByteSize,
     /// Where the JSON result goes
