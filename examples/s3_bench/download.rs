@@ -812,6 +812,131 @@ async fn to_memory(
     Ok(small)
 }
 
+/// Tracks concurrent live object bytes across all in-flight and retained [`BytesSink`] buffers
+struct LiveTracker {
+    live_bytes: AtomicU64,
+    peak_live_bytes: AtomicU64,
+}
+
+impl LiveTracker {
+    fn new() -> Self {
+        Self {
+            live_bytes: AtomicU64::new(0),
+            peak_live_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let cur = self.live_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+        self.peak_live_bytes.fetch_max(cur, Ordering::Relaxed);
+    }
+
+    fn sub(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.live_bytes.fetch_sub(delta, Ordering::Relaxed);
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak_live_bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// Ownership guard for one allocated [`BytesSink`] buffer; releases its live-byte accounting on drop
+struct LiveAlloc {
+    tracker: Arc<LiveTracker>,
+    bytes: u64,
+    allocated_at: Instant,
+}
+
+impl LiveAlloc {
+    fn new(tracker: Arc<LiveTracker>, bytes: u64) -> Self {
+        tracker.add(bytes);
+        Self {
+            tracker,
+            bytes,
+            allocated_at: Instant::now(),
+        }
+    }
+
+    fn grow_to(&mut self, new_bytes: u64) {
+        if let Some(delta) = new_bytes.checked_sub(self.bytes)
+            && delta > 0
+        {
+            self.tracker.add(delta);
+            self.bytes = new_bytes;
+        }
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        self.allocated_at.elapsed().as_secs_f64()
+    }
+}
+
+impl Drop for LiveAlloc {
+    fn drop(&mut self) {
+        self.tracker.sub(self.bytes);
+    }
+}
+
+/// Wraps [`BytesSink`] so peak live bytes and object residence start only when `prepare` actually
+/// allocates the buffer, not while the task is queued waiting for a connection permit
+struct TrackedBytesSink {
+    inner: BytesSink,
+    tracker: Arc<LiveTracker>,
+    known_len: AtomicBool,
+    alloc: std::sync::Mutex<Option<LiveAlloc>>,
+}
+
+impl TrackedBytesSink {
+    fn new(limit: u64, tracker: Arc<LiveTracker>) -> Self {
+        Self {
+            inner: BytesSink::new(limit),
+            tracker,
+            known_len: AtomicBool::new(false),
+            alloc: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn take(&self) -> (Bytes, Option<LiveAlloc>) {
+        let bytes = self.inner.take();
+        let alloc = self.alloc.lock().expect("alloc lock").take();
+        (bytes, alloc)
+    }
+}
+
+impl RangeSink for TrackedBytesSink {
+    async fn prepare(&self, len: ObjectLen) -> std::io::Result<()> {
+        self.inner.prepare(len).await?;
+        let (known, initial_bytes) = match len {
+            ObjectLen::Known(n) => (true, n),
+            ObjectLen::Unknown => (false, 0),
+        };
+        self.known_len.store(known, Ordering::Relaxed);
+        let mut slot = self.alloc.lock().expect("alloc lock");
+        // drop any prior allocation first so a whole-object rewind resets live bytes cleanly
+        *slot = None;
+        *slot = Some(LiveAlloc::new(self.tracker.clone(), initial_bytes));
+        Ok(())
+    }
+
+    async fn write_at(&self, offset: u64, data: Bytes) -> std::io::Result<()> {
+        let chunk_len = data.len() as u64;
+        self.inner.write_at(offset, data).await?;
+        if !self.known_len.load(Ordering::Relaxed)
+            && let Some(end) = offset.checked_add(chunk_len)
+            && let Some(alloc) = self.alloc.lock().expect("alloc lock").as_mut()
+        {
+            alloc.grow_to(end);
+        }
+        Ok(())
+    }
+}
+
 /// Loads every object of `plan` into its own [`BytesSink`], calls [`BytesSink::take`] to obtain
 /// the assembled [`Bytes`], verifies the assembled bytes against the manifest (length and, when
 /// `--blake3` is requested, parallel BLAKE3 over the assembled buffer), and tracks live memory
@@ -831,22 +956,21 @@ async fn to_bytes(
     // start largest objects first so a single huge object never runs alone at the tail
     large.sort_by_key(|a| std::cmp::Reverse(a.size));
 
-    let live_bytes = Arc::new(AtomicU64::new(0));
-    let peak_live_bytes = Arc::new(AtomicU64::new(0));
+    let tracker = Arc::new(LiveTracker::new());
     let verify_nanos = Arc::new(AtomicU64::new(0));
     let residences = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
-    let retained = Arc::new(std::sync::Mutex::new(Vec::<(Bytes, Instant, u64)>::new()));
+    let retained = Arc::new(std::sync::Mutex::new(
+        Vec::<(Bytes, Option<LiveAlloc>)>::new(),
+    ));
 
     let lane = |files: Vec<BulkFile>, at_once: NonZeroUsize| {
-        let live_bytes = live_bytes.clone();
-        let peak_live_bytes = peak_live_bytes.clone();
+        let tracker = tracker.clone();
         let verify_nanos = verify_nanos.clone();
         let residences = residences.clone();
         let retained = retained.clone();
         futures::stream::iter(files)
             .map(move |file| {
-                let live_bytes = live_bytes.clone();
-                let peak_live_bytes = peak_live_bytes.clone();
+                let tracker = tracker.clone();
                 let verify_nanos = verify_nanos.clone();
                 let residences = residences.clone();
                 let retained = retained.clone();
@@ -855,7 +979,6 @@ async fn to_bytes(
                         SinkVerification::None => None,
                         SinkVerification::Blake3(digest) => Some(digest),
                     };
-                    let expected_size = file.size.unwrap_or(0);
                     let limit = file.size.unwrap_or(u64::MAX);
                     let job = SinkJob {
                         object: file.object,
@@ -864,30 +987,20 @@ async fn to_bytes(
                         verification: SinkVerification::None,
                         size: file.size,
                     };
-                    let obj_started = Instant::now();
-                    let cur = live_bytes.fetch_add(expected_size, Ordering::Relaxed) + expected_size;
-                    peak_live_bytes.fetch_max(cur, Ordering::Relaxed);
-                    let sink = Arc::new(BytesSink::new(limit));
-                    let download = fetcher
+                    let sink = Arc::new(TrackedBytesSink::new(limit, tracker));
+                    let report = fetcher
                         .download_to_sink(&job, sink.clone())
                         .await
-                        .wrap_err_with(|| format!("downloading {}", file.rel_path));
-                    let report = match download {
-                        Ok(report) => report,
-                        Err(err) => {
-                            drop(sink);
-                            live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
-                            return Err(err);
-                        }
-                    };
-                    let bytes = sink.take();
+                        .wrap_err_with(|| format!("downloading {}", file.rel_path))?;
+                    let (bytes, alloc) = sink.take();
                     drop(sink);
-                    if bytes.len() as u64 != report.size {
-                        live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                    let assembled_len = bytes.len() as u64;
+                    if assembled_len != report.size {
+                        drop(bytes);
+                        drop(alloc);
                         bail!(
-                            "{}: BytesSink assembled {} of {} bytes",
+                            "{}: BytesSink assembled {assembled_len} of {} bytes",
                             file.rel_path,
-                            bytes.len(),
                             report.size
                         );
                     }
@@ -907,7 +1020,7 @@ async fn to_bytes(
                         );
                         if actual != expected {
                             drop(bytes);
-                            live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                            drop(alloc);
                             bail!(
                                 "{}: assembled BytesSink BLAKE3 mismatch: expected {expected}, got {actual}",
                                 file.rel_path
@@ -918,17 +1031,16 @@ async fn to_bytes(
                         false
                     };
                     if retain_all {
-                        retained
-                            .lock()
-                            .expect("retained lock")
-                            .push((bytes, obj_started, expected_size));
+                        retained.lock().expect("retained lock").push((bytes, alloc));
                     } else {
                         drop(bytes);
-                        live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
-                        residences
-                            .lock()
-                            .expect("residences lock")
-                            .push(obj_started.elapsed().as_secs_f64());
+                        if let Some(alloc) = alloc {
+                            residences
+                                .lock()
+                                .expect("residences lock")
+                                .push(alloc.elapsed_secs());
+                            drop(alloc);
+                        }
                     }
                     Ok::<_, eyre::Report>((report, verified))
                 }
@@ -946,12 +1058,14 @@ async fn to_bytes(
     let (retained_objects, retained_bytes) = if retain_all {
         let mut held = retained.lock().expect("retained lock");
         let objects = held.len();
-        let total: u64 = held.iter().map(|(bytes, _, _)| bytes.len() as u64).sum();
+        let total: u64 = held.iter().map(|(bytes, _)| bytes.len() as u64).sum();
         let mut res = residences.lock().expect("residences lock");
-        for (bytes, started, tracked) in held.drain(..) {
-            res.push(started.elapsed().as_secs_f64());
+        for (bytes, alloc) in held.drain(..) {
             drop(bytes);
-            live_bytes.fetch_sub(tracked, Ordering::Relaxed);
+            if let Some(alloc) = alloc {
+                res.push(alloc.elapsed_secs());
+                drop(alloc);
+            }
         }
         (objects, total)
     } else {
@@ -978,7 +1092,7 @@ async fn to_bytes(
             },
             retained_objects,
             retained_bytes,
-            peak_live_bytes: peak_live_bytes.load(Ordering::Relaxed),
+            peak_live_bytes: tracker.peak(),
             verify_secs,
             object_residence_secs,
         }),
@@ -1591,6 +1705,103 @@ mod tests {
         assert!(
             format!("{err:#}").contains("assembled BytesSink BLAKE3 mismatch"),
             "{err:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn to_bytes_excludes_queued_objects_from_peak_and_residence() {
+        use blob_beam::source::RemoteObject;
+        use blob_beam::types::RedactedUrl;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let obj_len = 256 * 1024usize;
+        let payload = Arc::new(vec![0x5a_u8; obj_len]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_count_srv = served_count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let payload = payload.clone();
+                let served_count = served_count_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let req_idx = served_count.fetch_add(1, Ordering::Relaxed);
+                    // delay response headers slightly so the prior object finishes dropping before
+                    // the queued object calls prepare(), and hold the first object's body open so
+                    // the second object spends ~150 ms queued waiting for the single connection
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if req_idx == 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    let _ = sock.write_all(&payload).await;
+                });
+            }
+        });
+
+        let files = (0..2)
+            .map(|i| BulkFile {
+                object: RemoteObject::plain(
+                    RedactedUrl::parse(&format!("http://{addr}/{i}")).unwrap(),
+                ),
+                rel_path: format!("q-{i}.bin").parse().unwrap(),
+                verification: Verification::None,
+                size: Some(obj_len as u64),
+            })
+            .collect();
+        let plan = BulkPlan {
+            files,
+            joins: Vec::new(),
+        };
+
+        // 1 transport connection with 2 concurrent small streams forces the second object to queue
+        // behind the first for ~150 ms before its BytesSink::prepare allocates a buffer
+        let transport = blob_beam::Transport::new(blob_beam::TransportConfig {
+            connections: NonZeroUsize::new(1).unwrap(),
+            ..blob_beam::TransportConfig::default()
+        })
+        .unwrap();
+        let cfg = FetchConfig {
+            concurrency: NonZeroUsize::new(1).unwrap(),
+            min_parallel_size: 1 << 20,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::with_transport(transport, cfg, blob_beam::engine::silent());
+        let options = BulkOptions {
+            file_concurrency: NonZeroUsize::new(2).unwrap(),
+            small_streams: NonZeroUsize::new(2).unwrap(),
+            ..BulkOptions::default()
+        };
+
+        let ran = to_bytes(&fetcher, plan, options, false).await.unwrap();
+        let load = ran.bytes_load.unwrap();
+        assert_eq!(
+            load.peak_live_bytes, obj_len as u64,
+            "queued object must not be counted in peak_live_bytes before prepare()"
+        );
+        assert_eq!(load.object_residence_secs.count, 2);
+        assert!(
+            load.object_residence_secs.max >= 0.12,
+            "first object should stay resident while its body streams: {:?}",
+            load.object_residence_secs
+        );
+        assert!(
+            load.object_residence_secs.min < 0.08,
+            "queued second object residence must exclude its ~150ms connection wait: {:?}",
+            load.object_residence_secs
         );
     }
 }
