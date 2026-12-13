@@ -523,7 +523,18 @@ they stream and BLAKE3-verify every byte without assembling or retaining objects
 
 **Host G (`e319145`, 18/18 verified — same-VM comparison of full-object `BytesSink` loading vs counting sink vs `tmpfs` `buffered`/`mmap` vs `gcloud`, seed upload `8.313 GiB/s` / `100.00 Gbps` 10–90%):**
 
-| Run | Category | Mode / transport (`c192`, `k16`) | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | Peak OS RSS | Peak live / retained | Residence med / max |
+Note on Host G (`e319145`) instrumentation boundaries: Peak OS RSS is measured
+independently by GNU `/usr/bin/time`. In `e319145`, the driver's own
+in-flight byte counter and per-object duration timer started at task launch
+(before `BytesSink::prepare`, so they include probe/connection setup and count
+all 16 concurrent object tasks launched under `file_concurrency = 32`), and
+`verify_secs` wrapped `tokio::task::spawn_blocking` (so it includes blocking
+pool scheduling wait). Subsequent commits narrowed `s3-bench` to track live
+bytes and residence from `prepare()` through release and time BLAKE3 inside the
+blocking closure; end-to-end throughput, retained bytes, and OS RSS are
+unaffected.
+
+| Run | Category | Mode / transport (`c192`, `k16`) | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | Peak OS RSS | Peak in-flight / retained | Task-to-drop med / max |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|---:|
 | G ram-buffered-http-c192 | `tmpfs` file | buffered HTTP (`w512K`) | 10.43 | 5.169 | 44.40 | 50.72 | 11.87 (49.7 / 74.2) | 826 MiB | file (`tmpfs`) | — |
 | G ram-buffered-direct-c192 | `tmpfs` file | buffered DirectPath (`w512K`) | 10.00 | 5.391 | 46.31 | 54.88 | 10.72 (52.8 / 54.4) | 4,248 MiB | file (`tmpfs`) | — |
@@ -541,9 +552,9 @@ they stream and BLAKE3-verify every byte without assembling or retaining objects
 
 Key observations across Hosts F and G:
 - **`WriteMode::Mmap` on `tmpfs` (`8.50–8.52 GiB/s` HTTP, `8.00–8.23 GiB/s` DirectPath)** bypasses per-inode `pwrite` lock contention and beats buffered `tmpfs` (`5.17–5.39 GiB/s`) by **+58%** and same-VM `gcloud` by **1.51×** (Host G `5.64 GiB/s`) to **2.15×** (Host F `3.97 GiB/s`).
-- **Full-object `BytesSink` loading** proves real application-memory performance with full BLAKE3 verification of the assembled `Bytes` buffers (`verify_secs` summed `2.08–4.08 s` of rayon work overlapped across cores):
-  - **Per-object (`take()` + verify + drop):** **9.74 GiB/s** (repeat **9.56 GiB/s**, `83.7 Gbps` end-to-end) over HTTP, with objects resident for **1.95–2.12 s** median (**5.47–5.51 s** max) and **43.7 GiB** peak OS RSS (all 16 objects ran concurrently under `file_concurrency = 32`, so logical peak live bytes reached `53.92 GiB` while earlier objects released physical pages before the largest object finished faulting).
-  - **Retain-all (`--retain-bytes`, all 53.92 GiB held simultaneously):** **8.49–8.91 GiB/s** (`73.0–76.5 Gbps` end-to-end) over DirectPath ALTS at **54.7 GiB** peak OS RSS, with all 16 assembled `Bytes` objects held resident for **5.72–5.93 s** median (**5.85–6.04 s** max). DirectPath ALTS outperformed HTTP (`6.97 GiB/s`) under `--retain-bytes` because ALTS uses less than half the transport CPU (`13.4` vs `34.1` cores on the counting runs), leaving more CPU headroom for concurrent anonymous-page faulting and BLAKE3 verification across all 54.7 GiB.
+- **Full-object `BytesSink` loading** proves real application-memory performance with full BLAKE3 verification of the assembled `Bytes` buffers (`verify_secs` summed `2.08–4.08 s` across tasks including blocking-pool wait):
+  - **Per-object (`take()` + verify + drop):** **9.74 GiB/s** (repeat **9.56 GiB/s**, `83.7 Gbps` end-to-end) over HTTP, with **43.7 GiB** peak OS RSS and **1.95–2.12 s** median (**5.47–5.51 s** max) task-to-drop duration (all 16 objects ran concurrently under `file_concurrency = 32`, while earlier objects released physical pages before the largest object finished faulting).
+  - **Retain-all (`--retain-bytes`, all 53.92 GiB held simultaneously):** **8.49–8.91 GiB/s** (`73.0–76.5 Gbps` end-to-end) over DirectPath ALTS at **54.7 GiB** peak OS RSS (`53.92 GiB` retained until all 16 objects verified, **5.72–5.93 s** median / **5.85–6.04 s** max task-to-drop duration). DirectPath ALTS outperformed HTTP (`6.97 GiB/s`) under `--retain-bytes` because ALTS uses less than half the transport CPU (`13.4` vs `34.1` cores on the counting runs), leaving more CPU headroom for concurrent anonymous-page faulting and BLAKE3 verification across all 54.7 GiB.
 - **Counting sink (`--sink memory --blake3`)** measures the streaming/hashing network ceiling without object allocation or retention: **10.70 GiB/s** (`92.0 Gbps` end-to-end, `100.6 Gbps` 10–90% steady) at `451 MiB` RSS on Host G (**10.51 / 10.51 GiB/s** on Host F).
 
 ### 8× local SSDs (exact 154 GiB tree, manifest SHA256 `b670c036...`)
