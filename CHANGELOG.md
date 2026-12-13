@@ -8,6 +8,10 @@ All notable changes to blob-beam are listed here. The format follows
 
 ### Added
 
+- Added `cargo binstall blob-beam` support (`[package.metadata.binstall]` in `Cargo.toml`) and
+  release workflow jobs to build, verify, and attach prebuilt `blob-beam` CLI archives (plus
+  `SHA256SUMS.txt`) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, and `x86_64-apple-darwin` to GitHub releases.
 - Added `Fetcher::download_to_sink` for parallel ranged downloads into caller-owned memory with
   no file system I/O, for GPU weight loaders and in-memory pipelines. A `RangeSink` gets
   `prepare(ObjectLen)` with the exact length before any write, then concurrent

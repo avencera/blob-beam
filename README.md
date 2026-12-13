@@ -28,9 +28,14 @@ network ceiling, the download sweep, and the 9,213-file full-tree results.
 ## Install
 
 ```sh
-cargo install blob-beam
+cargo binstall blob-beam                    # prebuilt binary (Linux/macOS x86_64 & arm64)
+cargo install blob-beam                     # build from source
 cargo install blob-beam --features http2    # only if you need --http2
 ```
+
+Prebuilt `.tar.gz` archives and `SHA256SUMS.txt` are also attached to each GitHub release
+(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+`x86_64-apple-darwin`).
 
 ## Usage
 
