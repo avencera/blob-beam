@@ -56,6 +56,10 @@ use crate::transport::{
 use crate::types::{ByteRange, ContentRange, ExpectedDigest, RedactedUrl, parse_decimal};
 use crate::writer::{ChunkHasher, ChunkWriter, PartFile, Sink};
 
+pub(crate) mod sink;
+
+pub use sink::{BytesSink, ObjectLen, RangeSink, SinkJob, SinkReport, SinkVerification};
+
 /// The smallest chunk the auto-scaler picks for a medium file
 pub const MIN_AUTO_CHUNK: u64 = 2 << 20;
 
@@ -1824,14 +1828,98 @@ impl RangeTask {
         };
         let remote = ByteRange::new(range.start() - segment.offset, range.end() - segment.offset)
             .expect("a chunk lies inside its segment");
+        let reply = self
+            .fetcher
+            .open_range(segment, remote, &invalidate)
+            .await?;
+        #[cfg(feature = "gcs-grpc")]
+        let mut response = match reply {
+            RangeReply::Http(response) => response,
+            RangeReply::Grpc(grpc) => {
+                let (SourceVersion::Gcs(snapshot), Some((_, selection))) =
+                    (&segment.meta.version, segment.object.gcs())
+                else {
+                    unreachable!("only a GCS segment is read over gRPC");
+                };
+                return grpc
+                    .read(
+                        self.fetcher.transport().config().gcs_transport,
+                        snapshot,
+                        selection,
+                        remote,
+                        crate::gcs::grpc::Sink::File(writer, &|len| {
+                            self.fetcher.count(&self.stats, len)
+                        }),
+                    )
+                    .await
+                    .inspect_err(|e| {
+                        if e.invalidates_snapshot() {
+                            invalidate();
+                        }
+                    })
+                    .map_err(AttemptError::from);
+            }
+        };
+        #[cfg(not(feature = "gcs-grpc"))]
+        let RangeReply::Http(mut response) = reply;
         let client = self.fetcher.inner.transport.client();
+
+        let mut received = 0u64;
+        loop {
+            match client.next_chunk(&mut response).await {
+                Ok(Some(data)) => {
+                    if received + data.len() as u64 > range.len() {
+                        return Err(AttemptError::fatal(eyre!(
+                            "{} sent more bytes than the range holds",
+                            response.url
+                        )));
+                    }
+                    received += data.len() as u64;
+                    self.fetcher.count(&self.stats, data.len());
+                    // bytes that arrived intact are kept, so a retry resumes after them
+                    writer.push(&data).await?;
+                }
+                Ok(None) if received < range.len() => {
+                    return Err(AttemptError::transient(format!(
+                        "{} ended after {received} of {} bytes",
+                        response.url,
+                        range.len()
+                    )));
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+/// A range request's reply: an HTTP `206` already checked against the range and the version
+/// being assembled, ready for its body, or the Cloud Storage gRPC client that reads the range
+enum RangeReply {
+    Http(Response),
+    #[cfg(feature = "gcs-grpc")]
+    Grpc(crate::gcs::grpc::Client),
+}
+
+impl Fetcher {
+    /// Requests the object range `remote` of `segment`, pinned to the version its probe found
+    /// (`If-Match` on a strong `ETag`, or the GCS generation), and checks the reply's status,
+    /// `Content-Range` and validators; `invalidate` runs when the reply shows the pinned GCS
+    /// generation is gone or changed
+    async fn open_range(
+        &self,
+        segment: &Segment,
+        remote: ByteRange,
+        invalidate: &(dyn Fn() + Sync),
+    ) -> Result<RangeReply, AttemptError> {
+        let client = self.inner.transport.client();
         let mut headers = HeaderMap::new();
         headers.insert(
             RANGE,
             HeaderValue::from_str(&remote.header_value())
                 .map_err(|err| AttemptError::fatal(eyre!("{err}")))?,
         );
-        let mut response = match &segment.meta.version {
+        let response = match &segment.meta.version {
             SourceVersion::Http(validator) => {
                 if let Some(etag) = validator.strong_etag()
                     && let Ok(value) = HeaderValue::from_str(etag)
@@ -1841,27 +1929,10 @@ impl RangeTask {
                 client.send(Method::GET, &segment.object, &headers).await?
             }
             SourceVersion::Gcs(snapshot) => {
-                let gcs = self.fetcher.transport().gcs(segment.object.auth()).await?;
+                let gcs = self.transport().gcs(segment.object.auth()).await?;
                 #[cfg(feature = "gcs-grpc")]
                 if let Some(grpc) = gcs.grpc {
-                    let (_, selection) = segment.object.gcs().expect("GCS segment");
-                    return grpc
-                        .read(
-                            self.fetcher.transport().config().gcs_transport,
-                            snapshot,
-                            selection,
-                            remote,
-                            crate::gcs::grpc::Sink::File(writer, &|len| {
-                                self.fetcher.count(&self.stats, len)
-                            }),
-                        )
-                        .await
-                        .inspect_err(|e| {
-                            if e.invalidates_snapshot() {
-                                invalidate();
-                            }
-                        })
-                        .map_err(AttemptError::from);
+                    return Ok(RangeReply::Grpc(grpc));
                 }
                 let target = match segment.object.gcs() {
                     Some((_, GcsSelection::Pinned(_))) => {
@@ -1915,33 +1986,7 @@ impl RangeTask {
                 .inspect_err(|_| invalidate())
                 .map_err(AttemptError::Fatal)?,
         }
-
-        let mut received = 0u64;
-        loop {
-            match client.next_chunk(&mut response).await {
-                Ok(Some(data)) => {
-                    if received + data.len() as u64 > range.len() {
-                        return Err(AttemptError::fatal(eyre!(
-                            "{} sent more bytes than the range holds",
-                            response.url
-                        )));
-                    }
-                    received += data.len() as u64;
-                    self.fetcher.count(&self.stats, data.len());
-                    // bytes that arrived intact are kept, so a retry resumes after them
-                    writer.push(&data).await?;
-                }
-                Ok(None) if received < range.len() => {
-                    return Err(AttemptError::transient(format!(
-                        "{} ended after {received} of {} bytes",
-                        response.url,
-                        range.len()
-                    )));
-                }
-                Ok(None) => return Ok(()),
-                Err(err) => return Err(err),
-            }
-        }
+        Ok(RangeReply::Http(response))
     }
 }
 

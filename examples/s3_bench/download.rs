@@ -13,6 +13,11 @@
 //! With `--blake3`, `get` and `stage` check every object, and `stage` every joined file, against
 //! the manifest's BLAKE3 before moving it into place, as `pull-stage` does by default.
 //! `check-download` then compares the directory with the manifest, outside the timed run
+//!
+//! With `--sink memory`, `get` and `sync` stream every object through
+//! `Fetcher::download_to_sink` into a sink that counts and drops the bytes, with no file system
+//! I/O: the network, verification (BLAKE3 with `--blake3`, and every GCS object's CRC32C) and
+//! request path of an in-memory consumer such as a GPU weight loader, minus its copy
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -22,14 +27,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
-use blob_beam::engine::{DownloadOutcome, FetchEvent, Verification, WriteMode};
+use blob_beam::engine::{
+    DownloadOutcome, FetchEvent, ObjectLen, RangeSink, SinkJob, SinkReport, SinkVerification,
+    Verification, WriteMode,
+};
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
 use blob_beam::sync::{PrefixUrl, SyncFilter, plan_sync};
 use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
 use blob_beam::upload::walk_tree;
 use blob_beam::{FetchConfig, Fetcher};
+use bytes::Bytes;
 use clap::{Args, ValueEnum};
 use eyre::{Result, WrapErr, bail, ensure, eyre};
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::evidence::{Evidence, Flow};
@@ -46,6 +56,17 @@ pub enum Mode {
     Sync,
     /// Every staged object, then each split file joined from its parts
     Stage,
+}
+
+/// Where a run's bytes go
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SinkKind {
+    /// Files in `--dest`, through `run_bulk`
+    File,
+    /// A counting in-memory sink per object, through `Fetcher::download_to_sink`, with no file
+    /// system I/O (`get` and `sync` only)
+    Memory,
 }
 
 /// `download` arguments
@@ -66,9 +87,12 @@ pub struct DownloadArgs {
     /// before moving it into place; `sync` takes no digests
     #[arg(long)]
     pub blake3: bool,
-    /// The directory to fill (created; must be missing or empty)
-    #[arg(long)]
-    pub dest: PathBuf,
+    /// The directory to fill (created; must be missing or empty); `--sink file` only
+    #[arg(long, required_if_eq("sink", "file"))]
+    pub dest: Option<PathBuf>,
+    /// Where the bytes go: files in `--dest`, or a counting sink in memory
+    #[arg(long, value_enum, default_value_t = SinkKind::File)]
+    pub sink: SinkKind,
     /// Name of this run in the results
     #[arg(long)]
     pub label: String,
@@ -142,6 +166,31 @@ impl Shape {
     }
 }
 
+/// Where one run's bytes go, parsed from the arguments so a memory run never names a directory
+/// or joins parts
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Output {
+    Files(PathBuf),
+    Memory,
+}
+
+impl Output {
+    fn of(args: &DownloadArgs, shape: Shape) -> Result<Self> {
+        match (args.sink, &args.dest) {
+            (SinkKind::File, Some(dest)) => Ok(Self::Files(dest.clone())),
+            (SinkKind::File, None) => bail!("--sink file needs --dest"),
+            (SinkKind::Memory, Some(_)) => bail!("--sink memory writes no files; drop --dest"),
+            (SinkKind::Memory, None) => {
+                ensure!(
+                    !matches!(shape, Shape::Stage(..)),
+                    "stage joins parts into files; use --sink file"
+                );
+                Ok(Self::Memory)
+            }
+        }
+    }
+}
+
 /// The settings a run used
 #[derive(Debug, Serialize)]
 pub struct Settings {
@@ -165,7 +214,13 @@ type Sample = (u64, u64);
 pub struct DownloadResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     gcs: Option<Evidence>,
-    dest: String,
+    /// The directory filled; absent for a memory run
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dest: Option<String>,
+    sink: SinkKind,
+    /// Objects whose BLAKE3 a memory run checked as they arrived
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_objects: Option<usize>,
     label: String,
     tool: &'static str,
     version: &'static str,
@@ -334,7 +389,10 @@ fn fresh_dir(dir: &Path) -> Result<()> {
 /// Runs the download and writes its result
 pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
     let shape = Shape::of(args)?;
-    fresh_dir(&args.dest)?;
+    let output = Output::of(args, shape)?;
+    if let Output::Files(dest) = &output {
+        fresh_dir(dest)?;
+    }
     let manifest = Manifest::load(&args.manifest)?;
     let connections = NonZeroUsize::new(args.connections)
         .ok_or_else(|| eyre!("--connections must be positive"))?;
@@ -420,11 +478,14 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
             samples
         })
     };
-    let outcome: Result<(BulkPlanSize, BulkReport, Option<String>)> = async {
+    let outcome: Result<(BulkPlanSize, Ran, Option<String>)> = async {
         let (plan, generations) = plan(shape, &manifest, &fetcher, &remote).await?;
         let size = BulkPlanSize::of(&plan)?;
-        let report = run_bulk(&fetcher, plan, &args.dest, options).await?;
-        Ok((size, report, generations))
+        let ran = match &output {
+            Output::Files(dest) => Ran::of_bulk(&run_bulk(&fetcher, plan, dest, options).await?),
+            Output::Memory => Ran::of_sinks(&to_memory(&fetcher, plan, options).await?),
+        };
+        Ok((size, ran, generations))
     }
     .await;
     let wall_secs = started.elapsed().as_secs_f64();
@@ -436,24 +497,28 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         .into_iter()
         .filter(|sample| sample.0 <= end_ms)
         .collect();
-    let (size, report, generations) = outcome?;
+    let (size, ran, generations) = outcome?;
     // the last bytes land between the last tick and the end
     timeline.push((end_ms, fetcher.bytes_received()));
-    // a file joined in place reports once, counting its parts as its sources
-    let sources: usize = report.files.iter().map(|file| file.sources).sum();
-    let present = report
-        .files
-        .iter()
-        .filter(|file| file.outcome != DownloadOutcome::Downloaded)
-        .count();
     ensure!(
-        sources == size.objects && present == 0 && report.skipped_parts.is_empty(),
-        "{}: {sources} of {} objects reported, {present} files already present, {} parts \
-         skipped; the destination was not fresh",
+        ran.sources == size.objects && ran.present == 0 && ran.skipped_parts == 0,
+        "{}: {} of {} objects reported, {} files already present, {} parts skipped; the \
+         destination was not fresh",
         args.label,
+        ran.sources,
         size.objects,
-        report.skipped_parts.len()
+        ran.present,
+        ran.skipped_parts
     );
+    if output == Output::Memory {
+        ensure!(
+            ran.bytes == size.bytes,
+            "{}: the objects delivered {} bytes, not {}",
+            args.label,
+            ran.bytes,
+            size.bytes
+        );
+    }
     let (mode, files) = match shape {
         Shape::Get(files, _) => (Mode::Get, files),
         Shape::Sync => (Mode::Sync, FileSet::All),
@@ -473,7 +538,12 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         .transpose()?;
     let result = DownloadResult {
         gcs,
-        dest: args.dest.display().to_string(),
+        dest: match &output {
+            Output::Files(dest) => Some(dest.display().to_string()),
+            Output::Memory => None,
+        },
+        sink: args.sink,
+        verified_objects: (output == Output::Memory).then_some(ran.verified),
         label: args.label.clone(),
         tool: "blob-beam",
         version: env!("CARGO_PKG_VERSION"),
@@ -483,20 +553,162 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         settings,
         prefix: args.remote.prefix.clone(),
         objects: size.objects,
-        joined: report.joined.iter().filter(|(_, built)| *built).count(),
+        joined: ran.joined,
         total_bytes: size.bytes,
-        fetched_bytes: report.fetched_bytes(),
+        fetched_bytes: ran.fetched_bytes,
         wall_secs,
         gb_per_sec: size.bytes as f64 / 1e9 / wall_secs,
         gib_per_sec: size.bytes as f64 / (1u64 << 30) as f64 / wall_secs,
         objects_per_sec: size.objects as f64 / wall_secs,
-        retries: report.files.iter().map(|file| file.retries).sum(),
+        retries: ran.retries,
         retry_events: retry_events.load(Ordering::Relaxed),
         slowdown_503: slowdowns.load(Ordering::Relaxed),
         timeline,
     };
     std::fs::write(&args.out, serde_json::to_vec(&result)?)?;
     Ok(result)
+}
+
+/// What a run reported, from its bulk report or its sink reports
+struct Ran {
+    /// Objects the reports account for (a file joined in place counts its parts)
+    sources: usize,
+    /// Files found already in place
+    present: usize,
+    /// Parts of joins left unbuilt
+    skipped_parts: usize,
+    /// Split files joined from their parts
+    joined: usize,
+    /// Bytes of the objects delivered
+    bytes: u64,
+    /// Bytes received, retried ranges included
+    fetched_bytes: u64,
+    /// Request retries
+    retries: u64,
+    /// Objects whose BLAKE3 was checked
+    verified: usize,
+}
+
+impl Ran {
+    fn of_bulk(report: &BulkReport) -> Self {
+        Self {
+            // a file joined in place reports once, counting its parts as its sources
+            sources: report.files.iter().map(|file| file.sources).sum(),
+            present: report
+                .files
+                .iter()
+                .filter(|file| file.outcome != DownloadOutcome::Downloaded)
+                .count(),
+            skipped_parts: report.skipped_parts.len(),
+            joined: report.joined.iter().filter(|(_, built)| *built).count(),
+            bytes: report.files.iter().map(|file| file.size).sum(),
+            fetched_bytes: report.fetched_bytes(),
+            retries: report.files.iter().map(|file| file.retries).sum(),
+            verified: report
+                .files
+                .iter()
+                .filter(|file| file.verified.is_some())
+                .count(),
+        }
+    }
+
+    fn of_sinks(reports: &[SinkReport]) -> Self {
+        Self {
+            sources: reports.len(),
+            present: 0,
+            skipped_parts: 0,
+            joined: 0,
+            bytes: reports.iter().map(|report| report.size).sum(),
+            fetched_bytes: reports.iter().map(|report| report.fetched_bytes).sum(),
+            retries: reports.iter().map(|report| report.retries).sum(),
+            verified: reports
+                .iter()
+                .filter(|report| report.verified.is_some())
+                .count(),
+        }
+    }
+}
+
+/// Counts the bytes one download hands it and keeps none, refusing any write outside the
+/// prepared length: an in-memory consumer without its copy
+#[derive(Debug, Default)]
+struct CountingSink {
+    /// The prepared length, `None` before `prepare` or for an unknown length
+    len: std::sync::Mutex<Option<u64>>,
+    /// Bytes written, a rewound range's twice
+    written: AtomicU64,
+}
+
+impl RangeSink for CountingSink {
+    async fn prepare(&self, len: ObjectLen) -> std::io::Result<()> {
+        *self.len.lock().expect("sink lock") = match len {
+            ObjectLen::Known(len) => Some(len),
+            ObjectLen::Unknown => None,
+        };
+        self.written.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn write_at(&self, offset: u64, data: Bytes) -> std::io::Result<()> {
+        let end = offset + data.len() as u64;
+        if let Some(len) = *self.len.lock().expect("sink lock")
+            && end > len
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a write to bytes {offset}..{end} of a {len}-byte object"),
+            ));
+        }
+        self.written.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Streams every object of `plan` into its own [`CountingSink`]: small objects (one request
+/// each) `small_streams` at a time beside `file_concurrency` larger ones, every request on the
+/// fetcher's one connection budget
+async fn to_memory(
+    fetcher: &Fetcher,
+    plan: BulkPlan,
+    options: BulkOptions,
+) -> Result<Vec<SinkReport>> {
+    ensure!(plan.joins.is_empty(), "a memory run joins no parts");
+    let small_max = fetcher.config().min_parallel_size;
+    let (small, large): (Vec<BulkFile>, Vec<BulkFile>) = plan
+        .files
+        .into_iter()
+        .partition(|file| file.size.is_some_and(|size| size <= small_max));
+    let lane = |files: Vec<BulkFile>, at_once: NonZeroUsize| {
+        futures::stream::iter(files)
+            .map(|file| async move {
+                let job = SinkJob {
+                    object: file.object,
+                    verification: SinkVerification::try_from(file.verification)?,
+                    size: file.size,
+                };
+                let sink = Arc::new(CountingSink::default());
+                let report = fetcher
+                    .download_to_sink(&job, sink.clone())
+                    .await
+                    .wrap_err_with(|| format!("downloading {}", file.rel_path))?;
+                let written = sink.written.load(Ordering::Relaxed);
+                ensure!(
+                    written >= report.size,
+                    "{}: the sink saw {written} of {} bytes",
+                    file.rel_path,
+                    report.size
+                );
+                Ok::<_, eyre::Report>(report)
+            })
+            .buffer_unordered(at_once.get())
+            .try_collect::<Vec<_>>()
+    };
+    let (mut small, large) = futures::try_join!(
+        lane(small, options.small_streams),
+        lane(large, options.file_concurrency)
+    )?;
+    small.extend(large);
+    Ok(small)
 }
 
 /// A plan's object count and bytes
@@ -923,7 +1135,8 @@ mod tests {
             files,
             mode,
             blake3,
-            dest: PathBuf::new(),
+            dest: Some(PathBuf::new()),
+            sink: SinkKind::File,
             label: "l".to_string(),
             connections: 1,
             concurrency: None,
@@ -946,5 +1159,24 @@ mod tests {
             Shape::of(&args(Mode::Stage, FileSet::Large, true)).unwrap(),
             Shape::Stage(FileSet::Large, Digest::Blake3)
         );
+
+        // a memory run names no directory and joins no parts
+        let get = args(Mode::Get, FileSet::All, true);
+        let shape = Shape::of(&get).unwrap();
+        assert_eq!(
+            Output::of(&get, shape).unwrap(),
+            Output::Files(PathBuf::new())
+        );
+        let memory = |mut args: DownloadArgs, dest| {
+            args.sink = SinkKind::Memory;
+            args.dest = dest;
+            args
+        };
+        let get = memory(args(Mode::Get, FileSet::All, true), None);
+        assert_eq!(Output::of(&get, shape).unwrap(), Output::Memory);
+        let named = memory(args(Mode::Get, FileSet::All, true), Some(PathBuf::new()));
+        assert!(Output::of(&named, shape).is_err());
+        let stage = memory(args(Mode::Stage, FileSet::All, true), None);
+        assert!(Output::of(&stage, Shape::of(&stage).unwrap()).is_err());
     }
 }

@@ -148,6 +148,19 @@ the finished file.
    final sync, so a large pull does not evict other data from the cache. A direct write leaves
    nothing to drop but its unaligned last block.
 
+## Downloads into memory
+
+`Fetcher::download_to_sink` follows the same probe, plan and range steps with a
+`RangeSink` in place of the part file. Nothing is locked, written, checkpointed or
+renamed, and nothing is resumed. Each network buffer goes to the sink at its object
+offset. A range that fails part way resumes at its next byte. A range whose body fails
+after its last byte is fetched and written again from its start. Ranges are powers of two
+of at least 1 KiB, so each one is a subtree of the object's BLAKE3 and nothing is read
+back. A BLAKE3 is hashed on the blocking pool in batches of about 1 MiB. A GCS range's
+CRC32C is computed inline and combined in byte order. The whole object's checksum must
+match the selected generation before the call returns. A SHA-256 is not accepted. See the
+[library guide](library.md#downloads-into-memory).
+
 ## Skipping existing files
 
 A matching user digest permits a skip. Without a digest, HTTP and S3 downloads can

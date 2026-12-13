@@ -6,8 +6,20 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.6.1] - 2026-12-12
+### Added
 
+- Added `Fetcher::download_to_sink` for parallel ranged downloads into caller-owned memory with
+  no file system I/O, for GPU weight loaders and in-memory pipelines. A `RangeSink` gets
+  `prepare(ObjectLen)` with the exact length before any write, then concurrent
+  `write_at(offset, Bytes)` calls with the network buffers themselves and natural
+  backpressure. The download keeps the file path's `ETag` and GCS generation pinning,
+  mid-range retries, connection budget, BLAKE3 subtree hashing (on the blocking pool, without
+  read-back) and GCS CRC32C checks. `SinkVerification` accepts no digest or a BLAKE3 only.
+  `BytesSink` assembles an object in one striped allocation and returns it as `Bytes` without
+  a copy. `s3-bench download --sink memory` measures the path without disk, and `steady`
+  accepts its in-process BLAKE3 checks in place of `check-download`.
+
+## [0.6.1] - 2026-12-12
 ### Changed
 
 - Scaled GCS gRPC transport pools up to 32 channels (8 streams per channel) and up to 32 control

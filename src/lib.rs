@@ -12,6 +12,10 @@
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
+//! [`Fetcher::download_to_sink`] runs the same ranged download into a caller's [`RangeSink`]
+//! (such as [`BytesSink`], or pinned host memory for a GPU loader) without touching the file
+//! system, checking the BLAKE3 from subtree hashes and a GCS object's CRC32C before it returns
+//!
 //! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
 //! [`upload::UploadPlan`] to S3 or GCS through one global two-lane scheduler. Cloud Storage uses
 //! XML PUT, journaled XML multipart or ordered JSON resumable writes, or Storage v2 over TLS. A conditional
@@ -89,8 +93,8 @@ mod workfile;
 mod writer;
 
 pub use engine::{
-    DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, Verification,
-    WriteMode,
+    BytesSink, DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, ObjectLen,
+    RangeSink, SinkJob, SinkReport, SinkVerification, Verification, WriteMode,
 };
 pub use source::{ObjectSource, RemoteObject, SourceResolver};
 pub use transport::{Transport, TransportConfig};
