@@ -218,6 +218,11 @@ impl Drop for TmpfsReservation {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl Drop for TmpfsReservation {
+    fn drop(&mut self) {}
+}
+
 /// A `MAP_SHARED`, read-write mapping of a whole locked file, unmapped on drop before the space
 /// reservation and file lock are released
 #[derive(Debug)]
