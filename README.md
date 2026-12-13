@@ -19,7 +19,9 @@ large set reached 4.81 GiB/s up and 2.58 GiB/s down (at 15.85 GiB peak RSS)
 with the default GCS transport, compared with 2.28 GiB/s down for stock
 `gcloud storage` on the same VM (and 3.10 / 2.45 GiB/s on an earlier VM).
 In RAM (`tmpfs`, without the SSD ceiling), upload reached 8.19 GiB/s
-(97.43 Gbps 10–90% steady) versus 1.86 GiB/s for `gcloud storage`. See the
+(97.43 Gbps 10–90% steady) versus 1.86 GiB/s for `gcloud storage`, and
+downloads reached 5.45 GiB/s on DirectPath ALTS (5.12–5.32 GiB/s on HTTP)
+versus 4.90 GiB/s for `gcloud storage` on the same VM. See the
 [GCS measurements](bench/RESULTS-GCS.md) for both VM sizes, the `tmpfs`
 network ceiling, the download sweep, and the 9,213-file full-tree results.
 

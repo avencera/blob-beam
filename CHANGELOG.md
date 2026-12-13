@@ -22,6 +22,13 @@ All notable changes to blob-beam are listed here. The format follows
   100 Gbps peak upload RSS from 49.3 GiB to 15.85 GiB while raising 8-SSD upload throughput to
   4.81 GiB/s median (8.19 GiB/s / 97.43 Gbps 10–90% steady in `tmpfs`).
 - Added `--write-buffer` (default `2MiB`) to `s3-bench download` for disk write-coalescing sweeps.
+- Replaced contended concurrent buffered `pwrite` tasks with a self-draining per-file blocking
+  `BufferedQueue` (ascending-offset drain, 512 KiB L2/L3-hot buffer cap, 8 MiB per-file write-ahead
+  budget, and inline hardware CRC32C when BLAKE3 is not requested) plus work-conserving max-min
+  fair connection sharing (`LaneShare`) across concurrent large files in `run_bulk`. On 100 Gbps
+  GCP `tmpfs` downloads (53.92 GiB), throughput rose from 3.49 GiB/s to 5.45 GiB/s on DirectPath
+  ALTS (5.38 GiB/s repeat) and 5.12–5.32 GiB/s on HTTP (beating same-VM `gcloud storage` at
+  4.90 GiB/s) while cutting kernel `sys` time 5.9×–7.5× and HTTP peak RSS over 2×.
 
 ### Fixed
 
