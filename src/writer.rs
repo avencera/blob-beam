@@ -183,7 +183,7 @@ impl BufferedQueue {
                             .queue
                             .state
                             .lock()
-                            .unwrap_or_else(|err| err.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         state.running = false;
                         std::mem::take(&mut state.pending)
                     };
