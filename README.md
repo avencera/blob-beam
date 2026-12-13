@@ -28,9 +28,16 @@ network ceiling, the download sweep, and the 9,213-file full-tree results.
 ## Install
 
 ```sh
-cargo install blob-beam
+cargo binstall blob-beam                    # prebuilt binary (Linux/macOS x86_64 & arm64)
+cargo install blob-beam                     # build from source
 cargo install blob-beam --features http2    # only if you need --http2
 ```
+
+`cargo binstall` requires [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall)
+(for example, `cargo install cargo-binstall`). Prebuilt `.tar.gz` archives and `SHA256SUMS.txt`
+are also attached to each GitHub release (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin`). The Linux archives require glibc 2.35 or newer
+(Ubuntu 22.04+, Debian 12+); on older Linux systems, build from source with `cargo install blob-beam`.
 
 ## Usage
 

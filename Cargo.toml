@@ -22,6 +22,11 @@ exclude = [
 all-features = true
 targets = ["x86_64-unknown-linux-gnu"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [features]
 default = ["cli", "gcs-grpc"]
 gcs-grpc = ["dep:log", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tokio-stream", "dep:hyper-util", "dep:tower-service", "dep:zeroize"]

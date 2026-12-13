@@ -12,7 +12,7 @@
 # CHANGELOG.md entry and master all agree with it, so a wrong tag fails before
 # anything is published. Once the crates-io environment's reviewer approves, the
 # workflow publishes the crate to crates.io, then a GitHub release with the tag's
-# CHANGELOG.md entry as its notes. crates.io trusts this workflow and environment
+# CHANGELOG.md entry and the four cargo-binstall archives. crates.io trusts this workflow and environment
 # through OIDC, so no token is stored. Each publish skips what already exists, so
 # "Re-run failed jobs" finishes a partial release.
 #
@@ -118,11 +118,57 @@ jobs:
             exit 1
           fi
 
+  binaries:
+    name: CLI (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      matrix:
+        # ubuntu-22.04 pins the glibc floor at 2.35 so Linux archives run on Ubuntu 22.04+ and Debian 12+
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build and test the cargo-binstall archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin blob-beam
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          archive="blob-beam-${target:?}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C target/release blob-beam
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          tar -xzf "$archive" -C "$dir"
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$("$dir/blob-beam" --version)" = "blob-beam $version"
+          if [ "$(uname -s)" = Linux ]; then
+            verinfo=$(readelf -V "$dir/blob-beam")
+            max_glibc=$(printf '%s\n' "$verinfo" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -V | tail -1)
+            echo "max glibc symbol: ${max_glibc:?no GLIBC symbols found}"
+            if [ "$(printf '%s\n2.35\n' "$max_glibc" | sort -V | tail -1)" != "2.35" ]; then
+              echo "expected max glibc <= 2.35, got $max_glibc" >&2
+              exit 1
+            fi
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.os }}
+          path: blob-beam-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
   # the crates-io environment's reviewer approves the crate here
   crates-publish:
     name: Publish to crates.io
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [crate, ci, release-check]
+    needs: [crate, ci, release-check, binaries]
     runs-on: ubuntu-24.04
     environment:
       name: crates-io
@@ -203,6 +249,25 @@ jobs:
           draft: true
           # the tag's CHANGELOG.md entry becomes the release notes
           changelog: CHANGELOG.md
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.existing.outputs.state != 'published'
+        with:
+          pattern: cli-*
+          path: binaries
+          merge-multiple: true
+
+      - name: Attach CLI archives to the draft
+        if: steps.existing.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd binaries && sha256sum blob-beam-{x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}.tar.gz > SHA256SUMS.txt)
+          gh release upload "$GITHUB_REF_NAME" --clobber --repo "$GITHUB_REPOSITORY" \
+            binaries/blob-beam-{x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}.tar.gz \
+            binaries/SHA256SUMS.txt
 
       # the release becomes latest only when no published stable release has a higher
       # version, so a maintenance release of an older line leaves the newest one as
