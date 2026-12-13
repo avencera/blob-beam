@@ -169,10 +169,37 @@ impl BufferedQueue {
     }
 
     fn drain(self: Arc<Self>, file: Arc<LockedFile>, wrote: Arc<Wrote>) {
+        // if a write ever panicked, clear `running` and drop pending replies so `settle` and
+        // `quiesce` fail cleanly instead of hanging
+        struct DrainGuard<'a> {
+            queue: &'a BufferedQueue,
+            armed: bool,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let drained = {
+                        let mut state = self
+                            .queue
+                            .state
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        state.running = false;
+                        std::mem::take(&mut state.pending)
+                    };
+                    drop(drained);
+                }
+            }
+        }
+
         // declare `last_in_flight` before `file` so `file` drops first even on unwind; once
         // `PartFile::quiesce` returns, no drain task still holds the locked file open
         let mut last_in_flight: Option<OwnedSemaphorePermit> = None;
         let file = file;
+        let mut guard = DrainGuard {
+            queue: &self,
+            armed: true,
+        };
         loop {
             let next = {
                 let mut state = self.state.lock().expect("buffered queue lock");
@@ -180,6 +207,7 @@ impl BufferedQueue {
                     Some(write) => Some(write),
                     None => {
                         state.running = false;
+                        guard.armed = false;
                         None
                     }
                 }
@@ -776,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_writer_works_without_hasher_and_releases_slots_before_quiesce() {
+    async fn buffered_writer_works_without_blake3_and_releases_slots_before_quiesce() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nohash.part");
         let block = 16 * 1024usize;
@@ -791,15 +819,21 @@ mod tests {
             let part = part.clone();
             handles.push(tokio::spawn(async move {
                 let payload = vec![(i as u8).wrapping_mul(31).wrapping_add(7); block];
+                let with_crc = i % 2 == 0;
                 let mut writer = part.writer(
                     (i * block) as u64,
                     block,
                     Sink::Buffered,
-                    ChunkHasher::new(None, true),
+                    ChunkHasher::new(None, with_crc),
                 );
                 writer.push(&payload).await.unwrap();
                 let hashed = writer.finish().await.unwrap();
-                assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+                assert!(hashed.blake3.is_none());
+                if with_crc {
+                    assert_eq!(hashed.crc.unwrap(), Crc32c::of(&payload));
+                } else {
+                    assert!(hashed.crc.is_none());
+                }
                 (i, payload)
             }));
         }

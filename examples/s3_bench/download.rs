@@ -93,7 +93,7 @@ pub struct DownloadArgs {
     /// How ranged downloads write: `direct` (around the page cache) or `buffered`
     #[arg(long, default_value = "direct")]
     pub write_mode: WriteMode,
-    /// Bytes coalesced per positional disk write
+    /// Bytes coalesced per positional disk write (buffered writes cap at 512 KiB)
     #[arg(long, default_value = "2MiB")]
     pub write_buffer: ByteSize,
     /// Where the JSON result goes

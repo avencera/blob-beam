@@ -804,18 +804,13 @@ fn water_level(members: &HashMap<u64, MemberState>, limit: usize) -> usize {
     }
 }
 
-fn can_admit_member(state: &LaneState, id: u64) -> bool {
-    if state.held >= state.limit {
-        return false;
-    }
+fn can_admit_member_at(state: &LaneState, id: u64, member_limit: usize, base: usize) -> bool {
     let Some(me) = state.members.get(&id) else {
         return true;
     };
     if state.members.len() <= 1 {
         return true;
     }
-    let member_limit = effective_member_limit(state);
-    let base = water_level(&state.members, member_limit);
     if me.held < base {
         return true;
     }
@@ -831,16 +826,34 @@ fn can_admit_member(state: &LaneState, id: u64) -> bool {
     me.held + 1 + other_reserved <= member_limit
 }
 
+fn can_admit_member(state: &LaneState, id: u64) -> bool {
+    if state.held >= state.limit {
+        return false;
+    }
+    if state.members.len() <= 1 {
+        return true;
+    }
+    let member_limit = effective_member_limit(state);
+    let base = water_level(&state.members, member_limit);
+    can_admit_member_at(state, id, member_limit, base)
+}
+
+/// Computes which waiting members can take a slot now; O(members^2) under the lane lock
+/// (bounded by `--file-concurrency`, typically 4-32)
 fn wake_plan(state: &LaneState) -> WakePlan {
     if state.held >= state.limit || state.members.is_empty() {
         return WakePlan::None;
     }
+    let member_limit = effective_member_limit(state);
+    let base = water_level(&state.members, member_limit);
     let free = state.limit - state.held;
     if free == 1 {
         let best = state
             .members
             .iter()
-            .filter(|(id, member)| member.waiting > 0 && can_admit_member(state, **id))
+            .filter(|(id, member)| {
+                member.waiting > 0 && can_admit_member_at(state, **id, member_limit, base)
+            })
             .min_by_key(|(id, member)| (member.held, **id))
             .map(|(_, member)| member.notify.clone());
         match best {
@@ -851,7 +864,9 @@ fn wake_plan(state: &LaneState) -> WakePlan {
         let targets: Vec<Arc<Notify>> = state
             .members
             .iter()
-            .filter(|(id, member)| member.waiting > 0 && can_admit_member(state, **id))
+            .filter(|(id, member)| {
+                member.waiting > 0 && can_admit_member_at(state, **id, member_limit, base)
+            })
             .map(|(_, member)| member.notify.clone())
             .collect();
         if targets.is_empty() {
@@ -952,6 +967,19 @@ pub(crate) struct LaneShare {
 }
 
 impl LaneShare {
+    /// Adjusts this member's startup reservation (for example, `0` while reading a resumed file
+    /// from disk before workers spawn) and wakes any member whose share grows
+    pub(crate) fn set_starting(&self, estimated: usize) {
+        let wake = {
+            let mut state = self.cap.state.lock().expect("lane cap lock");
+            if let Some(member) = state.members.get_mut(&self.id) {
+                member.phase = MemberPhase::Starting { estimated };
+            }
+            wake_plan(&state)
+        };
+        wake.notify();
+    }
+
     /// Transitions this member from startup estimation to live worker demand and returns one
     /// guard per worker; each guard releases its worker's demand when dropped or paused
     pub(crate) fn enter_active(self: &Arc<Self>, workers: usize) -> Vec<WorkerDemandGuard> {
@@ -1644,6 +1672,14 @@ mod tests {
         // cancelling a waiter updates waiting count cleanly
         fourth_a.abort();
         let _ = fourth_a.await;
+
+        // dropping `b`'s startup reservation to 0 (e.g. while rehashing on disk) releases its slots
+        b.set_starting(0);
+        let a4 = a.acquire().await;
+        let a5 = a.acquire().await;
+        assert_eq!(held(&cap), 5);
+        drop((a4, a5));
+        b.set_starting(5);
 
         // `b` gets both of its reserved slots immediately
         let b1 = b.acquire().await;

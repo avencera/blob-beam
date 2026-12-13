@@ -117,7 +117,8 @@ pub struct FetchConfig {
     pub min_parallel_size: u64,
     /// Retry and backoff settings
     pub retry: RetryPolicy,
-    /// Bytes coalesced per positional write
+    /// Bytes coalesced per positional write (direct writes use the full size; buffered writes
+    /// cap at 512 KiB)
     pub write_buffer: NonZeroUsize,
     /// How often completed chunks are synced and recorded in the resume state
     pub checkpoint_interval: Duration,
@@ -793,6 +794,15 @@ impl Fetcher {
         }
     }
 
+    /// Initial fair-share connection estimate for a file of `size` bytes before workers spawn
+    fn estimated_lane_demand(&self, size: Option<u64>) -> usize {
+        size.map_or(self.inner.config.concurrency.get(), |size| {
+            let chunk = self.inner.config.chunk_size_for(size).max(1);
+            size.div_ceil(chunk)
+                .clamp(1, self.inner.config.concurrency.get() as u64) as usize
+        })
+    }
+
     /// Downloads one file: probe, resume or start, verify, then rename into place
     pub async fn download(&self, job: &DownloadJob) -> Result<DownloadReport> {
         self.download_in(job, None).await
@@ -844,14 +854,7 @@ impl Fetcher {
             }
         }
 
-        let estimated_demand = job
-            .size
-            .map_or(self.inner.config.concurrency.get(), |size| {
-                let chunk = self.inner.config.chunk_size_for(size).max(1);
-                size.div_ceil(chunk)
-                    .clamp(1, self.inner.config.concurrency.get() as u64) as usize
-            });
-        let share = lane.map(|cap| cap.join(estimated_demand));
+        let share = lane.map(|cap| cap.join(self.estimated_lane_demand(job.size)));
         let gate = share.as_ref().cloned().map(LaneGate::Share);
 
         // a small file of known size is one GET: no probe, no ranges, nothing to resume
@@ -1023,11 +1026,7 @@ impl Fetcher {
             part.reset(Some(0))?;
             RangeOutcome::streamed()
         } else {
-            let chunk = self.inner.config.chunk_size_for(size).max(1);
-            let estimated_demand =
-                size.div_ceil(chunk)
-                    .clamp(1, self.inner.config.concurrency.get() as u64) as usize;
-            let share = lane.map(|cap| cap.join(estimated_demand));
+            let share = lane.map(|cap| cap.join(self.estimated_lane_demand(Some(size))));
             let outcome = self
                 .download_ranges(
                     &paths,
@@ -1430,6 +1429,12 @@ impl Fetcher {
             state.sources = current;
         }
         if tree.is_some() || has_gcs {
+            if let Some(share) = lane
+                && flags.iter().any(|done| *done)
+            {
+                // release startup connection reservation while reading finished chunks from disk
+                share.set_starting(0);
+            }
             let changed = self
                 .rehash_finished(paths, &plan, tree, &mut state, &mut flags, &mut hashes)
                 .await?;
