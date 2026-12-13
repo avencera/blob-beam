@@ -84,7 +84,7 @@ impl From<Option<u64>> for ObjectLen {
 /// fails the download without a retry
 ///
 /// The methods return `impl Future + Send`, so an implementation can be written with
-/// `async fn`; there is no boxing per write
+/// `async fn`; the trait itself adds no boxing per write
 pub trait RangeSink: Send + Sync {
     /// Gets ready for an object of `len` bytes
     fn prepare(&self, len: ObjectLen) -> impl Future<Output = io::Result<()>> + Send;
@@ -254,8 +254,14 @@ impl Fetcher {
                 slot,
                 total,
             }) => {
-                self.sink_whole(job, &*sink, Some((response, slot)), total, &stats)
-                    .await?
+                self.sink_whole(
+                    job,
+                    &*sink,
+                    Some((response, slot)),
+                    total.or(job.size),
+                    &stats,
+                )
+                .await?
             }
             Some(Probe::Known(meta)) if meta.total == 0 => sink_empty(job, meta, &*sink).await?,
             Some(Probe::Known(meta))

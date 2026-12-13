@@ -264,13 +264,19 @@ async fn mid_chunk_failures_resume_and_broken_complete_chunks_rewind() {
 }
 
 /// Serves one object with chunked transfer encoding and no length, refusing `HEAD` and
-/// ignoring `Range`, so a download can only stream it without knowing its size
-async fn unknown_length_server(body: Bytes) -> String {
+/// ignoring `Range`, so a download can only stream it without knowing its size. When
+/// `short_first` is `Some(n)`, the first `GET` cleanly ends after `n` bytes so a caller
+/// that supplied the expected size must retry it
+async fn unknown_length_server(body: Bytes, short_first: Option<usize>) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let gets = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let body = body.clone();
+            let gets = gets.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -286,10 +292,15 @@ async fn unknown_length_server(body: Bytes) -> String {
                         .await;
                     return;
                 }
+                let attempt = gets.fetch_add(1, Ordering::SeqCst);
+                let payload = match short_first {
+                    Some(n) if attempt == 0 => &body[..n.min(body.len())],
+                    _ => &body[..],
+                };
                 let mut reply =
                     b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
                         .to_vec();
-                for piece in body.chunks(7_000) {
+                for piece in payload.chunks(7_000) {
                     reply.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
                     reply.extend_from_slice(piece);
                     reply.extend_from_slice(b"\r\n");
@@ -357,7 +368,7 @@ async fn whole_bodies_stream_into_the_sink() {
 
     // a body of unknown length arrives in order and its length comes back in the report
     let streamed = data(50_001, 36);
-    let url = unknown_length_server(streamed.clone().into()).await;
+    let url = unknown_length_server(streamed.clone().into(), None).await;
     let sink = RecordingSink::new(Duration::ZERO);
     let report = fetcher
         .download_to_sink(&job(&url, blake(&streamed)), sink.clone())
@@ -367,6 +378,24 @@ async fn whole_bodies_stream_into_the_sink() {
     assert_eq!(report.size, streamed.len() as u64);
     assert_eq!(report.verified, Some(Blake3Hex::digest(&streamed)));
     assert_eq!(sink.prepared(), [ObjectLen::Unknown]);
+
+    // when the caller supplies the size of a large chunked body with no Content-Length, the sink
+    // still sees Known(size) and a cleanly ended short first response is retried inside the loop
+    let sized = data(2 * CHUNK as usize + 513, 37);
+    let url = unknown_length_server(sized.clone().into(), Some(12_345)).await;
+    let sink = RecordingSink::new(Duration::ZERO);
+    let mut sized_job = job(&url, blake(&sized));
+    sized_job.size = Some(sized.len() as u64);
+    let report = fetcher
+        .download_to_sink(&sized_job, sink.clone())
+        .await
+        .unwrap();
+    assert_eq!(sink.bytes.take(), sized);
+    assert_eq!(report.size, sized.len() as u64);
+    assert_eq!(report.retries, 1);
+    assert_eq!(report.verified, Some(Blake3Hex::digest(&sized)));
+    let known = ObjectLen::Known(sized.len() as u64);
+    assert_eq!(sink.prepared(), [known, known]);
 
     // an empty object prepares for nothing and still checks its digest
     server.put("/empty.bin", Vec::<u8>::new(), Some(ETAG));
@@ -521,4 +550,29 @@ async fn concurrent_downloads_share_one_budget_with_sink_backpressure() {
             .sum::<usize>(),
         "every range of every object fetched once"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_megabyte_ranges_overlap_blake3_batches_and_recover_from_a_mid_range_drop() {
+    let server = TestServer::start().await;
+    // BLAKE3 range sizes must be powers of two; 4 MiB spans four 1 MiB hash batches per range
+    let range_size = 4u64 << 20;
+    let body = data((2 * range_size + 77_777) as usize, 49);
+    server.put(OBJ, body.clone(), Some(ETAG));
+    // drop range 0 after more than one 1 MiB hash batch so HashLane waits on a busy batch and
+    // resumes cleanly mid-range
+    server.fault(OBJ, Some(0), Fault::DropAfter((1 << 20) + 250_000), 1);
+
+    let mut cfg = config();
+    cfg.chunk_size = std::num::NonZeroU64::new(range_size).unwrap();
+    cfg.concurrency = std::num::NonZeroUsize::new(2).unwrap();
+    let (fetcher, _) = fetcher(cfg);
+
+    let (report, bytes) = into_bytes(&fetcher, &job(&server.url(OBJ), blake(&body)))
+        .await
+        .unwrap();
+    assert_eq!(bytes, body);
+    assert_eq!(report.chunks_total, 3);
+    assert_eq!(report.retries, 1);
+    assert_eq!(report.verified, Some(Blake3Hex::digest(&body)));
 }
