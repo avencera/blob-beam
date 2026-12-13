@@ -140,7 +140,8 @@ pub struct SinkJob {
     pub verification: SinkVerification,
     /// The expected size, when known in advance; a known size at or below
     /// [`super::FetchConfig::min_parallel_size`] is fetched with one `GET` and no probe, and a
-    /// different remote size fails the download before any byte is written
+    /// different known remote size fails the download before any byte is written (for a response
+    /// without a length, extra bytes fail as they arrive and a short body fails once it ends)
     pub size: Option<u64>,
 }
 

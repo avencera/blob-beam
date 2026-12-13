@@ -110,12 +110,13 @@ on upload and on both listing checks. Add `--upload "$id-up.json"` to both
 checks. Run warm-ups under separate prefixes and alternate client order.
 
 To measure the in-memory download path (`Fetcher::download_to_sink`, no disk I/O),
-replace `--dest "$dest" ... --write-mode direct` with `--sink memory --blake3` and drop
-`--sync-dir` from `netsample`. Each object is streamed into a sink that counts and drops
-the bytes. Every object's BLAKE3 and GCS CRC32C are checked in process, and the result
-records `"sink": "memory"` and `verified_objects`. Skip `check-download` and pass no
-`--check-download` to `steady`, which accepts a memory run whose `verified_objects`
-equals the object count. `stage` needs `--sink file`.
+replace `--dest "$dest" ... --write-mode direct` with `--sink memory --blake3`, keep
+`--mode get` (including `--mode get --files all` for the full tree, since `--mode sync`
+takes no digests), and drop `--sync-dir` from `netsample`. Each object is streamed into a
+sink that counts and drops the bytes. Every object's BLAKE3 and GCS CRC32C are checked in
+process, and the result records `"sink": "memory"` and `verified_objects`. Skip
+`check-download` and pass no `--check-download` to `steady`, which accepts a memory run
+whose `verified_objects` equals the object count. `stage` needs `--sink file`.
 
 For gcloud keep the timers and checks. Replace the measured upload with
 `gcloud storage cp --recursive stage-large "gs://$BUCKET/$id"`. Create the

@@ -576,3 +576,88 @@ async fn multi_megabyte_ranges_overlap_blake3_batches_and_recover_from_a_mid_ran
     assert_eq!(report.retries, 1);
     assert_eq!(report.verified, Some(Blake3Hex::digest(&body)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_write_cancels_siblings_without_retrying_or_calling_after_return() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FailingSink {
+        entered: Arc<AtomicUsize>,
+        dropped_pending: Arc<AtomicUsize>,
+        failed_once: AtomicBool,
+        closed: AtomicBool,
+        after_close: AtomicUsize,
+        gate: tokio::sync::Notify,
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl RangeSink for FailingSink {
+        async fn prepare(&self, _len: ObjectLen) -> io::Result<()> {
+            if self.closed.load(Ordering::SeqCst) {
+                self.after_close.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        async fn write_at(&self, _offset: u64, _data: Bytes) -> io::Result<()> {
+            if self.closed.load(Ordering::SeqCst) {
+                self.after_close.fetch_add(1, Ordering::SeqCst);
+            }
+            let n = self.entered.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // wait until at least one sibling is parked inside write_at, then fail
+                self.gate.notified().await;
+                self.failed_once.store(true, Ordering::SeqCst);
+                return Err(io::Error::other("device buffer fault"));
+            }
+            self.gate.notify_one();
+            let _dropped = DropCounter(self.dropped_pending.clone());
+            std::future::pending::<io::Result<()>>().await
+        }
+    }
+
+    let server = TestServer::start().await;
+    let body = data(12 * CHUNK as usize, 50);
+    server.put(OBJ, body, Some(ETAG));
+    let (fetcher, _) = fetcher(config());
+
+    let sink = Arc::new(FailingSink {
+        entered: Arc::new(AtomicUsize::new(0)),
+        dropped_pending: Arc::new(AtomicUsize::new(0)),
+        failed_once: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        after_close: AtomicUsize::new(0),
+        gate: tokio::sync::Notify::new(),
+    });
+
+    let err = fetcher
+        .download_to_sink(&job(&server.url(OBJ), SinkVerification::None), sink.clone())
+        .await
+        .unwrap_err();
+    sink.closed.store(true, Ordering::SeqCst);
+    assert!(
+        format!("{err:#}").contains("device buffer fault"),
+        "{err:#}"
+    );
+    assert!(sink.failed_once.load(Ordering::SeqCst));
+    assert!(
+        sink.dropped_pending.load(Ordering::SeqCst) >= 1,
+        "at least one waiting sibling write_at future must be cancelled before return"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        sink.after_close.load(Ordering::SeqCst),
+        0,
+        "no sink calls may occur after download_to_sink returns"
+    );
+    assert!(
+        server.gets(OBJ).len() <= 12,
+        "sink write error must not be retried"
+    );
+}
