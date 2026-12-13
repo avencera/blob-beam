@@ -15,9 +15,15 @@
 //! `check-download` then compares the directory with the manifest, outside the timed run
 //!
 //! With `--sink memory`, `get` and `sync` stream every object through
-//! `Fetcher::download_to_sink` into a sink that counts and drops the bytes, with no file system
+//! `Fetcher::download_to_sink` into a counting sink that drops the bytes, with no file system
 //! I/O: the network, verification (BLAKE3 with `--blake3`, and every GCS object's CRC32C) and
-//! request path of an in-memory consumer such as a GPU weight loader, minus its copy
+//! request path of an in-memory consumer, without assembling or retaining objects.
+//!
+//! With `--sink bytes`, `get` and `sync` load each complete object into a [`BytesSink`], take
+//! the assembled [`Bytes`], verify the assembled bytes against the manifest (length and, with
+//! `--blake3`, BLAKE3), and record end-to-end throughput, peak live object bytes, and how long
+//! objects stayed in memory (dropped per object after verification, or held until the entire
+//! run finishes with `--retain-bytes`)
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -28,12 +34,12 @@ use std::time::{Duration, Instant};
 
 use blob_beam::bulk::{BulkFile, BulkJoin, BulkOptions, BulkPlan, BulkReport, run_bulk};
 use blob_beam::engine::{
-    DownloadOutcome, FetchEvent, ObjectLen, RangeSink, SinkJob, SinkReport, SinkVerification,
-    Verification, WriteMode,
+    BytesSink, DownloadOutcome, FetchEvent, ObjectLen, RangeSink, SinkJob, SinkReport,
+    SinkVerification, Verification, WriteMode,
 };
 use blob_beam::source::{BucketName, ObjectSource, S3Object, SourceResolver};
 use blob_beam::sync::{PrefixUrl, SyncFilter, plan_sync};
-use blob_beam::types::{ByteSize, ExpectedDigest, SafeRelPath};
+use blob_beam::types::{Blake3Hex, ByteSize, ExpectedDigest, SafeRelPath};
 use blob_beam::upload::walk_tree;
 use blob_beam::{FetchConfig, Fetcher};
 use bytes::Bytes;
@@ -65,8 +71,11 @@ pub enum SinkKind {
     /// Files in `--dest`, through `run_bulk`
     File,
     /// A counting in-memory sink per object, through `Fetcher::download_to_sink`, with no file
-    /// system I/O (`get` and `sync` only)
+    /// system I/O (`get` and `sync` only); drops bytes without assembling objects
     Memory,
+    /// Complete object loading into `BytesSink` per object, taking the assembled `Bytes` and
+    /// verifying them against the manifest (`get` and `sync` only)
+    Bytes,
 }
 
 /// `download` arguments
@@ -90,9 +99,14 @@ pub struct DownloadArgs {
     /// The directory to fill (created; must be missing or empty); `--sink file` only
     #[arg(long, required_if_eq("sink", "file"))]
     pub dest: Option<PathBuf>,
-    /// Where the bytes go: files in `--dest`, or a counting sink in memory
+    /// Where the bytes go: files in `--dest`, a counting sink (`memory`), or `BytesSink` object
+    /// loading (`bytes`)
     #[arg(long, value_enum, default_value_t = SinkKind::File)]
     pub sink: SinkKind,
+    /// Retain every assembled `Bytes` object in memory until the whole run finishes (`--sink
+    /// bytes` only); when unset, each object is dropped right after `take()` and verification
+    #[arg(long)]
+    pub retain_bytes: bool,
     /// Name of this run in the results
     #[arg(long)]
     pub label: String,
@@ -167,20 +181,27 @@ impl Shape {
     }
 }
 
-/// Where one run's bytes go, parsed from the arguments so a memory run never names a directory
-/// or joins parts
+/// Where one run's bytes go, parsed from the arguments so an in-memory run never names a
+/// directory or joins parts
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Output {
     Files(PathBuf),
     Memory,
+    Bytes { retain_all: bool },
 }
 
 impl Output {
     fn of(args: &DownloadArgs, shape: Shape) -> Result<Self> {
+        ensure!(
+            !args.retain_bytes || args.sink == SinkKind::Bytes,
+            "--retain-bytes requires --sink bytes"
+        );
         match (args.sink, &args.dest) {
             (SinkKind::File, Some(dest)) => Ok(Self::Files(dest.clone())),
             (SinkKind::File, None) => bail!("--sink file needs --dest"),
-            (SinkKind::Memory, Some(_)) => bail!("--sink memory writes no files; drop --dest"),
+            (SinkKind::Memory | SinkKind::Bytes, Some(_)) => {
+                bail!("in-memory sinks write no files; drop --dest")
+            }
             (SinkKind::Memory, None) => {
                 ensure!(
                     !matches!(shape, Shape::Stage(..)),
@@ -188,7 +209,20 @@ impl Output {
                 );
                 Ok(Self::Memory)
             }
+            (SinkKind::Bytes, None) => {
+                ensure!(
+                    !matches!(shape, Shape::Stage(..)),
+                    "stage joins parts into files; use --sink file"
+                );
+                Ok(Self::Bytes {
+                    retain_all: args.retain_bytes,
+                })
+            }
         }
+    }
+
+    fn is_in_memory(&self) -> bool {
+        !matches!(self, Self::Files(_))
     }
 }
 
@@ -219,9 +253,12 @@ pub struct DownloadResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     dest: Option<String>,
     sink: SinkKind,
-    /// Objects whose BLAKE3 a memory run checked as they arrived
+    /// Objects whose BLAKE3 an in-memory run checked
     #[serde(skip_serializing_if = "Option::is_none")]
     verified_objects: Option<usize>,
+    /// Object loading, memory high-water mark, and residence metrics (`--sink bytes` only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_load: Option<BytesLoadStats>,
     label: String,
     tool: &'static str,
     version: &'static str,
@@ -485,6 +522,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         let ran = match &output {
             Output::Files(dest) => Ran::of_bulk(&run_bulk(&fetcher, plan, dest, options).await?),
             Output::Memory => Ran::of_sinks(&to_memory(&fetcher, plan, options).await?),
+            Output::Bytes { retain_all } => to_bytes(&fetcher, plan, options, *retain_all).await?,
         };
         Ok((size, ran, generations))
     }
@@ -511,7 +549,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         ran.present,
         ran.skipped_parts
     );
-    if output == Output::Memory {
+    if output.is_in_memory() {
         ensure!(
             ran.bytes == size.bytes,
             "{}: the objects delivered {} bytes, not {}",
@@ -541,10 +579,11 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
         gcs,
         dest: match &output {
             Output::Files(dest) => Some(dest.display().to_string()),
-            Output::Memory => None,
+            Output::Memory | Output::Bytes { .. } => None,
         },
         sink: args.sink,
-        verified_objects: (output == Output::Memory).then_some(ran.verified),
+        verified_objects: output.is_in_memory().then_some(ran.verified),
+        bytes_load: ran.bytes_load,
         label: args.label.clone(),
         tool: "blob-beam",
         version: env!("CARGO_PKG_VERSION"),
@@ -571,6 +610,7 @@ pub async fn download(args: &DownloadArgs) -> Result<DownloadResult> {
 }
 
 /// What a run reported, from its bulk report or its sink reports
+#[derive(Debug)]
 struct Ran {
     /// Objects the reports account for (a file joined in place counts its parts)
     sources: usize,
@@ -588,6 +628,64 @@ struct Ran {
     retries: u64,
     /// Objects whose BLAKE3 was checked
     verified: usize,
+    /// Object loading and residence metrics (`--sink bytes` only)
+    bytes_load: Option<BytesLoadStats>,
+}
+
+/// Summary of how long assembled `Bytes` objects stayed in memory (`--sink bytes`)
+#[derive(Debug, Serialize)]
+struct ResidenceStats {
+    count: usize,
+    min: f64,
+    median: f64,
+    p90: f64,
+    max: f64,
+    mean: f64,
+}
+
+impl ResidenceStats {
+    fn of(values: &[f64]) -> Self {
+        if values.is_empty() {
+            return Self {
+                count: 0,
+                min: 0.0,
+                median: 0.0,
+                p90: 0.0,
+                max: 0.0,
+                mean: 0.0,
+            };
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
+        let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        Self {
+            count: sorted.len(),
+            min: sorted[0],
+            median: pct(50),
+            p90: pct(90),
+            max: sorted[sorted.len() - 1],
+            mean,
+        }
+    }
+}
+
+/// End-to-end object loading metrics for `--sink bytes`
+#[derive(Debug, Serialize)]
+struct BytesLoadStats {
+    /// `"per-object"` (dropped after `take()` + verify) or `"all-objects"` (retained until all
+    /// objects finish and verify)
+    retention: &'static str,
+    /// Objects held simultaneously until run completion (`0` in per-object mode)
+    retained_objects: usize,
+    /// Assembled bytes held simultaneously until run completion (`0` in per-object mode)
+    retained_bytes: u64,
+    /// Peak simultaneous in-flight + retained object bytes tracked in process
+    peak_live_bytes: u64,
+    /// Cumulative seconds spent hashing assembled `Bytes` after `take()`
+    verify_secs: f64,
+    /// How long each object stayed in memory (from `BytesSink` allocation to drop), in seconds
+    object_residence_secs: ResidenceStats,
 }
 
 impl Ran {
@@ -610,6 +708,7 @@ impl Ran {
                 .iter()
                 .filter(|file| file.verified.is_some())
                 .count(),
+            bytes_load: None,
         }
     }
 
@@ -626,6 +725,7 @@ impl Ran {
                 .iter()
                 .filter(|report| report.verified.is_some())
                 .count(),
+            bytes_load: None,
         }
     }
 }
@@ -710,6 +810,179 @@ async fn to_memory(
     )?;
     small.extend(large);
     Ok(small)
+}
+
+/// Loads every object of `plan` into its own [`BytesSink`], calls [`BytesSink::take`] to obtain
+/// the assembled [`Bytes`], verifies the assembled bytes against the manifest (length and, when
+/// `--blake3` is requested, parallel BLAKE3 over the assembled buffer), and tracks live memory
+/// and object residence times
+async fn to_bytes(
+    fetcher: &Fetcher,
+    plan: BulkPlan,
+    options: BulkOptions,
+    retain_all: bool,
+) -> Result<Ran> {
+    ensure!(plan.joins.is_empty(), "a bytes run joins no parts");
+    let small_max = fetcher.config().min_parallel_size;
+    let (small, mut large): (Vec<BulkFile>, Vec<BulkFile>) = plan
+        .files
+        .into_iter()
+        .partition(|file| file.size.is_some_and(|size| size <= small_max));
+    // start largest objects first so a single huge object never runs alone at the tail
+    large.sort_by_key(|a| std::cmp::Reverse(a.size));
+
+    let live_bytes = Arc::new(AtomicU64::new(0));
+    let peak_live_bytes = Arc::new(AtomicU64::new(0));
+    let verify_nanos = Arc::new(AtomicU64::new(0));
+    let residences = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+    let retained = Arc::new(std::sync::Mutex::new(Vec::<(Bytes, Instant, u64)>::new()));
+
+    let lane = |files: Vec<BulkFile>, at_once: NonZeroUsize| {
+        let live_bytes = live_bytes.clone();
+        let peak_live_bytes = peak_live_bytes.clone();
+        let verify_nanos = verify_nanos.clone();
+        let residences = residences.clone();
+        let retained = retained.clone();
+        futures::stream::iter(files)
+            .map(move |file| {
+                let live_bytes = live_bytes.clone();
+                let peak_live_bytes = peak_live_bytes.clone();
+                let verify_nanos = verify_nanos.clone();
+                let residences = residences.clone();
+                let retained = retained.clone();
+                async move {
+                    let expected_blake3 = match SinkVerification::try_from(file.verification)? {
+                        SinkVerification::None => None,
+                        SinkVerification::Blake3(digest) => Some(digest),
+                    };
+                    let expected_size = file.size.unwrap_or(0);
+                    let limit = file.size.unwrap_or(u64::MAX);
+                    let job = SinkJob {
+                        object: file.object,
+                        // verify the complete assembled `Bytes` after `take()` instead of
+                        // hashing twice (GCS CRC32C is still verified on the wire)
+                        verification: SinkVerification::None,
+                        size: file.size,
+                    };
+                    let obj_started = Instant::now();
+                    let cur = live_bytes.fetch_add(expected_size, Ordering::Relaxed) + expected_size;
+                    peak_live_bytes.fetch_max(cur, Ordering::Relaxed);
+                    let sink = Arc::new(BytesSink::new(limit));
+                    let download = fetcher
+                        .download_to_sink(&job, sink.clone())
+                        .await
+                        .wrap_err_with(|| format!("downloading {}", file.rel_path));
+                    let report = match download {
+                        Ok(report) => report,
+                        Err(err) => {
+                            drop(sink);
+                            live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    };
+                    let bytes = sink.take();
+                    drop(sink);
+                    if bytes.len() as u64 != report.size {
+                        live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                        bail!(
+                            "{}: BytesSink assembled {} of {} bytes",
+                            file.rel_path,
+                            bytes.len(),
+                            report.size
+                        );
+                    }
+                    let verified = if let Some(expected) = expected_blake3 {
+                        let verify_started = Instant::now();
+                        let check_bytes = bytes.clone();
+                        let actual = tokio::task::spawn_blocking(move || {
+                            let mut hasher = blake3::Hasher::new();
+                            hasher.update_rayon(&check_bytes);
+                            Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
+                        })
+                        .await
+                        .map_err(|err| eyre!("BLAKE3 verification task failed: {err}"))?;
+                        verify_nanos.fetch_add(
+                            verify_started.elapsed().as_nanos() as u64,
+                            Ordering::Relaxed,
+                        );
+                        if actual != expected {
+                            drop(bytes);
+                            live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                            bail!(
+                                "{}: assembled BytesSink BLAKE3 mismatch: expected {expected}, got {actual}",
+                                file.rel_path
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if retain_all {
+                        retained
+                            .lock()
+                            .expect("retained lock")
+                            .push((bytes, obj_started, expected_size));
+                    } else {
+                        drop(bytes);
+                        live_bytes.fetch_sub(expected_size, Ordering::Relaxed);
+                        residences
+                            .lock()
+                            .expect("residences lock")
+                            .push(obj_started.elapsed().as_secs_f64());
+                    }
+                    Ok::<_, eyre::Report>((report, verified))
+                }
+            })
+            .buffer_unordered(at_once.get())
+            .try_collect::<Vec<_>>()
+    };
+
+    let (mut small_res, large_res) = futures::try_join!(
+        lane(small, options.small_streams),
+        lane(large, options.file_concurrency)
+    )?;
+    small_res.extend(large_res);
+
+    let (retained_objects, retained_bytes) = if retain_all {
+        let mut held = retained.lock().expect("retained lock");
+        let objects = held.len();
+        let total: u64 = held.iter().map(|(bytes, _, _)| bytes.len() as u64).sum();
+        let mut res = residences.lock().expect("residences lock");
+        for (bytes, started, tracked) in held.drain(..) {
+            res.push(started.elapsed().as_secs_f64());
+            drop(bytes);
+            live_bytes.fetch_sub(tracked, Ordering::Relaxed);
+        }
+        (objects, total)
+    } else {
+        (0, 0)
+    };
+
+    let res = residences.lock().expect("residences lock");
+    let object_residence_secs = ResidenceStats::of(&res);
+    let verify_secs = verify_nanos.load(Ordering::Relaxed) as f64 / 1e9;
+    Ok(Ran {
+        sources: small_res.len(),
+        present: 0,
+        skipped_parts: 0,
+        joined: 0,
+        bytes: small_res.iter().map(|(r, _)| r.size).sum(),
+        fetched_bytes: small_res.iter().map(|(r, _)| r.fetched_bytes).sum(),
+        retries: small_res.iter().map(|(r, _)| r.retries).sum(),
+        verified: small_res.iter().filter(|(_, v)| *v).count(),
+        bytes_load: Some(BytesLoadStats {
+            retention: if retain_all {
+                "all-objects"
+            } else {
+                "per-object"
+            },
+            retained_objects,
+            retained_bytes,
+            peak_live_bytes: peak_live_bytes.load(Ordering::Relaxed),
+            verify_secs,
+            object_residence_secs,
+        }),
+    })
 }
 
 /// A plan's object count and bytes
@@ -1138,6 +1411,7 @@ mod tests {
             blake3,
             dest: Some(PathBuf::new()),
             sink: SinkKind::File,
+            retain_bytes: false,
             label: "l".to_string(),
             connections: 1,
             concurrency: None,
@@ -1179,5 +1453,144 @@ mod tests {
         assert!(Output::of(&named, shape).is_err());
         let stage = memory(args(Mode::Stage, FileSet::All, true), None);
         assert!(Output::of(&stage, Shape::of(&stage).unwrap()).is_err());
+
+        // --sink bytes validates dest, stage, and --retain-bytes
+        let mut bytes_run = args(Mode::Get, FileSet::All, true);
+        bytes_run.sink = SinkKind::Bytes;
+        bytes_run.dest = None;
+        assert_eq!(
+            Output::of(&bytes_run, shape).unwrap(),
+            Output::Bytes { retain_all: false }
+        );
+        bytes_run.retain_bytes = true;
+        assert_eq!(
+            Output::of(&bytes_run, shape).unwrap(),
+            Output::Bytes { retain_all: true }
+        );
+        let mut bad_retain = args(Mode::Get, FileSet::All, true);
+        bad_retain.retain_bytes = true;
+        assert!(Output::of(&bad_retain, shape).is_err());
+        let mut bad_stage = args(Mode::Stage, FileSet::All, true);
+        bad_stage.sink = SinkKind::Bytes;
+        bad_stage.dest = None;
+        assert!(Output::of(&bad_stage, Shape::of(&bad_stage).unwrap()).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn to_bytes_loads_verifies_and_tracks_retention() {
+        use blob_beam::source::RemoteObject;
+        use blob_beam::types::RedactedUrl;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payloads: Vec<Vec<u8>> = vec![
+            (0..90_000usize).map(|i| (i * 17 % 251) as u8).collect(),
+            (0..140_000usize).map(|i| (i * 31 % 251) as u8).collect(),
+        ];
+        let served = Arc::new(payloads.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&req);
+                    let first = line.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let idx: usize = path.trim_start_matches('/').parse().unwrap_or(0);
+                    let body = &served[idx];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let make_plan = |corrupt: bool| {
+            let files = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, body)| {
+                    let mut digest = Blake3Hex::digest(body);
+                    if corrupt && i == 0 {
+                        digest = Blake3Hex::digest(b"wrong");
+                    }
+                    BulkFile {
+                        object: RemoteObject::plain(
+                            RedactedUrl::parse(&format!("http://{addr}/{i}")).unwrap(),
+                        ),
+                        rel_path: format!("obj-{i}.bin").parse().unwrap(),
+                        verification: Verification::Digest(ExpectedDigest::Blake3(digest)),
+                        size: Some(body.len() as u64),
+                    }
+                })
+                .collect();
+            BulkPlan {
+                files,
+                joins: Vec::new(),
+            }
+        };
+
+        let cfg = FetchConfig {
+            min_parallel_size: 1 << 20,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(cfg, blob_beam::engine::silent()).unwrap();
+        let options = BulkOptions {
+            file_concurrency: NonZeroUsize::new(2).unwrap(),
+            small_streams: NonZeroUsize::new(2).unwrap(),
+            ..BulkOptions::default()
+        };
+        let total: u64 = payloads.iter().map(|b| b.len() as u64).sum();
+
+        // per-object mode verifies and drops each object
+        let per_obj = to_bytes(&fetcher, make_plan(false), options, false)
+            .await
+            .unwrap();
+        assert_eq!(per_obj.sources, 2);
+        assert_eq!(per_obj.bytes, total);
+        assert_eq!(per_obj.verified, 2);
+        let load = per_obj.bytes_load.unwrap();
+        assert_eq!(load.retention, "per-object");
+        assert_eq!(load.retained_objects, 0);
+        assert_eq!(load.retained_bytes, 0);
+        assert!(load.peak_live_bytes >= payloads[1].len() as u64);
+        assert_eq!(load.object_residence_secs.count, 2);
+
+        // all-objects mode retains every assembled Bytes until all finish
+        let all_obj = to_bytes(&fetcher, make_plan(false), options, true)
+            .await
+            .unwrap();
+        assert_eq!(all_obj.verified, 2);
+        let load = all_obj.bytes_load.unwrap();
+        assert_eq!(load.retention, "all-objects");
+        assert_eq!(load.retained_objects, 2);
+        assert_eq!(load.retained_bytes, total);
+        assert_eq!(load.peak_live_bytes, total);
+        assert_eq!(load.object_residence_secs.count, 2);
+
+        // corrupt manifest digest fails closed
+        let err = to_bytes(&fetcher, make_plan(true), options, false)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("assembled BytesSink BLAKE3 mismatch"),
+            "{err:#}"
+        );
     }
 }

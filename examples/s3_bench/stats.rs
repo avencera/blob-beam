@@ -523,7 +523,7 @@ fn verified_rate(args: &SteadyArgs, path: &Path) -> Result<Rate> {
                 layout = "files";
             }
             in_memory = flow == Flow::Download
-                && transfer.sink.as_deref() == Some("memory")
+                && matches!(transfer.sink.as_deref(), Some("memory" | "bytes"))
                 && transfer.dest.is_none()
                 && transfer.verified_objects == Some(count);
         }
