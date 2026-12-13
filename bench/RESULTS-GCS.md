@@ -10,16 +10,28 @@ with 3.3× less CPU and 46% fewer GET requests. The 9,213-file full tree passed
 0 retries).
 
 In RAM (`tmpfs`, removing the local SSD ceiling), optimized HTTP upload hit
-**8.19 GiB/s** (**70.32 Gbps** end-to-end, **97.43 Gbps** 10–90% steady) at
-16.0 GiB RSS, **+12.7%** over `v0.6.0` (7.26 GiB/s at 24.7 GiB RSS) and
-**4.41×** faster than stock `gcloud storage` (1.86 GiB/s). After adding a
-per-file self-draining buffered writer (512 KiB L2/L3-hot cap, 8 MiB per-file
-write-ahead, inline hardware CRC32C) and work-conserving fair connection
-sharing across bulk files (Host E), `tmpfs` downloads jumped from **3.49 GiB/s**
-to **5.45 GiB/s** on DirectPath ALTS (repeat **5.38 GiB/s**) and **5.32 GiB/s**
-on HTTP (`256 KiB` write buffer; **5.12 GiB/s** at the default `2 MiB` flag),
-beating stock `gcloud storage` on the same VM (**4.90 GiB/s**) by **+11.1%**
-with 2.3× less kernel `sys` time and 32% less total CPU.
+**8.19–8.31 GiB/s** (**70.3–71.4 Gbps** end-to-end, **97.4–100.0 Gbps** 10–90%
+steady) at 16.0 GiB RSS, **+12.7%** over `v0.6.0` (7.26 GiB/s at 24.7 GiB RSS)
+and **4.41×** faster than stock `gcloud storage` (1.86 GiB/s). On `tmpfs`
+downloads (53.92 GiB, 16 objects), the per-file buffered writer (Host E) lifted
+buffered `tmpfs` throughput from **3.49 GiB/s** to **5.45 GiB/s** on DirectPath
+ALTS (**5.12–5.32 GiB/s** HTTP), and opt-in `WriteMode::Mmap` (Hosts F and G)
+reached **8.50–8.52 GiB/s** (**73.0–73.2 Gbps** end-to-end, **89.4–92.3 Gbps**
+10–90% steady) on HTTP (**8.00–8.23 GiB/s** DirectPath ALTS) — **1.51×–2.15×**
+same-VM `gcloud storage` (**5.64 GiB/s** on Host G; **3.97 GiB/s** on Host F;
+**4.90 GiB/s** on Host E).
+
+Downloading directly into application memory via `Fetcher::download_to_sink` on
+the same 53.92 GiB prefix and VM (Host G, with full BLAKE3 verification) reached
+**9.74 GiB/s** (repeat **9.56 GiB/s**, **83.7 Gbps** end-to-end, **43.7 GiB**
+peak OS RSS) when loading complete objects into `BytesSink`, taking the
+assembled `Bytes`, verifying, and dropping per object, and **8.49–8.91 GiB/s**
+(**73.0–76.5 Gbps**, DirectPath ALTS, **54.7 GiB** peak OS RSS) when retaining
+all 16 assembled objects (**53.92 GiB**) live in memory simultaneously until
+every object finishes and verifies. Separately, a counting-only sink
+(`--sink memory --blake3`, which streams and hashes without retaining object
+buffers) reached **10.70 GiB/s** (**92.0 Gbps** end-to-end, **100.6 Gbps**
+10–90% steady, **451 MiB** RSS; **10.51 GiB/s** repeated on Host F).
 
 On an earlier 100 Gbps VM running `v0.6.0` (Host C), blob-beam uploaded the
 154 GiB large set at **4.47 GiB/s** (49.3 GiB RSS) and downloaded it at
@@ -475,6 +487,76 @@ reached **5.322 GiB/s** (`w256k`, **+8.5%** over `gcloud`, `780 MiB` RSS) and
 **5.120 GiB/s** at the default `2 MiB` flag (**+4.4%** over `gcloud`, `821 MiB`
 RSS). Note that the `5.075 GiB/s` direct-read `fio` probe above was measured on
 Host C, not Host D.
+
+#### Follow-up: `WriteMode::Mmap`, full-object `BytesSink` loading, and counting sink (Hosts F and G, same 53.92 GiB manifest)
+
+Hosts F and G ran on December 12, 2026 on fresh `c4n-standard-48-lssd` VMs in
+`us-central1-a` (same Debian 13 OS, kernel, 100 Gbps gVNIC, and 53.92 GiB
+16-object `tmpfs` manifest SHA256
+`4548fabc3beff02db84470f50fb02b1ef3bb62d65fae34e802fd476f20210497`). Every run
+passed full verification with 0 errors, 0 retries, and 0 HTTP 503s. File
+downloads (`buffered`, `mmap`, `gcloud`) ran `sync -f` inside the timer and
+verified every written file's BLAKE3 afterward; `blob-beam get --write-mode mmap
+--json` on `/mnt/ram` confirmed `"write_mode": "mmap"`. Full-object `BytesSink`
+runs (`--sink bytes --blake3`) assembled each complete object into a `BytesSink`,
+called `sink.take()`, and hashed the assembled `Bytes` with BLAKE3 against the
+manifest inside the timer; `--retain-bytes` held all 16 assembled `Bytes`
+objects (`53.92 GiB`) live in memory simultaneously until every object finished
+and verified. Counting-sink runs (`--sink memory --blake3`) are kept separate:
+they stream and BLAKE3-verify every byte without assembling or retaining objects.
+
+**Host F (`e5e6308`, 16/16 verified — `tmpfs` `mmap` sweep & counting sink, seed upload `7.945 GiB/s`):**
+
+| Run | Mode / transport | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | RSS MiB | Sock | P10 | Calls |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| F ram-buffered-direct-c192 | `tmpfs` buffered DirectPath (`c192`, `k16`) | 10.09 | 5.344 | 45.90 | 54.38 | 10.15 (50.0 / 52.4) | 4,217 | 37 | 29 | 4,718 |
+| **F ram-mmap-http-c192** | **`tmpfs` `mmap` HTTP (`c192`, `k16`)** | **6.34** | **8.500** | **73.02** | **92.30** | 33.75 (71.2 / 142.9) | 44,250 | 224 | 150 | 4,718 |
+| **F ram-mmap-repeat-best** | **`tmpfs` `mmap` HTTP (`c192`, `k16` repeat)** | **6.33** | **8.519** | **73.18** | **89.88** | 35.91 (66.3 / 161.0) | 40,239 | 315 | 171 | 4,718 |
+| F ram-mmap-direct-c192 | `tmpfs` `mmap` DirectPath (`c192`, `k16`) | 6.55 | 8.226 | 70.66 | 87.74 | 34.03 (74.5 / 148.5) | 45,047 | 37 | 32 | 4,718 |
+| F ram-mmap-direct-c256 | `tmpfs` `mmap` DirectPath (`c256`, `k32`) | 7.14 | 7.548 | 64.84 | 85.95 | 30.28 (71.2 / 145.0) | 47,796 | 36 | 32 | 3,531 |
+| F ram-mmap-http-c256 | `tmpfs` `mmap` HTTP (`c256`, `k32`) | 7.73 | 6.974 | 59.91 | 86.67 | 30.06 (67.2 / 165.2) | 44,734 | 342 | 222 | 3,531 |
+| F ram-gcloud-down | stock `gcloud storage` (`tmpfs`, same VM) | 13.58 | 3.971 | 34.11 | 58.70 | 14.65 (46.8 / 152.1) | 94 | 67 | 12 | — |
+| **F ram-mem-http-c192** | **counting `--sink memory --blake3` HTTP (`c192`, `k16`)** | **5.13** | **10.509** | **90.27** | **100.31** | 33.49 (106.1 / 65.7) | **432** | 200 | 164 | 4,718 |
+| **F ram-mem-repeat-best** | **counting `--sink memory --blake3` HTTP (repeat)** | **5.13** | **10.506** | **90.25** | **100.97** | 33.62 (106.6 / 66.0) | **433** | 198 | 166 | 4,718 |
+| F ram-mem-direct-c192 | counting `--sink memory --blake3` DirectPath (`c192`, `k16`) | 5.63 | 9.584 | 82.32 | 97.81 | **13.95** (50.6 / 27.9) | 914 | 36 | 32 | 4,718 |
+| F ram-mem-direct-c256 | counting `--sink memory --blake3` DirectPath (`c256`, `k32`) | 5.73 | 9.415 | 80.87 | 98.37 | **13.82** (51.3 / 27.8) | 1,050 | 37 | 32 | 3,531 |
+
+**Host G (`e319145`, 18/18 verified — same-VM comparison of full-object `BytesSink` loading vs counting sink vs `tmpfs` `buffered`/`mmap` vs `gcloud`, seed upload `8.313 GiB/s` / `100.00 Gbps` 10–90%):**
+
+Note on Host G (`e319145`) instrumentation boundaries: Peak OS RSS is measured
+independently by GNU `/usr/bin/time`. In `e319145`, the driver's own
+in-flight byte counter and per-object duration timer started at task launch
+(before `BytesSink::prepare`, so they include probe/connection setup and count
+all 16 concurrent object tasks launched under `file_concurrency = 32`), the
+50th-percentile column (`p50`) reported the lower-middle sample for the even
+16-object count, and `verify_secs` wrapped `tokio::task::spawn_blocking` (so it
+includes blocking pool scheduling wait). Subsequent commits narrowed `s3-bench`
+to track live bytes and residence from `prepare()` through release, average the
+two middle values for even medians, and time BLAKE3 inside the blocking closure;
+end-to-end throughput, retained bytes, and OS RSS are unaffected.
+
+| Run | Category | Mode / transport (`c192`, `k16`) | Sec | GiB/s | Gbps | 10–90% Gbps | CPU cores (u/s s) | Peak OS RSS | Peak in-flight / retained | Task-to-drop p50 / max |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|
+| G ram-buffered-http-c192 | `tmpfs` file | buffered HTTP (`w512K`) | 10.43 | 5.169 | 44.40 | 50.72 | 11.87 (49.7 / 74.2) | 826 MiB | file (`tmpfs`) | — |
+| G ram-buffered-direct-c192 | `tmpfs` file | buffered DirectPath (`w512K`) | 10.00 | 5.391 | 46.31 | 54.88 | 10.72 (52.8 / 54.4) | 4,248 MiB | file (`tmpfs`) | — |
+| **G ram-mmap-http-c192** | **`tmpfs` file** | **`mmap` HTTP** | **6.34** | **8.499** | **73.01** | **89.35** | 36.13 (65.8 / 163.4) | 44,683 MiB | file (`tmpfs`) | — |
+| G ram-mmap-direct-c192 | `tmpfs` file | `mmap` DirectPath | 6.74 | 7.999 | 68.71 | 85.99 | 33.46 (71.7 / 153.9) | 45,996 MiB | file (`tmpfs`) | — |
+| G ram-gcloud-down | `tmpfs` file | stock `gcloud storage` (same VM) | 9.57 | 5.636 | 48.41 | 61.30 | 21.70 (46.6 / 161.0) | 94 MiB | file (`tmpfs`) | — |
+| **G ram-bytes-perobj-http-c192** | **full-object RAM** | **`BytesSink` per-object + BLAKE3, HTTP** | **5.53** | **9.742** | **83.69** | **96.98** | 38.48 (91.3 / 121.6) | **44,745 MiB** | 53.92 / 0 GiB | **2.12 s / 5.47 s** |
+| **G ram-bytes-perobj-repeat** | **full-object RAM** | **`BytesSink` per-object + BLAKE3, HTTP (repeat)** | **5.64** | **9.560** | **82.12** | **96.42** | 37.11 (92.6 / 116.7) | **44,677 MiB** | 53.92 / 0 GiB | **1.95 s / 5.51 s** |
+| G ram-bytes-perobj-direct-c192 | full-object RAM | `BytesSink` per-object + BLAKE3, DirectPath | 6.37 | 8.462 | 72.69 | 88.74 | 35.13 (115.3 / 108.5) | 48,386 MiB | 53.92 / 0 GiB | 1.60 s / 6.12 s |
+| **G ram-bytes-retain-direct-c192** | **full-object RAM (all held)** | **`BytesSink` `--retain-bytes` + BLAKE3, DirectPath** | **6.35** | **8.495** | **72.97** | **87.07** | 35.86 (115.8 / 111.8) | **56,015 MiB** | **53.92 / 53.92 GiB** | **5.93 s / 6.04 s** |
+| **G ram-bytes-retain-repeat** | **full-object RAM (all held)** | **`BytesSink` `--retain-bytes` + BLAKE3, DirectPath (repeat)** | **6.05** | **8.905** | **76.49** | **88.42** | 37.23 (113.7 / 111.7) | **55,973 MiB** | **53.92 / 53.92 GiB** | **5.72 s / 5.85 s** |
+| G ram-bytes-retain-http-c192 | full-object RAM (all held) | `BytesSink` `--retain-bytes` + BLAKE3, HTTP | 7.73 | 6.972 | 59.89 | 97.69 | 27.57 (91.9 / 121.3) | 55,508 MiB | 53.92 / 53.92 GiB | 7.46 s / 7.59 s |
+| **G ram-counting-http-c192** | **counting sink (no retention)** | **`--sink memory --blake3`, HTTP** | **5.04** | **10.705** | **91.95** | **100.59** | 34.07 (105.5 / 66.1) | **451 MiB** | 0 / 0 GiB | — |
+| G ram-counting-direct-c192 | counting sink (no retention) | `--sink memory --blake3`, DirectPath | 5.83 | 9.254 | 79.49 | 98.10 | **13.37** (49.9 / 28.0) | 861 MiB | 0 / 0 GiB | — |
+
+Key observations across Hosts F and G:
+- **`WriteMode::Mmap` on `tmpfs` (`8.50–8.52 GiB/s` HTTP, `8.00–8.23 GiB/s` DirectPath)** bypasses per-inode `pwrite` lock contention and beats buffered `tmpfs` (`5.17–5.39 GiB/s`) by **+58%** and same-VM `gcloud` by **1.51×** (Host G `5.64 GiB/s`) to **2.15×** (Host F `3.97 GiB/s`).
+- **Full-object `BytesSink` loading** proves real application-memory performance with full BLAKE3 verification of the assembled `Bytes` buffers (`verify_secs` summed `2.08–4.08 s` across tasks including blocking-pool wait):
+  - **Per-object (`take()` + verify + drop):** **9.74 GiB/s** (repeat **9.56 GiB/s**, `83.7 Gbps` end-to-end) over HTTP, with **43.7 GiB** peak OS RSS and **1.95–2.12 s** `p50` (**5.47–5.51 s** max) task-to-drop duration (all 16 objects ran concurrently under `file_concurrency = 32`, while earlier objects released physical pages before the largest object finished faulting).
+  - **Retain-all (`--retain-bytes`, all 53.92 GiB held simultaneously):** **8.49–8.91 GiB/s** (`73.0–76.5 Gbps` end-to-end) over DirectPath ALTS at **54.7 GiB** peak OS RSS (`53.92 GiB` retained until all 16 objects verified, **5.72–5.93 s** `p50` / **5.85–6.04 s** max task-to-drop duration), versus **6.97 GiB/s** over HTTP. On the counting runs DirectPath ALTS also used lower total process CPU (`13.4` vs `34.1` cores, including hashing); the exact cause of the retain-all throughput difference was not profiled.
+- **Counting sink (`--sink memory --blake3`)** measures the streaming/hashing network ceiling without object allocation or retention: **10.70 GiB/s** (`92.0 Gbps` end-to-end, `100.6 Gbps` 10–90% steady) at `451 MiB` RSS on Host G (**10.51 / 10.51 GiB/s** on Host F).
 
 ### 8× local SSDs (exact 154 GiB tree, manifest SHA256 `b670c036...`)
 
