@@ -20,7 +20,7 @@ with the default GCS transport, compared with 2.28 GiB/s down for stock
 `gcloud storage` on the same VM (and 3.10 / 2.45 GiB/s on an earlier VM).
 In RAM (`tmpfs`, without the SSD ceiling), upload reached 8.19–8.31 GiB/s
 (97.4–100.0 Gbps 10–90% steady) versus 1.86 GiB/s for `gcloud storage`. On the
-same 53.92 GiB prefix and VM, `tmpfs` downloads reached 5.39–5.45 GiB/s
+same 53.92 GiB prefix across matching VMs, `tmpfs` downloads reached 5.39–5.45 GiB/s
 buffered and 8.50–8.52 GiB/s with opt-in `--write-mode mmap` (versus 3.97–5.64
 GiB/s for `gcloud storage`). Downloading directly into application memory via
 `Fetcher::download_to_sink` with full BLAKE3 verification reached 9.56–9.74

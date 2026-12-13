@@ -6,12 +6,15 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Added
 
 - Added `cargo binstall blob-beam` support (`[package.metadata.binstall]` in `Cargo.toml`) and
-  release workflow jobs to build, verify, and attach prebuilt `blob-beam` CLI archives (plus
-  `SHA256SUMS.txt`) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-  `aarch64-apple-darwin`, and `x86_64-apple-darwin` to GitHub releases.
+  release workflow jobs to build, verify (including a Linux glibc 2.35 ceiling check), and attach
+  prebuilt `blob-beam` CLI archives (plus `SHA256SUMS.txt`) for `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin` to GitHub
+  releases.
 - Added `Fetcher::download_to_sink` for parallel ranged downloads into caller-owned memory with
   no file system I/O, for GPU weight loaders and in-memory pipelines. A `RangeSink` gets
   `prepare(ObjectLen)` with the exact length before any write, then concurrent
@@ -20,10 +23,14 @@ All notable changes to blob-beam are listed here. The format follows
   mid-range retries, connection budget, BLAKE3 subtree hashing (on the blocking pool, without
   read-back) and GCS CRC32C checks. `SinkVerification` accepts no digest or a BLAKE3 only.
   `BytesSink` assembles an object in one striped allocation and returns it as `Bytes` without
-  a copy. `s3-bench download --sink memory` measures the path without disk, and `steady`
-  accepts its in-process BLAKE3 checks in place of `check-download`.
+  a copy. `s3-bench download` adds `--sink memory` (counting ceiling, reaching 10.51–10.70 GiB/s
+  on 100 Gbps GCS) and `--sink bytes` / `--retain-bytes` (full-object `BytesSink` loading with
+  BLAKE3 verification, reaching 9.56–9.74 GiB/s per-object and 8.49–8.91 GiB/s holding all
+  53.92 GiB live in RAM simultaneously), and `steady` accepts their in-process BLAKE3 checks in
+  place of `check-download`.
 - `WriteMode::Mmap` and `--write-mode mmap` (also in `s3-bench download`): opt-in mapped writes for
-  ranged downloads into Linux tmpfs. Range workers coalesce received bytes into bounded 512 KiB
+  ranged downloads into Linux tmpfs, reaching 8.50–8.52 GiB/s on 100 Gbps GCS (1.51×–2.15×
+  same-VM `gcloud storage`). Range workers coalesce received bytes into bounded 512 KiB
   pool buffers and copy them into a shared mapping of the locked part file across cores on the
   blocking pool, instead of `pwrite`, whose per-inode write lock caps one tmpfs file at about
   2.2 GiB/s. It falls back to buffered writes off tmpfs, on other OSes, and when tmpfs lacks room
@@ -363,7 +370,8 @@ All notable changes to blob-beam are listed here. The format follows
   without clap or color-eyre under `default-features = false`, and an opt-in `http2`
   feature.
 
-[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/avencera/blob-beam/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/avencera/blob-beam/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/avencera/blob-beam/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/avencera/blob-beam/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/avencera/blob-beam/compare/v0.4.1...v0.5.0
