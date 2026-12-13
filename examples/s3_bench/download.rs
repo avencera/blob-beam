@@ -855,13 +855,13 @@ struct LiveAlloc {
 }
 
 impl LiveAlloc {
-    fn new(tracker: Arc<LiveTracker>, bytes: u64, fixed: bool) -> Self {
+    fn new(tracker: Arc<LiveTracker>, bytes: u64, fixed: bool, allocated_at: Instant) -> Self {
         tracker.add(bytes);
         Self {
             tracker,
             bytes,
             fixed,
-            allocated_at: Instant::now(),
+            allocated_at,
         }
     }
 
@@ -913,6 +913,8 @@ impl TrackedBytesSink {
 
 impl RangeSink for TrackedBytesSink {
     async fn prepare(&self, len: ObjectLen) -> std::io::Result<()> {
+        // capture before prepare so a fresh buffer's allocation and zeroing count toward residence
+        let alloc_started = Instant::now();
         self.inner.prepare(len).await?;
         let (known, initial_bytes) = match len {
             ObjectLen::Known(n) => (true, n),
@@ -929,7 +931,12 @@ impl RangeSink for TrackedBytesSink {
         }
         // otherwise BytesSink replaced its buffer; drop the old guard before recording the new one
         *slot = None;
-        *slot = Some(LiveAlloc::new(self.tracker.clone(), initial_bytes, known));
+        *slot = Some(LiveAlloc::new(
+            self.tracker.clone(),
+            initial_bytes,
+            known,
+            alloc_started,
+        ));
         Ok(())
     }
 
@@ -1014,19 +1021,17 @@ async fn to_bytes(
                         );
                     }
                     let verified = if let Some(expected) = expected_blake3 {
-                        let verify_started = Instant::now();
                         let check_bytes = bytes.clone();
-                        let actual = tokio::task::spawn_blocking(move || {
+                        let (actual, elapsed) = tokio::task::spawn_blocking(move || {
+                            let verify_started = Instant::now();
                             let mut hasher = blake3::Hasher::new();
                             hasher.update_rayon(&check_bytes);
-                            Blake3Hex::from_bytes(*hasher.finalize().as_bytes())
+                            let digest = Blake3Hex::from_bytes(*hasher.finalize().as_bytes());
+                            (digest, verify_started.elapsed())
                         })
                         .await
                         .map_err(|err| eyre!("BLAKE3 verification task failed: {err}"))?;
-                        verify_nanos.fetch_add(
-                            verify_started.elapsed().as_nanos() as u64,
-                            Ordering::Relaxed,
-                        );
+                        verify_nanos.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
                         if actual != expected {
                             drop(bytes);
                             drop(alloc);
