@@ -850,15 +850,17 @@ impl LiveTracker {
 struct LiveAlloc {
     tracker: Arc<LiveTracker>,
     bytes: u64,
+    fixed: bool,
     allocated_at: Instant,
 }
 
 impl LiveAlloc {
-    fn new(tracker: Arc<LiveTracker>, bytes: u64) -> Self {
+    fn new(tracker: Arc<LiveTracker>, bytes: u64, fixed: bool) -> Self {
         tracker.add(bytes);
         Self {
             tracker,
             bytes,
+            fixed,
             allocated_at: Instant::now(),
         }
     }
@@ -918,9 +920,16 @@ impl RangeSink for TrackedBytesSink {
         };
         self.known_len.store(known, Ordering::Relaxed);
         let mut slot = self.alloc.lock().expect("alloc lock");
-        // drop any prior allocation first so a whole-object rewind resets live bytes cleanly
+        // BytesSink reuses an existing fixed-size buffer of the same length across retries, so
+        // keep the original LiveAlloc and its residence timer intact when that happens
+        if known
+            && matches!(slot.as_ref(), Some(alloc) if alloc.fixed && alloc.bytes == initial_bytes)
+        {
+            return Ok(());
+        }
+        // otherwise BytesSink replaced its buffer; drop the old guard before recording the new one
         *slot = None;
-        *slot = Some(LiveAlloc::new(self.tracker.clone(), initial_bytes));
+        *slot = Some(LiveAlloc::new(self.tracker.clone(), initial_bytes, known));
         Ok(())
     }
 
@@ -1801,6 +1810,86 @@ mod tests {
         assert!(
             load.object_residence_secs.min < 0.08,
             "queued second object residence must exclude its ~150ms connection wait: {:?}",
+            load.object_residence_secs
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn to_bytes_preserves_residence_across_retry() {
+        use blob_beam::source::RemoteObject;
+        use blob_beam::types::RedactedUrl;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let obj_len = 64 * 1024usize;
+        let payload = Arc::new(
+            (0..obj_len)
+                .map(|i| (i * 29 % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let payload_srv = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let payload = payload_srv.clone();
+                let attempts = attempts_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"v1\"\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if attempt == 0 {
+                        // send a partial body, hold open so the allocated buffer stays resident,
+                        // then close early to force a whole-body retry of the same length
+                        let _ = sock.write_all(&payload[..16 * 1024]).await;
+                        tokio::time::sleep(Duration::from_millis(140)).await;
+                    } else {
+                        let _ = sock.write_all(&payload).await;
+                    }
+                });
+            }
+        });
+
+        let digest = Blake3Hex::digest(&payload);
+        let plan = BulkPlan {
+            files: vec![BulkFile {
+                object: RemoteObject::plain(
+                    RedactedUrl::parse(&format!("http://{addr}/0")).unwrap(),
+                ),
+                rel_path: "retry.bin".parse().unwrap(),
+                verification: Verification::Digest(ExpectedDigest::Blake3(digest)),
+                size: Some(obj_len as u64),
+            }],
+            joins: Vec::new(),
+        };
+        let cfg = FetchConfig {
+            min_parallel_size: 1 << 20,
+            ..FetchConfig::default()
+        };
+        let fetcher = Fetcher::new(cfg, blob_beam::engine::silent()).unwrap();
+        let options = BulkOptions::default();
+
+        let ran = to_bytes(&fetcher, plan, options, false).await.unwrap();
+        assert!(ran.retries >= 1, "expected at least one retry");
+        assert_eq!(ran.verified, 1);
+        let load = ran.bytes_load.unwrap();
+        assert_eq!(load.peak_live_bytes, obj_len as u64);
+        assert!(
+            load.object_residence_secs.min >= 0.14,
+            "residence must include the failed attempt and retry wait while buffer stayed allocated: {:?}",
             load.object_residence_secs
         );
     }
