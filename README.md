@@ -32,17 +32,33 @@ in-memory results, the download sweep, and the 9,213-file full-tree results.
 
 ## Install
 
+The installer is available in releases after 0.7.0. It supports Linux on x86_64 and arm64 (glibc 2.28 or newer) and macOS on Apple
+silicon and Intel:
+
 ```sh
-cargo binstall blob-beam                    # prebuilt binary (Linux/macOS x86_64 & arm64)
+curl -fsSL https://github.com/avencera/blob-beam/releases/latest/download/install.sh | bash
+```
+
+The script checks the archive's SHA-256 and installs `blob-beam` to `~/.local/bin`. Options
+go after `bash -s --`, such as `--version X.Y.Z` or `--install-dir /usr/local/bin`, or in
+`BLOB_BEAM_VERSION` and `BLOB_BEAM_INSTALL_DIR`.
+
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall) (install with `cargo install cargo-binstall`) installs the same binaries:
+
+```sh
+cargo binstall blob-beam
+```
+
+Or build from source, on any Unix including musl systems such as Alpine:
+
+```sh
 cargo install blob-beam                     # build from source
 cargo install blob-beam --features http2    # only if you need --http2
 ```
 
-`cargo binstall` requires [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall)
-(for example, `cargo install cargo-binstall`). Prebuilt `.tar.gz` archives and `SHA256SUMS.txt`
-are also attached to each GitHub release (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-`aarch64-apple-darwin`, `x86_64-apple-darwin`). The Linux archives require glibc 2.35 or newer
-(Ubuntu 22.04+, Debian 12+); on older Linux systems, build from source with `cargo install blob-beam`.
+The prebuilt binaries use the default features. For `--http2`, build from source with `--features http2`.
+Each release includes `SHA256SUMS.txt`. Starting with the next release after 0.7.0, each archive
+also has a `.sha256` file. For 0.7.0, use `cargo binstall`. Its Linux binaries require glibc 2.35 or newer.
 
 ## Usage
 

@@ -6,6 +6,17 @@ All notable changes to blob-beam are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `install.sh` checks the SHA-256 checksum and installs the binary to `~/.local/bin`.
+  Use `--version` to select a release or `--install-dir` to change the destination.
+- Each archive has a separate `.sha256` file.
+
+### Changed
+
+- Linux binaries now require glibc 2.28 or newer, down from 2.35.
+- Release archive names now include the version, as in `blob-beam-vX.Y.Z-<target>.tar.gz`.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added
