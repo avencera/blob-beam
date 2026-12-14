@@ -1,27 +1,30 @@
-# P3d results: the upload read path, measured locally
+# Read-path results: direct reads for uploads, measured locally
 
-P4 ([RESULTS-P4.md](RESULTS-P4.md)) found that blob-beam's uploads read through the page cache.
-Its 66 to 76% system CPU went mostly to page-cache insertion and to contention on the file
-mapping's lock, and small files finished as a tail behind the large parts. P3d makes three
-changes:
+Reading multipart parts with `O_DIRECT`, around the page cache, makes uploads **35% faster
+with a third less system CPU** on one local machine against a mock S3 sink (2.64 to 2.67
+against 1.88 to 1.98 GiB/s). On real S3 the same change took a 100 Gbps machine from 6.50 to
+8.52 GiB/s on the whole tree
+([RESULTS-UPLOAD.md](RESULTS-UPLOAD.md#after-the-direct-read-change)).
+
+The real-S3 runs before it ([RESULTS-UPLOAD.md](RESULTS-UPLOAD.md#before-the-direct-read-change))
+found that uploads read through the page cache. Their 66 to 76% system CPU went mostly to
+page-cache insertion and to contention on the file mapping's lock, and small files finished as
+a tail behind the large parts. The direct-read change makes three changes:
 
 - multipart parts are read around the page cache (`ReadMode::Direct`)
 - the small lane keeps a share of the connections
 - part buffers are aligned for direct reads and are not zeroed before a read
 
-This file measures those changes on one local machine against a mock S3 sink. A real-S3 rerun
-is a separate step.
-
 ## Setup
 
-**Machine: `code`**, 24 cores, 55 GiB of memory, kernel 7.0.0-43-generic. The tree sits on one
-NVMe disk. The host is shared, so absolute numbers move with its load. Every comparison below
-interleaves before and after runs on the same tree, in one homebased task.
+**Machine:** 24 cores, 55 GiB of memory, kernel 7.0.0-43-generic, with the tree on one NVMe
+disk. The host is shared, so absolute numbers move with its load. Every comparison below
+interleaves before and after runs on the same tree.
 
 **The benchmark:** `just bench-read-path`, which runs `bench_read_path` in
 `tests/bench_upload.rs`. It uploads a 19 GiB tree to an in-process mock S3 sink, then checks
 each object's CRC-64/NVME against the tree's manifest. Before each run it drops every file from
-the page cache with `posix_fadvise(DONTNEED)` (Linux only). The tree was written and synced
+the page cache with `posix_fadvise(DONTNEED)` (Linux only). The tree is written and synced
 once, so its pages are clean and the drop should take, but nothing checks that the pages are
 gone. The tree holds:
 
@@ -43,8 +46,8 @@ The knobs are `BLOB_BEAM_READ_BENCH_*`: `CONNECTIONS`, `PART_MIB`, `CONN_MBPS`, 
 `SMALL_STREAMS`, `DIGEST` (`metadata` for BLAKE3 hash-ahead), and `READ` (`direct` or
 `buffered`).
 
-**Before** is commit `38f1d8d`, this branch's first commit. It is master's library at
-`77454db` with only the benchmark added. **After** is this branch.
+**Before** is the library without the change, with only the benchmark added. **After** is the
+library with it.
 
 ## Results
 
@@ -92,9 +95,9 @@ Two runs or more of each, in the order they ran.
   | 256 small streams | 2.78, 2.92 | 4.8, 5.7 s | 6.8, 6.5 s (no tail) |
   | 48 connections | 2.84, 2.94 | 6.7, 6.5 s | 5.9, 5.7 s |
 
-  So the tail is a matter of small-lane concurrency, and the default stays at 64 until real S3,
-  where per-request latency is higher, says otherwise. 48 connections are faster than 96 here
-  because this one disk, not the sink, is the limit for direct reads.
+  So the tail is a matter of small-lane concurrency, and the default stays at 64 small streams
+  unless real S3, where per-request latency is higher, shows otherwise. 48 connections are faster than 96 here because this one disk, not the sink, is the limit for
+  direct reads.
 
 ## Choosing direct reads
 
@@ -107,7 +110,7 @@ Build and run it with `cc -O2 -pthread bench/readbench.c -o readbench`, then
 | Mode | GB/s | sys CPU-seconds |
 | --- | --- | --- |
 | buffered `pread` | 3.12 | 23.4 |
-| buffered + `fadvise(DONTNEED)` per part (master) | 3.52 | 9.2 |
+| buffered + `fadvise(DONTNEED)` per part (the old default) | 3.52 | 9.2 |
 | `preadv2(RWF_DONTCACHE)` | 3.69 | 8.4 |
 | `O_DIRECT` | **4.79** | **3.7** |
 | 48 threads, 32 MiB, `fadvise(DONTNEED)` per part | 3.75 | 7.1 |
@@ -131,10 +134,10 @@ On macOS the reads use `F_NOCACHE`.
   2 x 96 x 64 MiB: the first touch of every part buffer the large lane can hold (two workers
   per connection, one buffer each). The pool does not churn: the budget holds 4 x N parts and
   the large lane never holds more than 2 x N, so no buffer is freed or reallocated during a
-  run. P4's 8 x N budget leaves even more room. `kernel_init_pages`, the kernel zeroing those
-  fresh pages, is 14% of samples before and after. The after code also stopped zeroing each
-  buffer in user space before its first read, so the first touch now happens on the reading
-  thread.
+  run. The real-S3 runs' 8 x N budget leaves even more room. `kernel_init_pages`, the kernel
+  zeroing those fresh pages, is 14% of samples before and after. The after code also stopped
+  zeroing each buffer in user space before its first read, so the first touch now happens on
+  the reading thread.
 - **Transparent huge pages were tried and removed.** This host has THP `enabled=madvise` and
   `defrag=madvise`, the kernel's default. Under that setting every `MADV_HUGEPAGE` fault runs
   direct compaction, and this host's memory is fragmented:
@@ -147,29 +150,29 @@ On macOS the reads use `F_NOCACHE`.
   Without it, the same runs are faster (2.64 to 2.67 against 2.07 to 2.44 GiB/s), and the
   faults stay at 3.2M. Huge pages could help on a freshly booted machine, but on a fragmented
   one they cost far more than the faults they save.
-- **P4's start-up and 32 MiB system CPU (not confirmed).** P4 ran the old pool of plain
-  `Vec<u8>` buffers, with no huge pages, and a budget of 8 x N parts against at most 2 x N in
-  use, so its buffers did not churn either. hyper writes bodies in 64 KiB slices
-  (`WRITE_SLICE` in `src/client.rs`), so there are no large transient allocations. That
-  leaves two suspects for its 337k TLB shootdowns/s:
+- **The real-S3 start-up phase and 32 MiB system CPU (not explained).** Those runs used the
+  old pool of plain `Vec<u8>` buffers, with no huge pages, and a budget of 8 x N parts against
+  at most 2 x N in use, so their buffers did not churn either. hyper writes bodies in 64 KiB
+  slices (`WRITE_SLICE` in `src/client.rs`), so there are no large transient allocations. That
+  leaves two suspects for their 337k TLB shootdowns/s:
   - NUMA balancing on the two-socket i3en.24xlarge, migrating pages between nodes
   - glibc trimming per-thread arenas with `madvise(MADV_DONTNEED)`
 
-  Neither can be checked here: `code` has one socket and NUMA balancing off, and in this
-  container perf tracepoints are unavailable and the TLB count is host-wide. The first P4-class
-  run should record `numa_*` and `pgmigrate_*` from `/proc/vmstat`.
+  Neither can be checked here: this machine has one socket and NUMA balancing off, and in its
+  container perf tracepoints are unavailable and the TLB count is host-wide. Telling them apart
+  needs `numa_*` and `pgmigrate_*` from `/proc/vmstat` on the i3en.24xlarge.
 
-## Next real-S3 run
+## Not yet measured on real S3
 
-The settings, in the same pool and on the same machine (labels from [README.md](README.md)):
+The real-S3 comparison after this change ran direct reads only, at 96, 192 and 256
+connections. These runs (labels from [README.md](README.md#upload-runs)) would cover the rest:
 
 ```sh
-BENCH_RUNS="bb-nob3-c96-p64 bb-nob3-c96-p64-buffered bb-nob3-c192-p64 bb-nob3-c96-p32 bb-c96-p64"
+BENCH_RUNS="bb-nob3-c96-p64 bb-nob3-c96-p64-buffered bb-nob3-c96-p32 bb-c96-p64"
 ```
 
-- `bb-nob3-c96-p64` and `bb-nob3-c96-p64-buffered`: direct reads against buffered reads, the
-  A/B for this change
-- `bb-nob3-c192-p64`: P4 held 192 connections back until the read path stopped contending
-- `bb-nob3-c96-p32`: P4's unexplained 32 MiB slowdown
-- `bb-c96-p64`: the BLAKE3 staged format, which reads hashed-ahead objects buffered but gets
-  the lane share and the pool changes
+- `bb-nob3-c96-p64` and `bb-nob3-c96-p64-buffered`: direct reads against buffered reads on
+  one machine
+- `bb-nob3-c96-p32`: the unexplained 32 MiB slowdown
+- `bb-c96-p64`: the BLAKE3 hash-ahead format, which reads hashed-ahead objects buffered but
+  gets the lane share and the pool changes

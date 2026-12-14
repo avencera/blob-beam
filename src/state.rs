@@ -9,14 +9,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::checksum::Crc32c;
 use crate::digest::PartHash;
+use crate::gcs::{GcsSnapshot, Generation};
 use crate::types::{Blake3Hex, RedactedUrl};
 
 /// The resume state format version
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// A source label that can only be made from a [`RedactedUrl`], so the state file never holds a
 /// signature or token
@@ -38,6 +41,7 @@ impl From<&RedactedUrl> for SourceLabel {
 
 /// The remote validators a resumed download must still match
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Validator {
     /// The `ETag`, quotes included
     pub etag: Option<String>,
@@ -64,6 +68,26 @@ impl Validator {
     }
 }
 
+/// Version evidence for a source, with the GCS generation optionally enriched by its snapshot
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SourceVersion<G = Generation> {
+    /// HTTP validators
+    Http(Validator),
+    /// An immutable Cloud Storage generation
+    Gcs(G),
+}
+
+/// The identity evidence kept for a stored Cloud Storage generation
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcsRecord {
+    /// The generation that all ranges must match
+    pub generation: Generation,
+    /// The expected CRC of the complete object
+    pub crc32c: Crc32c,
+}
+
 /// One remote object a download reads: the whole file for an ordinary download, or one part of
 /// a file assembled from several objects, in file order
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,8 +99,9 @@ pub struct SourceRecord {
     pub source_fingerprint: Blake3Hex,
     /// The object's size
     pub size: u64,
-    /// The object's validators
-    pub validator: Validator,
+    /// The validators or generation and checksum for this object
+    #[serde(alias = "validator")]
+    pub version: SourceVersion<GcsRecord>,
 }
 
 impl SourceRecord {
@@ -86,7 +111,27 @@ impl SourceRecord {
             source: SourceLabel::from(source),
             source_fingerprint: source.fingerprint(),
             size,
-            validator,
+            version: SourceVersion::Http(validator),
+        }
+    }
+
+    pub(crate) fn gcs(source: &RedactedUrl, snapshot: &GcsSnapshot) -> Self {
+        Self {
+            source: source.into(),
+            source_fingerprint: source.fingerprint(),
+            size: snapshot.stored_size(),
+            version: SourceVersion::Gcs(GcsRecord {
+                generation: snapshot.generation(),
+                crc32c: snapshot.crc32c(),
+            }),
+        }
+    }
+
+    /// The remote version guarded by a resume
+    pub fn source_version(&self) -> SourceVersion {
+        match &self.version {
+            SourceVersion::Http(v) => SourceVersion::Http(v.clone()),
+            SourceVersion::Gcs(record) => SourceVersion::Gcs(record.generation),
         }
     }
 }
@@ -95,7 +140,7 @@ impl SourceRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeState {
-    /// Always 3; a version 2 record (one source, no chunk hashes) is read as one
+    /// Format version, upgraded on load
     pub version: u32,
     /// The objects the file is made of, in order
     pub sources: Vec<SourceRecord>,
@@ -105,11 +150,14 @@ pub struct ResumeState {
     pub chunk_size: u64,
     /// Completed chunk indices as sorted, inclusive `[first, last]` runs
     pub completed: Vec<[u64; 2]>,
-    /// The BLAKE3 piece of each completed chunk, hashed in memory as its bytes arrived, so a
-    /// resumed download checks its BLAKE3 without reading finished chunks back; only
-    /// downloads checked against a BLAKE3 keep them
+    /// The BLAKE3 piece of each completed chunk, hashed in memory as its bytes arrived; a
+    /// resumed download hashes each finished chunk again from disk and fetches one that no
+    /// longer matches. Only downloads checked against a BLAKE3 keep them
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub chunk_hashes: BTreeMap<u64, PartHash>,
+    /// Checksums of completed Cloud Storage spans in file order
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chunk_crc32c: BTreeMap<u64, Crc32c>,
 }
 
 /// A version 2 record, which named one source and kept no chunk hashes
@@ -140,11 +188,11 @@ impl ResumeState {
             chunk_size,
             completed: Vec::new(),
             chunk_hashes: BTreeMap::new(),
+            chunk_crc32c: BTreeMap::new(),
         }
     }
 
-    /// Reads a record without following a symlink, reading a version 2 record as a version 3
-    /// one without chunk hashes; any read or parse failure counts as no usable state
+    /// Reads a record without following symlinks and upgrades legacy HTTP validators
     pub fn load(path: &Path) -> Option<Self> {
         let mut text = Vec::new();
         OpenOptions::new()
@@ -156,7 +204,19 @@ impl ResumeState {
             .ok()?;
         let Versioned { version } = serde_json::from_slice(&text).ok()?;
         match version {
-            STATE_VERSION => serde_json::from_slice(&text).ok(),
+            STATE_VERSION | 3 => {
+                let mut state: Self = serde_json::from_slice(&text).ok()?;
+                if version == 3
+                    && state
+                        .sources
+                        .iter()
+                        .any(|s| matches!(s.version, SourceVersion::Gcs(_)))
+                {
+                    return None;
+                }
+                state.version = STATE_VERSION;
+                Some(state)
+            }
             2 => {
                 let mut value: serde_json::Value = serde_json::from_slice(&text).ok()?;
                 value.as_object_mut()?.remove("version");
@@ -167,12 +227,13 @@ impl ResumeState {
                         source: old.source,
                         source_fingerprint: old.source_fingerprint,
                         size: old.total_size,
-                        validator: old.validator,
+                        version: SourceVersion::Http(old.validator),
                     }],
                     total_size: old.total_size,
                     chunk_size: old.chunk_size,
                     completed: old.completed,
                     chunk_hashes: BTreeMap::new(),
+                    chunk_crc32c: BTreeMap::new(),
                 })
             }
             _ => None,
@@ -242,39 +303,58 @@ pub(crate) enum AtomicWrite {
     PrivateDurable,
 }
 
-/// Writes `bytes` to `<path>.tmp` without following a symlink, syncs it and renames it over
-/// `path`
+/// Writes `bytes` to a unique temporary file beside `path` without following a symlink, syncs it
+/// and renames it over `path`
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], how: AtomicWrite) -> io::Result<()> {
-    let tmp = tmp_path(path);
-    {
+    let (tmp, mut file) = create_unique_tmp(path, how)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if how == AtomicWrite::PrivateDurable {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn create_unique_tmp(path: &Path, how: AtomicWrite) -> io::Result<(PathBuf, File)> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = tmp_path(path, pid, seq);
         let mut options = OpenOptions::new();
         options
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .custom_flags(libc::O_NOFOLLOW);
         if how == AtomicWrite::PrivateDurable {
             options.mode(0o600);
         }
-        let mut file: File = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    fs::rename(&tmp, path)?;
-    if how == AtomicWrite::PrivateDurable {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
 }
 
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
-    PathBuf::from(name)
+fn tmp_path(path: &Path, pid: u32, seq: u64) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    parent.join(format!(".blob-beam.{pid}.{seq}.tmp"))
 }
 
 #[cfg(test)]
@@ -377,6 +457,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_http_is_never_generation_evidence() {
+        let url = RedactedUrl::parse("https://storage.googleapis.com/bucket/key").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy");
+        fs::write(&path,serde_json::json!({"version":3,"total_size":10,"chunk_size":5,"completed":[[0,0]],"sources":[{"source":url.to_string(),"source_fingerprint":url.fingerprint(),"size":10,"validator":{"etag":"same"}}]}).to_string()).unwrap();
+        let state = ResumeState::load(&path).unwrap();
+        assert_eq!(
+            state.sources[0].source_version(),
+            SourceVersion::Http(Validator {
+                etag: Some("same".into()),
+                last_modified: None
+            })
+        );
+        assert!(
+            serde_json::from_str::<SourceVersion<GcsRecord>>(
+                r#"{"generation":0,"crc32c":"AAAAAA=="}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn validators_compare_by_etag_then_last_modified() {
         let etag = |value: &str| Validator {
             etag: Some(value.into()),
@@ -391,5 +493,36 @@ mod tests {
         assert!(modified.same_version(&modified));
         assert!(!Validator::default().same_version(&Validator::default()));
         assert_eq!(etag("W/\"a\"").strong_etag(), None);
+    }
+
+    #[test]
+    fn concurrent_write_atomic_never_leaves_empty_or_torn_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt.json");
+        let payload = br#"{"generation":17,"crc32c":"AAAAAA==","blake3":"0000"}"#;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..40 {
+                        write_atomic(path, payload, AtomicWrite::Replace).unwrap();
+                        let got = fs::read(path).unwrap();
+                        assert_eq!(got.as_slice(), payload);
+                    }
+                });
+            }
+        });
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("receipt.json")]);
+
+        // temp names stay bounded even for destinations at the 255-byte filename limit
+        let max_name = format!("{}.blob-beam.state.json", "a".repeat(234));
+        assert_eq!(max_name.len(), 255);
+        let long_path = dir.path().join(&max_name);
+        write_atomic(&long_path, payload, AtomicWrite::Replace).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), payload);
     }
 }

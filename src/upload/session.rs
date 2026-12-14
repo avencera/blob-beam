@@ -31,7 +31,7 @@ use crate::s3proto::{
 };
 use crate::source::Auth;
 use crate::transport::{
-    HeadReply, LaneCap, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
+    LaneCap, ObjectReply, RequestSlot, SendProgress, WriteBody, WriteMethod, WriteResponse,
 };
 use crate::types::{Blake3Hex, RedactedUrl, Sha256Hex};
 use crate::upload::digest::{PartHash, PartTree, RangeDigest};
@@ -44,8 +44,7 @@ use crate::upload::limits::{ChecksumMode, MAX_PARTS, Overwrite, PartPlan, Payloa
 use crate::upload::listing::{AbortOutcome, S3BucketTarget, without_upload_id};
 use crate::upload::metadata::{ObjectMetadata, WriteMarker};
 use crate::upload::scheduler::{
-    FailureSignal, HashAllocation, LargeLane, LargePartQueue, PartResult, PartTask, PlanActivity,
-    SessionOutput,
+    FailureSignal, HashAllocation, LargeLane, LargePartQueue, PlanActivity, SessionOutput,
 };
 use crate::upload::target::{ObjectUrls, RemoteObjectInfo, S3ObjectTarget};
 use crate::upload::{
@@ -54,6 +53,33 @@ use crate::upload::{
 };
 
 mod stream;
+/// One part awaiting execution by the global large-lane worker pool
+pub(super) struct PartTask {
+    pub(super) session: Arc<Session>,
+    pub(super) upload: UploadId,
+    pub(super) spec: PartSpec,
+    pub(super) reply: mpsc::UnboundedSender<PartResult>,
+}
+
+/// Outcome of one part dispatched on the global large-lane worker pool
+pub(super) enum PartResult {
+    Ack(PartAck),
+    Failed(eyre::Report),
+    Stopped,
+}
+
+impl PartTask {
+    pub(super) async fn execute(self, lane: Option<&LargeLane>, signal: &FailureSignal) {
+        let result = self
+            .session
+            .execute_part(&self.upload, self.spec, lane, signal)
+            .await;
+        if matches!(result, PartResult::Failed(_)) {
+            signal.stop_only();
+        }
+        let _ = self.reply.send(result);
+    }
+}
 
 pub(crate) use stream::{GrowingInit, WriterMsg, run_growing, start_writer};
 
@@ -111,24 +137,13 @@ pub(super) struct PartSpec {
 }
 
 /// What a session writes and how, whatever its bytes come from
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ObjectSpec {
     pub(super) target: S3ObjectTarget,
     pub(super) overwrite: Overwrite,
     /// Whether the object's BLAKE3 is computed from part buffers ([`crate::upload::ContentDigest::Report`])
     pub(super) reporting: bool,
     pub(super) checksum: ChecksumMode,
-}
-
-impl ObjectSpec {
-    fn of(prepared: &PreparedUpload) -> Self {
-        Self {
-            target: prepared.job.target.clone(),
-            overwrite: prepared.job.overwrite.clone(),
-            reporting: prepared.job.digest.is_report(),
-            checksum: prepared.checksum,
-        }
-    }
 }
 
 /// Where a session's bytes come from
@@ -612,7 +627,7 @@ impl SessionParts {
             method: init.prepared.method,
         };
         Self {
-            spec: ObjectSpec::of(&init.prepared),
+            spec: init.prepared.kind.s3().clone(),
             uploader: init.uploader,
             origin: Origin::File(file),
             shape: Some(shape),
@@ -790,7 +805,7 @@ pub(super) async fn run_multipart(
         .source
         .activate_reads(init.prepared.reads)
         .wrap_err(context.clone())?;
-    let journal = Journal::open(&init.uploader.inner.config.state_dir, &init.prepared.job)
+    let journal = Journal::open(&init.uploader.inner.config.state_dir, &init.prepared)
         .wrap_err(context.clone())?;
     let binding = Binding::of(
         &init.prepared,
@@ -851,7 +866,7 @@ pub(super) async fn run_multipart(
                         match FullParts::of(
                             parts,
                             &plan,
-                            init.prepared.checksum,
+                            init.prepared.kind.s3().checksum,
                             &init.prepared.job.digest,
                         ) {
                             Some(parts) => (
@@ -1195,7 +1210,8 @@ impl Session {
             outcome,
             method: shape.method,
             read_mode: self.origin.read_mode(),
-            checksum: self.spec.checksum,
+            checksum: self.spec.checksum.into(),
+            cleanup_pending: None,
             sent_bytes: self.stats.sent.load(Ordering::Relaxed),
             confirmed_bytes: self.stats.confirmed.load(Ordering::Relaxed),
             elapsed_secs: started.elapsed().as_secs_f64(),
@@ -1328,7 +1344,14 @@ impl Session {
         self.uploader
             .inner
             .transport
-            .send_write_tracked(request, lane, active, plan_active, Some(signal.stop_pair()))
+            .send_write_tracked(
+                request,
+                false,
+                lane,
+                active,
+                plan_active,
+                Some(signal.stop_pair()),
+            )
             .await
     }
 
@@ -2799,8 +2822,9 @@ impl Session {
             Overwrite::IfMatch(etag) => Some(etag),
         };
         match self.uploader.head_at(&self.urls).await {
-            Ok(info) => info.map(|info| info.etag).as_ref() == expected,
-            Err(_) => true,
+            Ok(ObjectReply::Found(info)) => Some(&info.etag) == expected,
+            Ok(ObjectReply::Missing(_)) => expected.is_none(),
+            Ok(ObjectReply::Forbidden(_)) | Err(_) => true,
         }
     }
 
@@ -2825,8 +2849,13 @@ impl Session {
             reason: reason.clone(),
         });
         let info = match self.uploader.head_at(&self.urls).await {
-            Ok(Some(info)) => info,
-            Ok(None) => return Proof::NotOurs(format!("{reason}; HEAD finds no object")),
+            Ok(ObjectReply::Found(info)) => info,
+            Ok(ObjectReply::Missing(_)) => {
+                return Proof::NotOurs(format!("{reason}; HEAD finds no object"));
+            }
+            Ok(ObjectReply::Forbidden(error)) => {
+                return Proof::Unreadable(format!("{reason}; HEAD failed: {error}"));
+            }
             Err(err) => return Proof::Unreadable(format!("{reason}; HEAD failed: {err:#}")),
         };
         let len = self.shape().len;
@@ -2868,8 +2897,8 @@ impl Session {
             .head_reply(&self.urls, self.retry_notice("HeadObject"))
             .await
         {
-            Ok(HeadReply::Found(headers)) => headers,
-            Ok(HeadReply::Missing | HeadReply::Forbidden(_)) => return None,
+            Ok(ObjectReply::Found(headers)) => headers,
+            Ok(ObjectReply::Missing(_) | ObjectReply::Forbidden(_)) => return None,
             Err(err) => {
                 self.notice(format!(
                     "could not look for a stored copy ({err:#}); uploading"
@@ -2906,7 +2935,11 @@ impl Session {
         if self.whole_tree.is_some() {
             return None;
         }
-        self.hashed_ahead.and_then(|digest| digest.crc)
+        self.hashed_ahead.and_then(|digest| match digest.crc {
+            super::RangeChecksum::Nvme(v) => Some(v),
+            super::RangeChecksum::None => None,
+            super::RangeChecksum::Castagnoli(_) => unreachable!("S3 hash selection"),
+        })
     }
 
     /// Says the source is read once more to compare it with the stored object

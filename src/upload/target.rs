@@ -14,8 +14,17 @@ use crate::s3proto::{ChecksumType, ETag, PartNumber, UploadId, VersionId};
 use crate::sigv4::encode_query_component;
 use crate::source::{Auth, BucketName, RemoteObject, S3Auth, S3Endpoint, S3Key};
 use crate::types::{RedactedUrl, parse_decimal};
-use crate::upload::limits::Provider;
+use crate::upload::limits::S3Provider;
 use crate::upload::metadata::{META_PREFIX, WRITE_MARKER_NAME, WriteMarker};
+
+/// An object target with provider-specific credentials
+#[derive(Clone, Debug)]
+pub enum ObjectTarget {
+    /// An S3-compatible object
+    S3(S3ObjectTarget),
+    /// A Cloud Storage object
+    Gcs(crate::gcs::GcsObjectTarget),
+}
 
 /// One S3 object to write or inspect: endpoint, bucket, key, credentials and the provider
 /// profile that decides which features the upload may use
@@ -30,14 +39,14 @@ pub struct S3ObjectTarget {
     /// How requests authenticate
     pub auth: S3Auth,
     /// The store behind the endpoint; [`S3ObjectTarget::new`] detects it from the host
-    pub provider: Provider,
+    pub provider: S3Provider,
 }
 
 impl S3ObjectTarget {
-    /// A target whose provider is detected from the endpoint (see [`Provider::detect`])
+    /// A target whose provider is detected from the endpoint (see [`S3Provider::detect`])
     pub fn new(endpoint: S3Endpoint, bucket: BucketName, key: S3Key, auth: S3Auth) -> Self {
         Self {
-            provider: Provider::detect(&endpoint),
+            provider: S3Provider::detect(&endpoint),
             endpoint,
             bucket,
             key,

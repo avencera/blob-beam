@@ -9,6 +9,7 @@ use std::time::Duration;
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::Serialize;
 
+use crate::source::S3Endpoint;
 use crate::types::Blake3Hex;
 use crate::upload::digest::PartTree;
 use crate::upload::growing::{GrowingJob, PreparedGrowing};
@@ -179,11 +180,11 @@ impl BulkUploadReport {
         }
     }
 
-    /// Whether any object ended in [`UploadOutcome::Conflict`] or [`UploadOutcome::Unknown`]
+    /// Whether any object lacks confirmation or has local work pending
     pub fn has_unsettled(&self) -> bool {
         self.objects
             .iter()
-            .any(|object| !object.outcome.holds_source())
+            .any(|object| !object.outcome.holds_source() || object.cleanup_pending.is_some())
     }
 
     /// Objects [`crate::upload::Overwrite::IfChecksumDiffers`] found already stored
@@ -192,7 +193,12 @@ impl BulkUploadReport {
     pub fn already_stored(&self) -> usize {
         self.objects
             .iter()
-            .filter(|object| matches!(object.outcome, UploadOutcome::Skipped { .. }))
+            .filter(|object| {
+                matches!(
+                    object.outcome,
+                    UploadOutcome::Skipped { .. } | UploadOutcome::GcsSkipped { .. }
+                )
+            })
             .count()
     }
 }
@@ -235,6 +241,23 @@ impl PreparedUploadPlan {
     }
 }
 
+/// Treats S3 targets aimed at `https://storage.googleapis.com` as the same logical store as
+/// native `gs://` targets so mixed plans cannot write one object twice under different URL forms
+fn logical_endpoint(endpoint: &S3Endpoint) -> String {
+    if let Some(url) = &endpoint.endpoint_url
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.path().trim_end_matches('/').is_empty()
+        && url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("storage.googleapis.com")
+        })
+    {
+        return "gs".to_owned();
+    }
+    endpoint_label(endpoint)
+}
+
 /// Validates every job, target uniqueness, and whole-file group before any byte is sent
 pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<PreparedUploadPlan> {
     let config = uploader.config();
@@ -252,13 +275,25 @@ pub(crate) fn prepare_plan(uploader: &Uploader, plan: &UploadPlan) -> Result<Pre
     let mut seen_logical: HashSet<(String, String, String)> = HashSet::with_capacity(count);
     let mut seen_urls: HashSet<String> = HashSet::with_capacity(count);
     for (index, target) in targets.enumerate() {
-        let logical = (
-            endpoint_label(&target.endpoint),
-            target.bucket.to_string(),
-            target.key.to_string(),
-        );
-        let url = target
-            .url()
+        let (logical, url) = match target {
+            super::UploadTarget::S3(t, _) => (
+                (
+                    logical_endpoint(&t.endpoint),
+                    t.bucket.to_string(),
+                    t.key.to_string(),
+                ),
+                t.url(),
+            ),
+            super::UploadTarget::Gcs(t, _) => (
+                (
+                    "gs".to_owned(),
+                    t.identity().bucket.to_string(),
+                    t.identity().object.to_string(),
+                ),
+                super::gcs::object_url(t),
+            ),
+        };
+        let url = url
             .wrap_err_with(|| format!("plan object {index} ({target})"))?
             .expose()
             .to_string();
@@ -428,10 +463,23 @@ fn group_report_part_size(
     let mut any_multipart = false;
     for &job_idx in job_indices {
         let job = &plan.jobs[job_idx];
-        let provider = job.target.provider;
         let len = job.source.len();
-        let single_max = config.single_put_max.get().min(provider.max_request());
-        let is_multipart = !(len <= single_max && uploader.pool_fits(len));
+        let (provider, is_multipart) = match &job.target {
+            super::UploadTarget::S3(target, _) => {
+                let single_max = config
+                    .single_put_max
+                    .get()
+                    .min(target.provider.max_request());
+                (
+                    super::Provider::from(target.provider),
+                    !(len <= single_max && uploader.pool_fits(len)),
+                )
+            }
+            super::UploadTarget::Gcs(_, policy) => (
+                super::Provider::Gcs,
+                super::gcs::multipart_for_report(uploader, len, *policy),
+            ),
+        };
         if is_multipart {
             any_multipart = true;
             while len.div_ceil(part_size) > u64::from(MAX_PARTS) {
@@ -447,6 +495,26 @@ fn group_report_part_size(
                 );
             }
         }
+    }
+    // a gRPC stream hashes larger subtrees incrementally when every range can use that grid
+    let grpc_only = uploader.transport().config().gcs_transport.grpc()
+        && job_indices
+            .iter()
+            .all(|&i| matches!(plan.jobs[i].target, super::UploadTarget::Gcs(_, _)));
+    if grpc_only {
+        let mut grid = job_indices
+            .iter()
+            .map(|&i| super::gcs::shard_grid(plan.jobs[i].source.len()))
+            .max()
+            .unwrap_or(part_size);
+        while grid > part_size
+            && job_indices
+                .iter()
+                .any(|&i| !plan.jobs[i].source.offset().is_multiple_of(grid))
+        {
+            grid /= 2;
+        }
+        part_size = part_size.max(grid);
     }
     if any_multipart && !uploader.pool_fits(part_size) {
         bail!(
@@ -571,5 +639,65 @@ mod tests {
             Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {}
             Err(err) => panic!("unexpected error creating non-UTF-8 test file: {err}"),
         }
+    }
+
+    #[test]
+    fn mixed_plan_rejects_s3_gcs_interop_and_native_gcs_same_object() {
+        use crate::gcs::GcsBucketTarget;
+        use crate::gcs_auth::GcsAuth;
+        use crate::source::{Addressing, BearerToken, S3Auth};
+        use crate::upload::{
+            ContentDigest, GcsWritePolicy, ObjectMetadata, Overwrite, S3BucketTarget, StateDir,
+            UploadConfig, UploadSource, UploadTarget, WritePrecondition,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let uploader = Uploader::new(
+            UploadConfig::new(StateDir::new(dir.path().join("state")).unwrap()),
+            crate::upload::silent(),
+        )
+        .unwrap();
+        let s3_bucket = S3BucketTarget {
+            endpoint: S3Endpoint::new(
+                Some("https://storage.googleapis.com"),
+                "auto",
+                Addressing::Auto,
+            )
+            .unwrap(),
+            bucket: "shared-bucket".parse().unwrap(),
+            auth: S3Auth::Unsigned,
+        };
+        let gcs_bucket = GcsBucketTarget::new(
+            "shared-bucket".parse().unwrap(),
+            GcsAuth::static_token(BearerToken::parse("token").unwrap()),
+        );
+        let plan = UploadPlan {
+            jobs: vec![
+                UploadJob {
+                    source: UploadSource::deferred(&file).unwrap(),
+                    target: UploadTarget::s3(
+                        s3_bucket.object("dir/object.bin".parse().unwrap()),
+                        Overwrite::Always,
+                    ),
+                    metadata: ObjectMetadata::new(),
+                    digest: ContentDigest::None,
+                },
+                UploadJob {
+                    source: UploadSource::deferred(&file).unwrap(),
+                    target: UploadTarget::gcs(
+                        gcs_bucket.object("dir/object.bin".parse().unwrap()),
+                        GcsWritePolicy::Write(WritePrecondition::Unconditional),
+                    ),
+                    metadata: ObjectMetadata::new(),
+                    digest: ContentDigest::None,
+                },
+            ],
+            ..UploadPlan::default()
+        };
+        let err = prepare_plan(&uploader, &plan).unwrap_err();
+        assert!(format!("{err:#}").contains("more than once"), "{err:#}");
     }
 }

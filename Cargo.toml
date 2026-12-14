@@ -1,9 +1,9 @@
 [package]
 name = "blob-beam"
-version = "0.3.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["Praveen Perera"]
-description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 uploads"
+description = "High-throughput resumable blob downloads from S3, S3-compatible stores, CloudFront signed URLs, GCS and HTTPS, and checksummed S3 and GCS uploads"
 license = "Apache-2.0"
 repository = "https://github.com/avencera/blob-beam"
 readme = "README.md"
@@ -33,13 +33,18 @@ all-features = true
 targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
-default = ["cli"]
+default = ["cli", "gcs-grpc"]
+gcs-grpc = ["dep:log", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tokio-stream", "dep:hyper-util", "dep:tower-service", "dep:zeroize"]
 # the `blob_beam::cli` module and the `blob-beam` binary; library users can turn it off with
 # `default-features = false` to leave out clap and color-eyre
 cli = ["dep:clap", "dep:color-eyre"]
 # HTTP/2 is opt-in at build time: turning on reqwest's `http2` here would otherwise unify into every
 # downstream workspace crate's reqwest and make their HTTPS clients negotiate h2 through ALPN
 http2 = ["reqwest/http2"]
+# hashes a whole file for its BLAKE3 through a memory map, about 1.5 times as fast from page
+# cache as the default bounded positional reads; off by default, since mapping several large files at
+# once can push a host into swap and a file truncated under a map raises SIGBUS
+mmap = ["blake3/mmap"]
 
 [[bin]]
 name = "blob-beam"
@@ -55,8 +60,9 @@ test = true
 
 [dependencies]
 base64 = "0.22"
-# mmap + rayon hash a large file on every core
-blake3 = { version = "1.8", features = ["mmap", "rayon"] }
+# rayon hashes each chunk of a large file on every core; blake3's `mmap` only comes with this
+# crate's opt-in `mmap` feature
+blake3 = { version = "1.8", features = ["rayon"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"], optional = true }
 color-eyre = { version = "0.6", optional = true }
@@ -68,8 +74,12 @@ futures = "0.3"
 hex = "0.4"
 http = "1"
 http-body = "1"
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 libc = "0.2"
+log = { version = "0.4", optional = true }
 percent-encoding = "2"
+prost = { version = "0.14.6", optional = true }
+prost-types = { version = "0.14.6", optional = true }
 quick-xml = "0.38"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -78,10 +88,22 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio-stream = { version = "0.1.19", optional = true }
+tonic = { version = "0.14.10", default-features = false, features = ["channel", "tls-ring", "tls-webpki-roots"], optional = true }
+tonic-prost = { version = "0.14.10", optional = true }
+tower-service = { version = "0.3", optional = true }
 url = "2"
+zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# loopback HTTP/2 service for the tonic fixtures
+hyper = { version = "1", features = ["http2", "server"] }
+# saturates blake3's rayon pool in the BLAKE3 file-hash deadlock test
+rayon-core = "1.13"
 tempfile = "3"
+# paused time for the DNS pool's refresh and timeout tests
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 missing_docs = "warn"

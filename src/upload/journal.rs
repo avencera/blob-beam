@@ -257,22 +257,23 @@ impl Binding {
         metadata: &ObjectMetadata,
     ) -> Self {
         let job = &prepared.job;
+        let spec = prepared.kind.s3();
         Self {
-            endpoint: endpoint_label(&job.target.endpoint),
-            bucket: job.target.bucket.to_string(),
-            key: job.target.key.to_string(),
-            provider: job.target.provider,
+            endpoint: endpoint_label(&spec.target.endpoint),
+            bucket: spec.target.bucket.to_string(),
+            key: spec.target.key.to_string(),
+            provider: spec.target.provider.into(),
             source: source_digest(job.source.canonical_path()),
             offset: job.source.offset(),
             len: job.source.len(),
             identity: job.source.identity(),
             part_size: plan.part_size(),
             parts: plan.count(),
-            checksum: prepared.checksum,
+            checksum: spec.checksum,
             payload,
             digest: job.digest.clone(),
             metadata: metadata.fingerprint(),
-            overwrite: OverwriteBinding::from(&job.overwrite),
+            overwrite: OverwriteBinding::from(&spec.overwrite),
         }
     }
 
@@ -488,20 +489,26 @@ pub(crate) struct Journal {
 impl Journal {
     /// Takes the lock of the journal for `job`, creating the state directory as needed; fails
     /// at once when another invocation holds it
-    pub(crate) fn open(dir: &StateDir, job: &UploadJob) -> Result<Self> {
-        create_durably(dir.path())
-            .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
-        let name = journal_name(&job.target, job);
-        let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
-        let lock_path = dir.path().join(format!("{name}{LOCK_SUFFIX}"));
-        let lock = open_locked(
-            &lock_path,
+    pub(crate) fn open(dir: &StateDir, prepared: &PreparedUpload) -> Result<Self> {
+        let job = &prepared.job;
+        let name = journal_name(&prepared.kind.s3().target, job);
+        Self::named(
+            dir,
+            &name,
             &format!(
                 "upload of {} to {}",
                 job.source.path().display(),
                 job.target
             ),
-        )?;
+        )
+    }
+
+    pub(super) fn named(dir: &StateDir, name: &str, label: &str) -> Result<Self> {
+        create_durably(dir.path())
+            .wrap_err_with(|| format!("creating the state directory {}", dir.path().display()))?;
+        let path = dir.path().join(format!("{name}{JOURNAL_SUFFIX}"));
+        let lock_path = dir.path().join(format!("{name}{LOCK_SUFFIX}"));
+        let lock = open_locked(&lock_path, label)?;
         Ok(Self {
             path,
             lock_path,
@@ -521,7 +528,7 @@ impl Journal {
     /// Writes `record` durably (temp file, fsync, rename, directory fsync) on the blocking
     /// pool; the write holds the lock until it finishes, so a run started after this one was
     /// dropped never has its journal replaced by an old snapshot
-    pub(crate) async fn save(&self, record: &Record) -> Result<()> {
+    pub(crate) async fn save(&self, record: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(record)?;
         let path = self.path.clone();
         let lock = self.lock.clone();
@@ -563,7 +570,7 @@ fn create_durably(dir: &Path) -> io::Result<()> {
 }
 
 /// The digest a journal records a source path as
-fn source_digest(path: &Path) -> Blake3Hex {
+pub(super) fn source_digest(path: &Path) -> Blake3Hex {
     let mut hasher = blake3::Hasher::new_derive_key(SOURCE_CONTEXT);
     hasher.update(path.as_os_str().as_encoded_bytes());
     Blake3Hex::from_bytes(*hasher.finalize().as_bytes())

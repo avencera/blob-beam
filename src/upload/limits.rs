@@ -30,6 +30,33 @@ pub const MAX_PARTS: u16 = PartNumber::MAX;
 /// The largest single `PutObject` S3 accepts
 pub const MAX_SINGLE_PUT: u64 = 5 * GIB;
 
+/// Provider limits for planning and reporting
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    /// Amazon S3
+    Aws,
+    /// Cloudflare R2
+    R2,
+    /// MinIO
+    MinIo,
+    /// Another S3 implementation
+    Other,
+    /// Native Google Cloud Storage
+    Gcs,
+}
+
+impl From<S3Provider> for Provider {
+    fn from(provider: S3Provider) -> Self {
+        match provider {
+            S3Provider::Aws => Self::Aws,
+            S3Provider::R2 => Self::R2,
+            S3Provider::MinIo => Self::MinIo,
+            S3Provider::Other => Self::Other,
+        }
+    }
+}
+
 /// The S3 implementation behind an endpoint, which decides what an upload may rely on
 ///
 /// | | checksum default | conditional writes |
@@ -49,7 +76,7 @@ pub const MAX_SINGLE_PUT: u64 = 5 * GIB;
 /// description of the feature and depend on the server version
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Provider {
+pub enum S3Provider {
     /// Amazon S3
     Aws,
     /// Cloudflare R2
@@ -61,9 +88,9 @@ pub enum Provider {
     Other,
 }
 
-impl Provider {
+impl S3Provider {
     /// The provider an endpoint most likely is: AWS for the default endpoint or any
-    /// `*.amazonaws.com` host, R2 for `*.r2.cloudflarestorage.com`, otherwise [`Provider::Other`]
+    /// `*.amazonaws.com` host, R2 for `*.r2.cloudflarestorage.com`, otherwise [`S3Provider::Other`]
     /// (MinIO cannot be told from its host, so it is only ever chosen explicitly)
     pub fn detect(endpoint: &S3Endpoint) -> Self {
         let Some(url) = &endpoint.endpoint_url else {
@@ -82,22 +109,31 @@ impl Provider {
         matches!(self, Self::Aws | Self::R2 | Self::MinIo)
     }
 
+    /// The single request limit
+    pub fn max_request(self) -> u64 {
+        Provider::from(self).max_request()
+    }
+}
+
+impl Provider {
     /// The largest body one request may carry, as a `PutObject` or as one part
     pub fn max_request(self) -> u64 {
         match self {
             Self::R2 => MAX_SINGLE_PUT - 5 * MIB,
-            Self::Aws | Self::MinIo | Self::Other => MAX_SINGLE_PUT,
+            Self::Aws | Self::MinIo | Self::Other | Self::Gcs => MAX_SINGLE_PUT,
         }
     }
 
     /// The largest object the provider stores
     pub fn max_object(self) -> u64 {
         match self {
+            Self::Gcs => 5 * TIB,
             Self::R2 => 5 * TIB - 5 * GIB,
             Self::Aws | Self::MinIo | Self::Other => u64::from(MAX_PARTS) * MAX_PART_SIZE,
         }
     }
-
+}
+impl S3Provider {
     /// The checksum used when the configuration does not choose one
     pub fn default_checksum(self) -> ChecksumMode {
         match self {
@@ -107,7 +143,7 @@ impl Provider {
     }
 }
 
-impl FromStr for Provider {
+impl FromStr for S3Provider {
     type Err = eyre::Report;
 
     fn from_str(text: &str) -> Result<Self> {
@@ -121,6 +157,12 @@ impl FromStr for Provider {
     }
 }
 
+impl fmt::Display for S3Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Provider::from(*self).fmt(f)
+    }
+}
+
 impl fmt::Display for Provider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -128,6 +170,7 @@ impl fmt::Display for Provider {
             Self::R2 => "r2",
             Self::MinIo => "minio",
             Self::Other => "other",
+            Self::Gcs => "gcs",
         })
     }
 }
@@ -480,6 +523,10 @@ mod tests {
 
     #[test]
     fn plans_stay_within_ten_thousand_parts() {
+        assert_eq!(Provider::Gcs.max_object(), 5 * TIB);
+        assert_eq!(Provider::Gcs.max_request(), 5 * GIB);
+        assert!(PartPlan::new(5 * TIB + 1, PartSize::DEFAULT, Provider::Gcs).is_err());
+        assert!("gcs".parse::<S3Provider>().is_err());
         let plan = PartPlan::new(64 * MIB * 3 + 7, PartSize::DEFAULT, Provider::Aws).unwrap();
         assert_eq!((plan.count(), plan.part_size()), (4, 64 * MIB));
         assert_eq!(plan.range(PartNumber::new(4).unwrap()), (3 * 64 * MIB, 7));
@@ -549,8 +596,8 @@ mod tests {
             crate::source::Addressing::Auto,
         )
         .unwrap();
-        assert_eq!(Provider::detect(&r2), Provider::R2);
-        assert_eq!(Provider::detect(&S3Endpoint::default()), Provider::Aws);
-        assert_eq!(Provider::R2.default_checksum(), ChecksumMode::None);
+        assert_eq!(S3Provider::detect(&r2), S3Provider::R2);
+        assert_eq!(S3Provider::detect(&S3Endpoint::default()), S3Provider::Aws);
+        assert_eq!(S3Provider::R2.default_checksum(), ChecksumMode::None);
     }
 }

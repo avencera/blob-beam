@@ -99,12 +99,53 @@ impl<'de> Deserialize<'de> for MetadataName {
 /// lowercase), printable US-ASCII values without edge whitespace (HTTP would trim it), at most
 /// 2 KB in all once the write marker is added, and no `blob-beam-*` names
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ObjectMetadata(BTreeMap<String, String>);
+pub struct ObjectMetadata(
+    BTreeMap<String, String>,
+    pub(super) BTreeMap<ContentHeader, String>,
+);
+
+/// An object property with an HTTP header and a Cloud Storage JSON field
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContentHeader {
+    /// Media type
+    Type,
+    /// Stored encoding
+    Encoding,
+    /// Content language
+    Language,
+    /// Download disposition
+    Disposition,
+    /// Cache policy
+    CacheControl,
+}
+impl ContentHeader {
+    pub(super) fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Type => ("content-type", "contentType"),
+            Self::Encoding => ("content-encoding", "contentEncoding"),
+            Self::Language => ("content-language", "contentLanguage"),
+            Self::Disposition => ("content-disposition", "contentDisposition"),
+            Self::CacheControl => ("cache-control", "cacheControl"),
+        }
+    }
+}
 
 impl ObjectMetadata {
     /// No metadata
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets a Cloud Storage content property, separate from custom metadata
+    pub fn set_content_header(&mut self, name: ContentHeader, value: &str) -> Result<()> {
+        if value.is_empty()
+            || value.trim() != value
+            || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
+        {
+            bail!("invalid content header value")
+        }
+        self.1.insert(name, value.into());
+        Ok(())
     }
 
     /// Adds `name` (without the `x-amz-meta-` prefix, any case) set to `value`
@@ -172,7 +213,7 @@ impl ObjectMetadata {
 
     /// Whether there are no entries
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_empty() && self.1.is_empty()
     }
 
     /// A BLAKE3 of every entry, for telling two runs' metadata apart without storing it

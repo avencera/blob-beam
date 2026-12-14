@@ -1,19 +1,26 @@
 //! High-throughput, resumable blob downloads from AWS S3, S3-compatible stores (R2, B2, MinIO,
 //! Wasabi, Tigris, GCS interop), CloudFront signed URLs, GCS and plain HTTPS, and checksummed
-//! uploads to S3
+//! uploads to S3 and Google Cloud Storage
 //!
 //! [`engine::Fetcher`] probes an object, splits it into ranges pulled by work-stealing workers
-//! over one HTTP/1.1 connection each, writes them positionally into a locked
+//! over HTTP or Cloud Storage gRPC, writes them positionally into a locked
 //! `<dest>.blob-beam.part` (around the page cache by default, see [`WriteMode`]), checkpoints
 //! finished chunks and their BLAKE3 subtree hashes to `<dest>.blob-beam.state.json`, verifies
 //! the SHA-256 or BLAKE3 (a BLAKE3 from those subtree hashes when the plan's chunks are
-//! subtrees of the file's tree and every finished chunk kept its hash, else by reading the
-//! file back), and renames into place. [`bulk`] runs many files under one
+//! subtrees of the file's tree, with a resumed download's finished chunks hashed again from
+//! disk, else by reading the file back), and renames into place. [`bulk`] runs many files under one
 //! connection budget; [`manifest`], [`stage`] and [`sync`] build its plans. Every URL shown
 //! anywhere is a [`types::RedactedUrl`]
 //!
+//! [`Fetcher::download_to_sink`] runs the same ranged download into a caller's [`RangeSink`]
+//! (such as [`BytesSink`], or pinned host memory for a GPU loader) without touching the file
+//! system, checking the BLAKE3 from subtree hashes and a GCS object's CRC32C before it returns
+//!
 //! [`upload::Uploader`] sends one local file, a byte range of one, or a whole
-//! [`upload::UploadPlan`] to S3 through one global two-lane scheduler: LPT-ordered multipart
+//! [`upload::UploadPlan`] to S3 or GCS through one global two-lane scheduler. Cloud Storage uses
+//! XML PUT, journaled XML multipart or ordered JSON resumable writes, or Storage v2 over TLS. A conditional
+//! multipart upload publishes one verified staging generation with guarded compose.
+//! S3 uses LPT-ordered multipart
 //! sessions sharing an oldest-open-first part queue alongside an independent small-PUT lane,
 //! CRC-64/NVME checked end to end, optional single-pass or hash-ahead BLAKE3 (including split
 //! ranges and whole-file digests), conditional writes, journaled resume, and lost replies
@@ -21,8 +28,10 @@
 //!
 //! A [`Transport`] owns the HTTP client, its settings and that budget, so a fetcher and an
 //! uploader can share one ([`Fetcher::with_transport`], [`upload::Uploader::with_transport`]).
-//! Writes go through [`Transport::send_write`], S3 replies parse into the typed values of
-//! [`s3proto`], and [`checksum`] holds CRC-64/NVME
+//! Writes go through [`Transport::send_write`], [`retry::retry`] retries a caller's own
+//! requests with the same backoff, S3 replies parse into the typed values of [`s3proto`], and
+//! [`checksum`] holds CRC-64/NVME. Small reads ([`Fetcher::fetch_bytes`]) and
+//! [`upload::Uploader::head`] answer `404` and `403` as a typed [`transport::ObjectReply`]
 //!
 //! ```no_run
 //! use std::path::PathBuf;
@@ -48,7 +57,8 @@
 //! # }
 //! ```
 //!
-//! With the default `cli` feature, the `cli` module is the whole `blob-beam` command line
+//! The default `cli` feature includes the command line. The independent default `gcs-grpc`
+//! feature enables Storage v2 over TLS for explicitly selected gRPC transports
 
 // part files rely on flock, O_NOFOLLOW and positional writes
 #[cfg(not(unix))]
@@ -63,7 +73,10 @@ pub mod client;
 pub mod cloudfront;
 pub mod digest;
 mod direct;
+pub mod dns;
 pub mod engine;
+pub mod gcs;
+pub mod gcs_auth;
 pub mod manifest;
 mod pool;
 pub mod retry;
@@ -80,8 +93,8 @@ mod workfile;
 mod writer;
 
 pub use engine::{
-    DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, Verification,
-    WriteMode,
+    BytesSink, DownloadJob, DownloadReport, EventSink, FetchConfig, FetchEvent, Fetcher, ObjectLen,
+    RangeSink, SinkJob, SinkReport, SinkVerification, Verification, WriteMode,
 };
 pub use source::{ObjectSource, RemoteObject, SourceResolver};
 pub use transport::{Transport, TransportConfig};

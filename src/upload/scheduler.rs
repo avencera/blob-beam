@@ -47,8 +47,8 @@
 //!
 //! Every acquisition follows the strict acyclic order:
 //!
-//! `hash_budget` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) → `large_requests`
-//! → `Transport`.
+//! `hash_budget` → `part_slots` → `large_cap` → `BufferPool` → `spawn_blocking` (disk I/O) →
+//! `large_requests` → `Transport`.
 //!
 //! Control requests (`Create`, `Complete`, `ListParts`, `Abort`, `Head`) and small PUTs (after
 //! their buffer and read) acquire only `Transport`. The skip check of
@@ -96,8 +96,8 @@ use eyre::{Result, WrapErr, bail, eyre};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
+use super::{PreparedKind, UploadChecksum, gcs};
 use crate::pool::BufferPool;
-use crate::s3proto::UploadId;
 use crate::transport::LaneCap;
 use crate::types::Blake3Hex;
 use crate::upload::digest::{HashRange, PartHash, PartTree, RangeDigest};
@@ -110,8 +110,7 @@ use crate::upload::plan::{
     WholeFileDigestReport,
 };
 use crate::upload::session::{
-    GrowingInit, PartAck, PartSpec, Session, SessionInit, SessionRun, run_growing, run_multipart,
-    run_single_put,
+    GrowingInit, PartTask, SessionInit, SessionRun, run_growing, run_multipart, run_single_put,
 };
 use crate::upload::{PreparedUpload, UploadEvent, UploadMethod, UploadReport, Uploader};
 
@@ -145,6 +144,7 @@ impl PlanActivity {
 /// Coordinates stop-on-first-fatal-error across every lane, session, worker and hash-ahead task
 pub(crate) struct FailureSignal {
     stopped: AtomicBool,
+    cancelled: AtomicBool,
     notify: Notify,
     first_error: Mutex<Option<eyre::Report>>,
 }
@@ -153,13 +153,19 @@ impl FailureSignal {
     pub(super) fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             notify: Notify::new(),
             first_error: Mutex::new(None),
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn stopped_flag(&self) -> &AtomicBool {
@@ -187,7 +193,7 @@ impl FailureSignal {
     }
 
     /// Resolves once [`FailureSignal::is_stopped`] becomes true
-    pub(super) async fn wait_stopped(&self) {
+    pub(crate) async fn wait_stopped(&self) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -312,21 +318,6 @@ impl Drop for HashAllocation {
     }
 }
 
-/// One part awaiting execution by the global large-lane worker pool
-pub(super) struct PartTask {
-    pub(super) session: Arc<Session>,
-    pub(super) upload: UploadId,
-    pub(super) spec: PartSpec,
-    pub(super) reply: mpsc::UnboundedSender<PartResult>,
-}
-
-/// Outcome of one part dispatched on the global large-lane worker pool
-pub(super) enum PartResult {
-    Ack(PartAck),
-    Failed(eyre::Report),
-    Stopped,
-}
-
 struct QueueState<T> {
     next_seq: u64,
     /// Open sessions ordered by `open_seq` ascending (oldest open session first)
@@ -438,7 +429,7 @@ impl PendingHashLarge {
                 HashUnit::SingleJob {
                     index, prepared, ..
                 } => {
-                    if matches!(prepared.method(), UploadMethod::Multipart { .. }) {
+                    if !matches!(prepared.method(), UploadMethod::Single) {
                         jobs.push((prepared.job().source.len(), *index));
                     }
                 }
@@ -446,7 +437,7 @@ impl PendingHashLarge {
                     jobs: group_jobs, ..
                 } => {
                     for (index, prepared) in group_jobs {
-                        if matches!(prepared.method(), UploadMethod::Multipart { .. }) {
+                        if !matches!(prepared.method(), UploadMethod::Single) {
                             jobs.push((prepared.job().source.len(), *index));
                         }
                     }
@@ -603,12 +594,10 @@ impl HashUnit {
 
     fn is_large(&self) -> bool {
         match self {
-            Self::SingleJob { prepared, .. } => {
-                matches!(prepared.method(), UploadMethod::Multipart { .. })
-            }
+            Self::SingleJob { prepared, .. } => !matches!(prepared.method(), UploadMethod::Single),
             Self::WholeFileGroup { jobs, .. } => jobs
                 .iter()
-                .any(|(_, prepared)| matches!(prepared.method(), UploadMethod::Multipart { .. })),
+                .any(|(_, prepared)| !matches!(prepared.method(), UploadMethod::Single)),
         }
     }
 
@@ -634,7 +623,7 @@ pub(super) async fn run_single(
         let source = prepared.job.source.clone();
         let hash_signal = signal.clone();
         // a skip check compares this pass's CRC, so the source is not read again for it
-        let crc = prepared.job.overwrite.skips_matching();
+        let crc = prepared.job.target.comparison();
         let digest = tokio::task::spawn_blocking(move || {
             source.digest_range(crc, Some(hash_signal.stopped_flag()))
         })
@@ -655,7 +644,15 @@ pub(super) async fn run_single(
         hash_alloc: None,
     };
 
+    if matches!(prepared.kind, PreparedKind::Gcs(_)) {
+        return single_report(gcs::file(init, None, signal.clone()).await, &signal);
+    }
     match prepared.method() {
+        UploadMethod::Sharded { .. }
+        | UploadMethod::Resumable { .. }
+        | UploadMethod::Composed { .. } => {
+            unreachable!("GCS handled above")
+        }
         UploadMethod::Single => {
             let run = run_single_put(init, signal.clone()).await;
             single_report(run, &signal)
@@ -687,6 +684,9 @@ pub(super) async fn run_growing_single(
     tokio::spawn({
         let signal = signal.clone();
         async move {
+            if matches!(init.prepared.kind, PreparedKind::Gcs(_)) {
+                return single_report(gcs::growing(init, None, signal.clone()).await, &signal);
+            }
             on_private_queue(workers, &signal, |open_seq, queue| {
                 run_growing(init, open_seq, queue, signal.clone())
             })
@@ -702,6 +702,7 @@ struct StopOnDrop(Arc<FailureSignal>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Release);
         self.0.stop_only();
     }
 }
@@ -883,7 +884,7 @@ pub(super) async fn run_plan(
             results: results.clone(),
             max_open: options.max_open_uploads.get(),
             pending_hash: pending_large_hash.clone(),
-            large_cap: lane.as_ref().and_then(|lane| lane.buffers.clone()),
+            lane: lane.clone(),
         };
         top_tasks.spawn(async move {
             driver.run(large_rx).await;
@@ -963,12 +964,17 @@ pub(super) async fn run_plan(
     })
 }
 
-/// The large lane's share of a plan whose small lane has work too
+/// Shared caps for the large lane of a plan
 pub(super) struct LargeLane {
     /// Buffer units the large lane may hold, leaving the small lane's reserve
     pub(super) buffers: Option<Arc<Semaphore>>,
+    /// Initial unit limit of `buffers` while the small lane is active
+    #[cfg(feature = "gcs-grpc")]
+    pub(super) buffer_limit: Option<u64>,
     /// Requests the large lane may hold or wait for, lowered while the small lane has work
     pub(super) requests: Option<Arc<LaneCap>>,
+    /// Part-reader slots shared across all open GCS multipart uploads before acquiring buffers
+    pub(super) part_slots: Option<Arc<Semaphore>>,
 }
 
 /// How a plan's lanes share the buffer pool and the transport
@@ -1051,8 +1057,24 @@ fn compute_lane_sizing(
             UploadMethod::Single => {
                 small_units.push(BufferPool::units_for(job.job().source.len()));
             }
+            UploadMethod::Sharded { plan } => {
+                max_large_units = max_large_units.max(BufferPool::units_for(gcs::CHUNK));
+                min_large_part = min_large_part.min(gcs::CHUNK);
+                total_parts = total_parts.saturating_add(usize::from(plan.count()));
+            }
+            UploadMethod::Resumable { chunk_size } => {
+                max_large_units = max_large_units.max(BufferPool::units_for(chunk_size));
+                min_large_part = min_large_part.min(chunk_size);
+                total_parts = total_parts.saturating_add(1);
+            }
             UploadMethod::Multipart { plan } => {
                 let part_size = plan.part_size();
+                max_large_units = max_large_units.max(BufferPool::units_for(part_size));
+                min_large_part = min_large_part.min(part_size);
+                total_parts = total_parts.saturating_add(usize::from(plan.count()));
+            }
+            UploadMethod::Composed { plan } => {
+                let part_size = gcs::buffer_size(uploader, job, plan);
                 max_large_units = max_large_units.max(BufferPool::units_for(part_size));
                 min_large_part = min_large_part.min(part_size);
                 total_parts = total_parts.saturating_add(usize::from(plan.count()));
@@ -1082,10 +1104,19 @@ fn compute_lane_sizing(
         .min(connections.saturating_mul(2))
         .min(total_parts)
         .max(1);
+    let part_slots = Arc::new(Semaphore::new(
+        connections.saturating_add(connections.div_ceil(4)).max(1),
+    ));
 
     if small_units.is_empty() {
         return LaneSizing {
-            lane: None,
+            lane: Some(Arc::new(LargeLane {
+                buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
+                requests: None,
+                part_slots: Some(part_slots),
+            })),
             small_reserve_units: 0,
             small_requests: 0,
             large_workers,
@@ -1099,12 +1130,13 @@ fn compute_lane_sizing(
     if max_small_units == 0 || total_units < max_large_units.saturating_add(max_small_units) {
         // pool holds less than one largest part + one largest single PUT: share fairly via FIFO
         return LaneSizing {
-            lane: requests.map(|requests| {
-                Arc::new(LargeLane {
-                    buffers: None,
-                    requests: Some(requests),
-                })
-            }),
+            lane: Some(Arc::new(LargeLane {
+                buffers: None,
+                #[cfg(feature = "gcs-grpc")]
+                buffer_limit: None,
+                requests,
+                part_slots: Some(part_slots),
+            })),
             small_reserve_units: 0,
             small_requests,
             large_workers,
@@ -1131,7 +1163,10 @@ fn compute_lane_sizing(
     LaneSizing {
         lane: Some(Arc::new(LargeLane {
             buffers: Some(buffers),
+            #[cfg(feature = "gcs-grpc")]
+            buffer_limit: Some(large_cap_units),
             requests,
+            part_slots: Some(part_slots),
         })),
         small_reserve_units,
         small_requests,
@@ -1192,7 +1227,10 @@ fn partition_work(prepared: &PreparedUploadPlan) -> (Vec<LargeJob>, Vec<ReadyJob
         };
         match ready.prepared.method() {
             UploadMethod::Single => ready_small.push(ready),
-            UploadMethod::Multipart { .. } => ready_large.push(LargeJob::File(Box::new(ready))),
+            UploadMethod::Multipart { .. }
+            | UploadMethod::Sharded { .. }
+            | UploadMethod::Composed { .. }
+            | UploadMethod::Resumable { .. } => ready_large.push(LargeJob::File(Box::new(ready))),
         }
     }
     for (offset, growing) in prepared.growing.iter().enumerate() {
@@ -1267,7 +1305,7 @@ async fn run_hash_ahead(
                 let source = prepared.job().source.clone();
                 let sig = signal.clone();
                 // a skip check compares this pass's CRC, so the source is not read again for it
-                let crc = prepared.job().overwrite.skips_matching();
+                let crc = prepared.job().target.comparison();
                 let hashed = tokio::task::spawn_blocking(move || {
                     source.digest_range(crc, Some(sig.stopped_flag()))
                 })
@@ -1327,7 +1365,7 @@ async fn run_hash_ahead(
                         offset: 0,
                         len: bytes,
                     },
-                    crc: false,
+                    crc: UploadChecksum::None,
                 });
                 let mut per_job_slot: Vec<Option<usize>> = Vec::with_capacity(jobs.len());
                 for (_, prepared) in &jobs {
@@ -1341,7 +1379,7 @@ async fn run_hash_ahead(
                             },
                             // a skip check compares this pass's CRC, so the range is not read
                             // again for it
-                            crc: prepared.job().overwrite.skips_matching(),
+                            crc: prepared.job().target.comparison(),
                         });
                     } else {
                         per_job_slot.push(None);
@@ -1455,14 +1493,7 @@ async fn run_large_worker(
         armed: true,
     };
     while let Some(task) = queue.pop(&signal).await {
-        let result = task
-            .session
-            .execute_part(&task.upload, task.spec, lane.as_deref(), &signal)
-            .await;
-        if matches!(result, PartResult::Failed(_)) {
-            signal.stop_only();
-        }
-        let _ = task.reply.send(result);
+        task.execute(lane.as_deref(), &signal).await;
     }
     panic_guard.armed = false;
 }
@@ -1476,7 +1507,7 @@ struct LargeDriver {
     max_open: usize,
     pending_hash: Arc<PendingHashLarge>,
     /// The large lane's buffer cap, which a session's skip-check reads take like its parts
-    large_cap: Option<Arc<Semaphore>>,
+    lane: Option<Arc<LargeLane>>,
 }
 
 impl LargeDriver {
@@ -1597,9 +1628,7 @@ impl LargeDriver {
         let session: Pin<Box<dyn Future<Output = Result<SessionRun>> + Send>> = match job {
             LargeJob::File(ready) => {
                 let ready = *ready;
-                let UploadMethod::Multipart { plan } = ready.prepared.method() else {
-                    unreachable!("large lane only runs multipart jobs");
-                };
+
                 let init = SessionInit {
                     uploader: self.uploader.clone(),
                     prepared: ready.prepared,
@@ -1609,14 +1638,21 @@ impl LargeDriver {
                     activity: Some(self.activity.clone()),
                     hash_alloc: ready.hash_alloc,
                 };
-                Box::pin(run_multipart(
-                    init,
-                    plan,
-                    open_seq,
-                    queue.clone(),
-                    self.large_cap.clone(),
-                    signal.clone(),
-                ))
+                if matches!(init.prepared.kind, PreparedKind::Gcs(_)) {
+                    Box::pin(gcs::file(init, self.lane.clone(), signal.clone()))
+                } else {
+                    let UploadMethod::Multipart { plan } = init.prepared.method() else {
+                        unreachable!("large S3 file")
+                    };
+                    Box::pin(run_multipart(
+                        init,
+                        plan,
+                        open_seq,
+                        queue.clone(),
+                        self.lane.as_ref().and_then(|lane| lane.buffers.clone()),
+                        signal.clone(),
+                    ))
+                }
             }
             LargeJob::Growing { prepared, .. } => {
                 let init = GrowingInit {
@@ -1624,7 +1660,11 @@ impl LargeDriver {
                     prepared: *prepared,
                     activity: Some(self.activity.clone()),
                 };
-                Box::pin(run_growing(init, open_seq, queue.clone(), signal.clone()))
+                if matches!(init.prepared.kind, PreparedKind::Gcs(_)) {
+                    Box::pin(gcs::growing(init, self.lane.clone(), signal.clone()))
+                } else {
+                    Box::pin(run_growing(init, open_seq, queue.clone(), signal.clone()))
+                }
             }
         };
         open.spawn(async move {
@@ -1770,7 +1810,11 @@ fn spawn_small_job(
         hash_alloc: ready.hash_alloc,
     };
     in_flight.spawn(async move {
-        match run_single_put(init, signal.clone()).await {
+        let run = match init.prepared.kind {
+            PreparedKind::S3(_) => run_single_put(init, signal.clone()).await,
+            PreparedKind::Gcs(_) => gcs::file(init, None, signal.clone()).await,
+        };
+        match run {
             Ok(SessionRun::Finished(output)) => {
                 results.lock().expect("results lock")[index] = Some(*output);
             }

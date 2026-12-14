@@ -1,43 +1,48 @@
 #!/usr/bin/env bash
-# P4 benchmark job for one Spot machine with an NVMe instance store (a homebased pool job;
-# bench/README.md): mounts the instance store at /scratch (RAID 0 over several disks), pulls the
-# pinned s3-bench from the run's bin/, writes the release-shaped tree once and hard-links its 16
-# large files into a second directory, then uploads at several settings, each to its own prefix
-# under the run, each from a cold page cache, verifying and deleting each run's objects before
-# the next.
+# Real-S3 benchmark job for one Spot machine with an NVMe instance store (bench/README.md):
+# mounts the instance store at /scratch (RAID 0 over several disks), pulls the pinned s3-bench
+# from the run's bin/, writes the benchmark tree once and hard-links its 16 large files into a
+# second directory, then uploads at several settings, each to its own prefix under the run,
+# each from a cold page cache, verifying and deleting each run's objects before the next.
 # Everything under the run is deleted again on any exit. The results are printed at the end as
-# a base64 tar between `P4 RESULTS BEGIN` and `P4 RESULTS END`.
+# a base64 tar between `BENCH RESULTS BEGIN` and `BENCH RESULTS END`.
 #
-#   bench/p4-job.sh <s3-bench sha256>
+#   bench/s3-job.sh <s3-bench sha256>
 #
-# Environment (the pool's --env-file, from cloudlease infra/aws-staging/mint.sh):
-#   STAGE_BUCKET STAGE_REGION STAGE_PREFIX STAGE_RUN
+# Environment (short-lived credentials scoped to the run's prefix are enough):
+#   STAGE_BUCKET       the bucket the run writes to
+#   STAGE_REGION       its region (default us-east-1)
+#   STAGE_PREFIX STAGE_RUN  the run root is STAGE_PREFIX (default staging/) then STAGE_RUN/;
+#                      the pinned s3-bench must already be at bin/s3-bench under it
 #   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 # Optional:
-#   BENCH_PLAN=p4b     the P4b plan instead of BENCH_RUNS or BENCH_SWEEP: large files only, no
-#                      BLAKE3 and 64 MiB parts at each of P4B_CONNS connections (default
-#                      96 192 256), stopping at the first count that gains under 5%; the best
-#                      count with 128 MiB parts; then the gate (`s3-bench steady` on the best
-#                      run: at least 85% of BENCH_NIC_GBPS over its steady phase, or at least
-#                      90% of its connections busy at the phase's 10th percentile); then the
-#                      whole tree at the best setting without BLAKE3, then with report
-#                      BLAKE3 (hashed in the upload's own pass, no extra reads); then, only
-#                      if the gate passed and BENCH_TOOLS is not 0,
-#                      the AWS CLI with its CRT client and s5cmd on the large files
-#   BENCH_PLAN=p4-download  the download plan instead (bench/README.md, "P4-download"): the
-#                      tree goes up once under src/ (staged, no BLAKE3, P4D_UPLOAD_CONNS
+#   BENCH_PLAN=upload-compare  the upload comparison plan instead of BENCH_RUNS or
+#                      BENCH_SWEEP (bench/README.md, "Upload comparison plan"): large files
+#                      only, no BLAKE3 and 64 MiB parts at each of BENCH_UP_CONNS connections
+#                      (default 96 192 256), stopping at the first count that gains under 5%;
+#                      the best count with 128 MiB parts; then the gate (`s3-bench steady` on
+#                      the best run: at least 85% of BENCH_NIC_GBPS over its steady phase, or
+#                      at least 90% of its connections busy at the phase's 10th percentile);
+#                      then the whole tree at the best setting without BLAKE3, then with
+#                      report BLAKE3 (hashed in the upload's own pass, no extra reads); then,
+#                      only if the gate passed and BENCH_TOOLS is not 0, the AWS CLI with its
+#                      CRT client and s5cmd on the large files
+#   BENCH_PLAN=download  the download plan instead (bench/README.md, "Download plan"): the
+#                      tree goes up once under src/ (staged, no BLAKE3, BENCH_DL_SOURCE_CONNS
 #                      connections, default 192, 64 MiB parts), then every run downloads from
 #                      there into a fresh directory on the instance store and is checked
 #                      against the manifest (names, sizes, BLAKE3 of every file over 64 MiB
-#                      and every 40th other, or P4D_CHECK=all|none) before it is removed: the
-#                      large files' objects at each of P4D_CONNS connections (default 96 192
-#                      256) with P4D_CHUNK MiB ranges (default 16), stopping at the first count
-#                      that gains under 5%; the best count with P4D_CHUNK_ALT MiB ranges
-#                      (default 64); unless BENCH_TOOLS is 0, s5cmd and the AWS CLI with its
-#                      CRT client on the same objects; then the whole tree at the best setting
-#                      as `sync` (no BLAKE3), `get` with BLAKE3 and `pull-stage` with BLAKE3
-#                      (split files joined). P4D_PROBE_MIB (default 4096) sizes each of the
-#                      16 writers of the disk-write probe
+#                      and every 40th other, or BENCH_DL_CHECK=all|none) before it is removed:
+#                      the large files' objects at each of BENCH_DL_CONNS connections (default
+#                      96 192 256) with BENCH_DL_CHUNK MiB ranges (default 16), stopping at the
+#                      first count that gains under 5%; the best count with BENCH_DL_CHUNK_ALT
+#                      MiB ranges (default 64); unless BENCH_TOOLS is 0, s5cmd and the AWS CLI
+#                      with its CRT client on the same objects; then the whole tree at the best
+#                      setting as `sync` (no BLAKE3), `get` with BLAKE3 and `pull-stage` with
+#                      BLAKE3 (split files joined). BENCH_DL_PROBE_MIB (default 4096) sizes
+#                      each of the 16 writers of the disk-write probe; BENCH_DL_FILES_ALL
+#                      (default 64) and BENCH_DL_FILES_LARGE (default 32) are the files
+#                      downloaded at once in whole-tree and large-file runs
 #   BENCH_RUNS         runs in order (default: bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64
 #                      bb-c128-p64 bb-c96-p128); bb-cN-pM is blob-beam with BLAKE3 metadata,
 #                      N connections, M MiB parts and 8*N*M MiB of buffers (at most half the
@@ -51,7 +56,7 @@
 #                      it (blob-beam reads parts directly by default); a -perf suffix also
 #                      records a system-wide `perf` profile of the run's middle (installed
 #                      with apt when missing); the aws-crt and s5cmd comparisons run only
-#                      from BENCH_PLAN=p4b, behind its gate
+#                      from BENCH_PLAN=upload-compare, behind its gate
 #   BENCH_SWEEP        connection counts to climb instead of BENCH_RUNS, without BLAKE3 and with
 #                      BENCH_SWEEP_PART MiB parts (default 64): the climb stops at the first
 #                      count that gains under 5% on the one before; then the best count runs
@@ -68,15 +73,12 @@
 #   BENCH_SCALE BENCH_SMALL_FILES BENCH_SPLIT_BYTES  a smaller tree (dry runs)
 #   BENCH_DRY_RUN=1    any directory as SCRATCH and BENCH_S3_ENDPOINT (a local MinIO) allowed
 #   BENCH_S3_ENDPOINT  path-style endpoint, dry runs only
+#   BENCH_BUDGET_SECS  seconds after which no run starts and running uploaders stop (default
+#                      2400), so the cleanup ends well before a 45-minute job limit
 #   SCRATCH            default /scratch
-#
-# The pool, from `code` (see bench/README.md for the class, the minting and binary upload):
-#   homebased pool create blob-beam-bench --machine-class <class> --max 1 --slots 1 \
-#     --deadline 50m --spend-cap 2.75 --job-retries 0 --idle-limit 2m --stall-after 15m \
-#     --env-file ~/.config/cloudlease/stage-blob-beam-bench-N.env
 set -euo pipefail
 
-bb_sha256=${1:?usage: p4-job.sh <s3-bench sha256>}
+bb_sha256=${1:?usage: s3-job.sh <s3-bench sha256>}
 scratch=${SCRATCH:-/scratch}
 dry=${BENCH_DRY_RUN:-0}
 runs=${BENCH_RUNS:-bb-c48-p64 bb-nob3-c48-p64 bb-c96-p64 bb-c128-p64 bb-c96-p128}
@@ -84,7 +86,7 @@ nic_gbps=${BENCH_NIC_GBPS:-100}
 price_per_hour=${BENCH_PRICE_PER_HOUR:-3.21}
 tool_secs=${BENCH_TOOL_SECS:-480}
 tool_cap=${BENCH_TOOL_CAP_USD:-1}
-if [[ -n ${BENCH_PLAN:-} && $BENCH_PLAN != p4b && $BENCH_PLAN != p4-download ]]; then
+if [[ -n ${BENCH_PLAN:-} && $BENCH_PLAN != upload-compare && $BENCH_PLAN != download ]]; then
 	echo "unknown BENCH_PLAN $BENCH_PLAN" >&2
 	exit 2
 fi
@@ -103,10 +105,10 @@ if [[ ${AWS_ACCESS_KEY_ID:+x}${AWS_SECRET_ACCESS_KEY:+x} != xx ]]; then
 fi
 export STAGE_REGION=$region
 
-log() { echo "p4: $(date -u +%H:%M:%S) $*"; }
+log() { echo "s3-job: $(date -u +%H:%M:%S) $*"; }
 
 # the job stops starting runs, and stops a run's uploader, early enough that the cleanup
-# finishes well inside the pool job's --kill-after (45m)
+# finishes well inside a 45-minute job limit
 budget=${BENCH_BUDGET_SECS:-2400}
 
 if [[ $dry == 1 ]]; then
@@ -127,7 +129,7 @@ else
 fi
 
 # Stripes every NVMe instance-store disk into one RAID 0 array, formats it ext4 and mounts it
-# at $1, as private-workbench ops/spark/pmc-9m-aws-run.sh does
+# at $1
 mount_scratch() {
 	set -euo pipefail
 	local mount_point=$1 disks count device
@@ -160,7 +162,7 @@ mount_scratch() {
 	chmod 1777 "$mount_point"
 }
 
-work=$scratch/blob-beam-p4
+work=$scratch/blob-beam-s3-bench
 bindir=$work/bin
 tree=$work/tree
 large=$work/large
@@ -171,14 +173,14 @@ dlout=$work/dl-out
 
 # whatever happens, nothing of this run but its results stays in the bucket: stop the
 # uploaders, delete the whole run root (bin/ included), then put the results tar and the job
-# log under `results/` in the run root and print the results. A pool machine serves no job log
-# once its job ends and its idle limit releases it within minutes, so the copy in the bucket
-# is the one the submitter can count on; their sweep deletes it. Installed before anything else,
-# so a failed mount or fetch also ends here; with no s3-bench yet there is nothing it can
+# log under `results/` in the run root and print the results. A Spot machine's job log can go
+# with the machine once the job ends, so the copy in the bucket is the one the submitter can
+# count on; their sweep deletes it. Installed before anything
+# else, so a failed mount or fetch also ends here; with no s3-bench yet there is nothing it can
 # delete, and the submitter sweeps the run from outside afterwards (bench/README.md), which
 # also aborts multipart uploads a killed uploader left open (the run's credentials cannot list
-# those). The delete has its own time limit, so the results are always printed inside the CI
-# job's --kill-after
+# those). The delete has its own time limit, so the results are always printed inside the
+# job's time limit
 # the results tar and the job log so far, under results/ in the run root; a failure only
 # logs, since the printed results are the fallback
 hand_results() {
@@ -222,10 +224,10 @@ cleanup() {
 		hand_results
 	fi
 	if [[ -d $results ]]; then
-		echo "P4 RESULTS BEGIN"
+		echo "BENCH RESULTS BEGIN"
 		tar -C "$results" -czf - . | base64 -w 0
 		echo
-		echo "P4 RESULTS END"
+		echo "BENCH RESULTS END"
 	fi
 	log "exit $status"
 	exit "$status"
@@ -692,10 +694,11 @@ steady_field() {
 	grep -o "\"$2\":[^,}]*" "$results/$1.steady.json" 2>/dev/null | cut -d: -f2
 }
 
-# P4b (see the header): the large-file sweep, the gate, the whole tree, then the tools
-p4b_plan() {
+# The upload comparison plan (see the header): the large-file sweep, the gate, the whole tree,
+# then the tools
+upload_compare_plan() {
 	local conns label rate prev_rate=0 best_rate=0 best_label='' best_conns='' best_part='' gate=closed
-	for conns in ${P4B_CONNS:-96 192 256}; do
+	for conns in ${BENCH_UP_CONNS:-96 192 256}; do
 		label=bb-nob3-c$conns-p64-large
 		run_one "$label"
 		rate=$(gib_per_sec "$label")
@@ -711,7 +714,7 @@ p4b_plan() {
 		prev_rate=$rate
 	done
 	if [[ -z $best_label ]]; then
-		log "p4b: no sweep run verified, so no best setting; stopping"
+		log "upload-compare: no sweep run verified, so no best setting; stopping"
 		return 0
 	fi
 	label=bb-nob3-c$best_conns-p128-large
@@ -720,7 +723,7 @@ p4b_plan() {
 	if [[ -n $rate ]] && awk "BEGIN { exit !($rate > $best_rate) }"; then
 		best_label=$label best_part=128 best_rate=$rate
 	fi
-	log "p4b: best no-hash run $best_label at $best_rate GiB/s"
+	log "upload-compare: best no-hash run $best_label at $best_rate GiB/s"
 	# decided now, before the whole-tree runs, from the best no-hash run alone
 	if [[ -s $results/$best_label.steady.json ]]; then
 		cp "$results/$best_label.steady.json" "$results/gate.json"
@@ -749,7 +752,7 @@ p4b_plan() {
 	fi
 }
 
-# ---- the download plan (BENCH_PLAN=p4-download) ----
+# ---- the download plan (BENCH_PLAN=download) ----
 
 # the staged source every download run reads, uploaded once
 src=${root}src/
@@ -787,9 +790,9 @@ fresh_dest() {
 	log "dest: emptied and caches dropped in $((SECONDS - start))s"
 }
 
-# The disk's write ceiling: 16 writers of P4D_PROBE_MIB each at once, around the page cache
+# The disk's write ceiling: 16 writers of BENCH_DL_PROBE_MIB each at once, around the page cache
 write_probe() {
-	local dir=$work/write-probe mib=${P4D_PROBE_MIB:-4096} start elapsed_ns i pids=() bytes
+	local dir=$work/write-probe mib=${BENCH_DL_PROBE_MIB:-4096} start elapsed_ns i pids=() bytes
 	mkdir -p "$dir"
 	start=$(date +%s%N)
 	for i in $(seq 1 16); do
@@ -809,7 +812,7 @@ write_probe() {
 # Uploads the tree once to src/ with blob-beam and checks the listing against the manifest;
 # the downloads check the bytes
 stage_source() {
-	local label=up-src conns=${P4D_UPLOAD_CONNS:-192} memory remaining objects bytes verify_secs
+	local label=up-src conns=${BENCH_DL_SOURCE_CONNS:-192} memory remaining objects bytes verify_secs
 	started+=("$label")
 	if ! delete_run src pre-delete; then
 		failed+=("$label")
@@ -865,7 +868,7 @@ check_dest() {
 	((check_secs < 30)) && check_secs=30
 	if bg timeout --foreground -s TERM "$check_secs" "$bb" check-download \
 		--manifest "$work/manifest.json" --dir "$dlout" --files "$files" --layout "$layout" \
-		--blake3 "${P4D_CHECK:-sample}" --out "$results/$label.check.json" >/dev/null; then
+		--blake3 "${BENCH_DL_CHECK:-sample}" --out "$results/$label.check.json" >/dev/null; then
 		log "run $label: checked $(head -c 600 "$results/$label.check.json")"
 	else
 		log "run $label: CHECK FAILED $(head -c 2000 "$results/$label.check.json" 2>/dev/null)"
@@ -905,9 +908,9 @@ dl_one() {
 		exit 2
 	fi
 	mode=${BASH_REMATCH[1]} digest=${BASH_REMATCH[2]} conns=${BASH_REMATCH[3]} chunk=${BASH_REMATCH[4]}
-	files=all concurrency=${P4D_FILES_ALL:-64}
+	files=all concurrency=${BENCH_DL_FILES_ALL:-64}
 	if [[ -n ${BASH_REMATCH[5]} ]]; then
-		files=large concurrency=${P4D_FILES_LARGE:-32}
+		files=large concurrency=${BENCH_DL_FILES_LARGE:-32}
 	fi
 	[[ $digest == b3 ]] && b3=(--blake3)
 	layout=objects
@@ -1033,8 +1036,8 @@ dl_tool() {
 	log "run $label: $(gib_per_sec "$label") GiB/s"
 }
 
-# The job's cost so far: the machine since the job started (its boot and the pool's idle limit
-# come on top) and the S3 requests the runs made, roughly
+# The job's cost so far: the machine since the job started (its boot and any idle time before
+# release come on top) and the S3 requests the runs made, roughly
 cost_summary() {
 	local machine requests
 	machine=$(awk "BEGIN { printf \"%.2f\", $SECONDS * $price_per_hour / 3600 }")
@@ -1044,19 +1047,19 @@ cost_summary() {
 	log "cost: \$$machine of machine over ${SECONDS}s, about $put_requests PUTs and $get_requests GETs (\$$requests)"
 }
 
-# P4-download (see the header): the source, the large-file sweep, the tools, the whole tree
-p4d_plan() {
+# The download plan (see the header): the source, the large-file sweep, the tools, the whole tree
+download_plan() {
 	local conns label rate prev_rate=0 best_rate=0 best_conns='' best_chunk=''
-	local chunk=${P4D_CHUNK:-16} chunk_alt=${P4D_CHUNK_ALT:-64}
+	local chunk=${BENCH_DL_CHUNK:-16} chunk_alt=${BENCH_DL_CHUNK_ALT:-64}
 	write_probe
 	if ! stage_source; then
-		log "p4-download: no source, stopping"
+		log "download: no source, stopping"
 		return 0
 	fi
 	"$bb" keys --manifest "$work/manifest.json" --files large >"$work/large-keys.txt"
 	large_objects=$(wc -l <"$work/large-keys.txt")
 	all_objects=$(grep -o '"objects":[0-9]*' "$results/gen.json" | cut -d: -f2)
-	for conns in ${P4D_CONNS:-96 192 256}; do
+	for conns in ${BENCH_DL_CONNS:-96 192 256}; do
 		label=dl-get-nob3-c$conns-k$chunk-large
 		dl_one "$label"
 		rate=$(gib_per_sec "$label")
@@ -1072,7 +1075,7 @@ p4d_plan() {
 		prev_rate=$rate
 	done
 	if [[ -z $best_conns ]]; then
-		log "p4-download: no sweep run checked out, so no best setting; stopping"
+		log "download: no sweep run checked out, so no best setting; stopping"
 		return 0
 	fi
 	if [[ $chunk_alt != "$chunk" ]]; then
@@ -1083,7 +1086,7 @@ p4d_plan() {
 			best_chunk=$chunk_alt best_rate=$rate
 		fi
 	fi
-	log "p4-download: best large-file run at $best_conns connections and $best_chunk MiB ranges, $best_rate GiB/s"
+	log "download: best large-file run at $best_conns connections and $best_chunk MiB ranges, $best_rate GiB/s"
 	if [[ ${BENCH_TOOLS:-1} == 0 ]]; then
 		log "tools: skipped, BENCH_TOOLS=0"
 	elif install_tools; then
@@ -1098,11 +1101,11 @@ p4d_plan() {
 	dl_one "dl-stage-b3-c$best_conns-k$best_chunk"
 }
 
-if [[ ${BENCH_PLAN:-} == p4-download ]]; then
-	p4d_plan
+if [[ ${BENCH_PLAN:-} == download ]]; then
+	download_plan
 	cost_summary
-elif [[ ${BENCH_PLAN:-} == p4b ]]; then
-	p4b_plan
+elif [[ ${BENCH_PLAN:-} == upload-compare ]]; then
+	upload_compare_plan
 elif [[ -n ${BENCH_SWEEP:-} ]]; then
 	sweep_part=${BENCH_SWEEP_PART:-64}
 	best='' best_rate=0 prev_rate=0

@@ -1,6 +1,6 @@
-//! Local download benchmark: a P4-shaped tree served by an in-process range server with a
-//! per-connection rate cap and per-request latency, pulled through `run_bulk` the way `sync`,
-//! `manifest` and `pull-stage` pull it
+//! Local download benchmark: a tree of split, large and small files served by an in-process
+//! range server with a per-connection rate cap and per-request latency, pulled through
+//! `run_bulk` the way `sync`, `manifest` and `pull-stage` pull it
 //!
 //! Run via `just bench-download` (excluded from default `cargo test` with `#[ignore]`). Object
 //! bytes come from one shared random pattern, so the server never reads a disk and the run
@@ -147,8 +147,8 @@ fn tree(pattern: &[u8], cache: &Path, scale_div: u64, small_files: u64) -> Tree 
     };
     for (name, len) in [
         ("split/a.zst", scale(6 * GIB) + 12_345),
-        ("split/b.zblk", scale(4 * GIB) + 777),
-        ("split/c.zblk", scale(3 * GIB) + 4_097),
+        ("split/b.bin", scale(4 * GIB) + 777),
+        ("split/c.bin", scale(3 * GIB) + 4_097),
     ] {
         // parts are cut from one continuous run of the pattern, so the joined file is too
         let file_base = next_base(len);
@@ -649,6 +649,7 @@ async fn bench_download() {
         connections: NonZeroUsize::new(connections).unwrap(),
         stall_timeout: Duration::from_secs(60),
         http2: false,
+        ..TransportConfig::default()
     })
     .unwrap();
     let mut config = FetchConfig {
@@ -828,4 +829,71 @@ fn bench_options(file_concurrency: usize) -> BulkOptions {
         keep_parts: false,
         force: false,
     }
+}
+
+#[path = "../examples/s3_bench/evidence.rs"]
+pub mod evidence;
+
+#[test]
+fn gcs_download_excludes_incomplete_or_mixed_payloads() {
+    use blob_beam::gcs::{GcsRoute, GcsRouteCounters, GcsRoutes, GcsTransportMode};
+    use evidence::{Evidence, Flow};
+    let routes = GcsRoutes {
+        last_route: Some(GcsRoute::GrpcTls),
+        grpc_tls: GcsRouteCounters {
+            read_rpcs: 2,
+            read_bytes: 8192,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sample = |r, total| {
+        Evidence::capture(
+            GcsTransportMode::GrpcTls,
+            Flow::Download,
+            r,
+            "f".repeat(64),
+            total,
+            8192,
+        )
+    };
+    let result = sample(routes, 8192).unwrap();
+    assert!(
+        Evidence::capture(
+            GcsTransportMode::Auto,
+            Flow::Download,
+            routes,
+            "f".repeat(64),
+            8192,
+            8192
+        )
+        .is_err()
+    );
+    assert_eq!(serde_json::to_value(&result).unwrap()["route"], "GrpcTls");
+    assert_eq!((result.payload_bytes(), result.retry_bytes()), (8192, 0));
+    assert!(sample(routes, 8193).is_err());
+    assert!(
+        sample(
+            GcsRoutes {
+                http: GcsRouteCounters {
+                    read_rpcs: 1,
+                    ..Default::default()
+                },
+                ..routes
+            },
+            8192
+        )
+        .is_err()
+    );
+    assert!(
+        sample(
+            GcsRoutes {
+                last_route: Some(GcsRoute::Http),
+                ..routes
+            },
+            8192
+        )
+        .is_err()
+    );
+    assert!(sample(GcsRoutes::default(), 8192).is_err());
 }

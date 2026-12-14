@@ -1,8 +1,8 @@
-//! `s3-bench`: the real-S3 upload and download benchmark driver (P4), run by `bench/p4-job.sh`
+//! `s3-bench`: the S3 and Cloud Storage upload and download benchmark driver, run by `bench/s3-job.sh`
 //!
-//! - `gen` writes the release-shaped input tree and its manifest
+//! - `gen` writes the benchmark input tree and its manifest
 //! - `link` hard-links one set of the tree's files (the large files) into another directory
-//! - `upload` stages the tree through one `Uploader::upload_plan` in spark-pm's staged format
+//! - `upload` stages the tree through one `Uploader::upload_plan` in the staged layout
 //! - `download` fetches a staged prefix into a fresh directory as `get`, `sync` or `pull-stage`
 //!   would
 //! - `check-download` compares a downloaded directory with the manifest
@@ -16,6 +16,7 @@
 //! Build with `cargo build --release --example s3-bench`; see `bench/README.md`
 
 mod download;
+mod evidence;
 mod netsample;
 mod remote;
 mod stats;
@@ -33,7 +34,7 @@ use serde::Serialize;
 #[derive(Parser)]
 #[command(
     name = "s3-bench",
-    about = "blob-beam's real-S3 upload and download benchmark driver"
+    about = "blob-beam's S3 and Cloud Storage upload and download benchmark driver"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,11 +43,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write the release-shaped input tree and its manifest
+    /// Measure in-memory CRC32C and BLAKE3 throughput across available workers
+    HashRate,
+    /// Write the benchmark input tree and its manifest
     Gen(tree::GenArgs),
     /// Hard-link one set of the tree's files into another directory
     Link(tree::LinkArgs),
-    /// Upload a tree in spark-pm's staged format through one upload plan
+    /// Upload a tree in the staged layout through one upload plan
     Upload(upload::UploadArgs),
     /// Download a staged prefix into a fresh directory
     Download(download::DownloadArgs),
@@ -83,6 +86,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 fn main() -> Result<()> {
     color_eyre::install()?;
     match Cli::parse().command {
+        Cmd::HashRate => print_json(&tree::hash_rate()?)?,
         Cmd::Gen(args) => {
             let manifest = tree::generate(&args)?;
             println!(

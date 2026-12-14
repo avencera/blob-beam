@@ -116,31 +116,45 @@ impl BulkReport {
 /// Checks that no two outputs collide: no duplicate paths, no path that is another's working
 /// file (`.blob-beam.part`, `.blob-beam.state.json`, `.blob-beam.state.json.tmp`,
 /// `.blob-beam.partial`), and no path whose directory is another path or its working file
+///
+/// Names compare without regard to case, since on a case-insensitive file system (APFS and
+/// HFS+ as macOS formats them, casefolded ext4) `Data/A.bin` and `data/a.bin` are one file and
+/// `Dir` is the directory of `dir/x`: a plan is refused everywhere rather than writing a
+/// different tree on each host. [`SafeRelPath`] is ASCII, so ASCII case folding is exact
 pub fn check_layout<'a>(paths: impl IntoIterator<Item = &'a SafeRelPath>) -> Result<()> {
-    let mut seen = HashSet::new();
+    // every listed path by its case-folded name
+    let mut listed: HashMap<String, &SafeRelPath> = HashMap::new();
     for path in paths {
-        if !seen.insert(path.as_str()) {
-            bail!("{path} is listed twice");
+        if let Some(earlier) = listed.insert(path.as_str().to_ascii_lowercase(), path) {
+            if earlier == path {
+                bail!("{path} is listed twice");
+            }
+            bail!(
+                "{earlier} and {path} differ only in case, so they are one file on a case-insensitive file system"
+            );
         }
     }
-    // what each taken name is: a listed file, or the working file of one
+    // what each taken (case-folded) name is: a listed file, or the working file of one
     let mut taken: HashMap<String, String> = HashMap::new();
-    for path in &seen {
+    for (folded, path) in &listed {
         for suffix in WORKING_SUFFIXES {
-            let working = format!("{path}{suffix}");
-            if seen.contains(working.as_str()) {
-                bail!("{working} collides with the working file of {path}");
+            let working = format!("{folded}{}", suffix.to_ascii_lowercase());
+            if let Some(other) = listed.get(&working) {
+                bail!("{other} collides with the working file of {path}");
             }
             taken.insert(working, format!("the working file of {path}"));
         }
-        taken.insert(path.to_string(), "a listed file".to_string());
+        taken.insert(folded.clone(), format!("the listed file {path}"));
     }
-    for path in &seen {
-        let segments: Vec<&str> = path.split('/').collect();
-        for depth in 1..segments.len() {
-            let dir = segments[..depth].join("/");
-            if let Some(what) = taken.get(&dir) {
-                bail!("{dir} is both {what} and the directory of {path}");
+    for (folded, path) in &listed {
+        // folding keeps every byte where it was, so a folded directory's length cuts the
+        // listed path at the same place
+        for (end, _) in folded.match_indices('/') {
+            if let Some(what) = taken.get(&folded[..end]) {
+                bail!(
+                    "{} is both {what} and the directory of {path}",
+                    &path.as_str()[..end]
+                );
             }
         }
     }
@@ -230,6 +244,11 @@ pub async fn run_bulk(
         let dest = join.rel_path.join_under(out_dir);
         if !options.force
             && dest.is_file()
+            && (join.verification.digest().is_some()
+                || join
+                    .parts
+                    .iter()
+                    .all(|part| listed[part].object.gcs().is_none()))
             && joined_file_ok(&dest, &join.verification, drop_cache).await?
         {
             joined_ready.insert(&join.rel_path);
@@ -494,9 +513,9 @@ async fn run_lanes(fetcher: &Fetcher, work: Vec<Work<'_>>, options: BulkOptions)
         let (queue, small_tx) = (&queue, small_tx);
         async move {
             futures::stream::iter(unknown)
-                .map(|unit| async move {
-                    let size = match &unit {
-                        Work::File { job, .. } => fetcher.probe_size(&job.object).await,
+                .map(|mut unit| async move {
+                    let size = match &mut unit {
+                        Work::File { job, .. } => fetcher.probe_size(&mut job.object).await,
                         Work::Joined { .. } => None,
                     };
                     (unit, size)
@@ -641,7 +660,7 @@ async fn join_in_place(
             {
                 bail!(
                     "{} is {} bytes but {expected} were expected",
-                    part.object.url,
+                    part.object.url(),
                     probed.meta.total()
                 );
             }
@@ -741,7 +760,7 @@ pub fn join_parts(
     }
     let partial = with_suffix(dest, PARTIAL_SUFFIX);
     // held until the rename, so two joins of the same file never write one partial
-    let out = open_locked(&partial, "download of the same file")?;
+    let out = Arc::new(open_locked(&partial, "download of the same file")?);
     out.set_len(0)?;
     // parts are opened by the copy threads, so a join holds at most one descriptor per thread
     // however many parts it has
@@ -757,6 +776,10 @@ pub fn join_parts(
             .ok_or_else(|| eyre!("the parts of {} overflow a file", dest.display()))?;
     }
     out.set_len(offset)?;
+    // declared after `out` so the tmpfs reservation drops before the locked descriptor, while
+    // staying alive across every scoped copy thread
+    let _tmpfs_guard = crate::writer::reserve_tmpfs_file(&out, offset)
+        .wrap_err_with(|| format!("reserving space for {}", partial.display()))?;
     let next = AtomicUsize::new(0);
     let copy = || -> Result<()> {
         while let Some(&(path, at, len)) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -807,6 +830,7 @@ pub fn join_parts(
     }
     std::fs::rename(&partial, dest)
         .wrap_err_with(|| format!("moving {} into place", partial.display()))?;
+    drop(_tmpfs_guard);
     drop(out);
     Ok(())
 }
@@ -883,6 +907,24 @@ mod tests {
         assert!(check_layout(&paths(&["x/b", "x/b/c/d"])).is_err());
         // a working file can not be the directory of another output either
         assert!(check_layout(&paths(&["a", "a.blob-beam.part/b"])).is_err());
+    }
+
+    #[test]
+    fn layout_rejects_names_that_differ_only_in_case() {
+        let error = |names: &[&str]| format!("{:#}", check_layout(&paths(names)).unwrap_err());
+        assert!(check_layout(&paths(&["a/Foo", "a/bar", "B/foo", "README", "readme.md"])).is_ok());
+        // one file on a case-insensitive file system
+        assert!(error(&["a/Foo", "A/foo"]).contains("differ only in case"));
+        assert!(error(&["data.BIN", "data.bin"]).contains("differ only in case"));
+        // a file that is also the directory of another, in any case
+        assert_eq!(
+            error(&["Dir", "dir/child"]),
+            "dir is both the listed file Dir and the directory of dir/child"
+        );
+        assert!(error(&["x/Sub", "X/sub/deep/f"]).contains("and the directory of X/sub/deep/f"));
+        // a working file in another case
+        assert!(error(&["a", "A.BLOB-BEAM.PART"]).contains("working file of a"));
+        assert!(error(&["Big", "big.blob-beam.partial/x"]).contains("working file of Big"));
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl Manifest {
         )
     }
 
-    /// Resolves every source into a bulk plan; `verify: false` drops the content checks
+    /// Resolves each source and optionally checks manifest digests, always retaining GCS CRC32C
     pub fn plan(&self, resolver: &SourceResolver, verify: bool) -> Result<BulkPlan> {
         let check = |digest: &Option<ExpectedDigest>| match (verify, digest) {
             (true, Some(digest)) => Verification::Digest(*digest),

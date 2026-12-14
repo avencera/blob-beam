@@ -15,14 +15,14 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::pool::{BufferPool, PoolBuffer};
-use crate::s3proto::PartNumber;
+
+use super::{UploadOutcome, UploadTarget};
 use crate::upload::UploadReport;
 use crate::upload::digest::ContentDigest;
-use crate::upload::limits::{MAX_PARTS, Overwrite, PartSize, Provider, format_bytes};
+use crate::upload::limits::{MAX_PARTS, PartSize, Provider, format_bytes};
 use crate::upload::metadata::ObjectMetadata;
 use crate::upload::scheduler::FailureSignal;
 use crate::upload::session::WriterMsg;
-use crate::upload::target::S3ObjectTarget;
 
 const MIB: u64 = 1 << 20;
 
@@ -72,6 +72,12 @@ pub struct StreamLayout {
 }
 
 impl StreamLayout {
+    pub(super) fn gcs(window: u64) -> Self {
+        Self {
+            part_size: window,
+            max_len: Provider::Gcs.max_object(),
+        }
+    }
     /// Picks the part size `sizing` asks for, from `base` (the configured part size): a power
     /// of two for [`StreamDigest::Report`], and at most one `provider` request
     pub(crate) fn new(
@@ -164,11 +170,9 @@ impl StreamLayout {
 #[derive(Clone, Debug)]
 pub struct WriterJob {
     /// The object to write
-    pub target: S3ObjectTarget,
+    pub target: UploadTarget,
     /// User metadata for the new object
     pub metadata: ObjectMetadata,
-    /// What the upload may replace
-    pub overwrite: Overwrite,
     /// Whether the upload also reports the object's BLAKE3
     pub digest: StreamDigest,
     /// How the part size is chosen
@@ -318,14 +322,13 @@ impl WriterLink {
 ///     blob_beam::upload::silent(),
 /// )?;
 /// let mut writer = uploader.writer(WriterJob {
-///     target: S3ObjectTarget::new(
+///     target: blob_beam::upload::UploadTarget::s3(S3ObjectTarget::new(
 ///         S3Endpoint::new(None, "us-east-1", Addressing::Auto)?,
 ///         "my-bucket".parse()?,
 ///         "logs/run.zst".parse()?,
 ///         S3Auth::Unsigned,
-///     ),
+///     ),Overwrite::IfAbsent),
 ///     metadata: ObjectMetadata::new(),
-///     overwrite: Overwrite::IfAbsent,
 ///     digest: StreamDigest::Report,
 ///     part_size: StreamPartSize::SizeHint(20 << 30),
 /// })?;
@@ -355,8 +358,6 @@ pub struct UploadWriter {
     acquiring: Option<Acquiring>,
     /// Bytes accepted so far
     written: u64,
-    /// Full parts handed to the pipeline so far
-    sent_parts: u16,
 }
 
 impl fmt::Debug for UploadWriter {
@@ -390,7 +391,6 @@ impl UploadWriter {
             staged: None,
             acquiring: None,
             written: 0,
-            sent_parts: 0,
         }
     }
 
@@ -468,6 +468,9 @@ impl UploadWriter {
             eyre!("the upload task ended without a result (did its runtime shut down?)")
         })?;
         match ended {
+            Ok(report) if report.outcome == UploadOutcome::Conflict => {
+                bail!("the write condition failed")
+            }
             Ok(_) => bail!("the stream was completed before it could be abandoned"),
             // only the abandonment itself, cleanly aborted, is a successful abort; an earlier
             // failure, one that raced it (a Create whose reply was lost), or a failed abort
@@ -499,13 +502,7 @@ impl UploadWriter {
 
     /// Hands a full buffer to the pipeline as the next part; more bytes follow it
     fn dispatch(&mut self, filling: Filling) -> Result<(), io::Error> {
-        let number = self.sent_parts.checked_add(1).and_then(PartNumber::new);
-        let Some(number) = number else {
-            return Err(self.fail(eyre!("a stream cannot have more than 10,000 parts")));
-        };
-        self.sent_parts = number.get();
         let message = WriterMsg::Part {
-            number,
             buffer: filling.buffer,
             slot: filling.slot,
         };

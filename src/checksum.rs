@@ -1,4 +1,4 @@
-//! CRC-64/NVME, the checksum S3 verifies end to end for uploads
+//! CRC-64/NVME for S3 uploads and CRC32C for Cloud Storage reads
 //!
 //! S3 takes it as `x-amz-checksum-crc64nvme`: the 8 checksum bytes, big-endian, in standard
 //! base64. A multipart upload's `FULL_OBJECT` checksum is the CRC of the whole object, which
@@ -9,9 +9,109 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use crc_fast::{CrcAlgorithm, checksum_combine, crc64_nvme};
+use crc_fast::{CrcAlgorithm, checksum_combine, crc32_iscsi, crc64_nvme};
 use eyre::{Result, bail, eyre};
+use http::HeaderMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A Castagnoli CRC in the Cloud Storage wire format
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Crc32c(u32);
+
+impl Crc32c {
+    /// Computes the checksum of the stored bytes
+    pub fn of(data: &[u8]) -> Self {
+        Self(crc32_iscsi(data))
+    }
+
+    /// Wraps the raw checksum
+    pub const fn from_u32(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// The raw checksum
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+
+    /// Appends the checksum of the next span in byte order
+    pub fn combine(self, next: Self, next_len: u64) -> Self {
+        let combined = checksum_combine(
+            CrcAlgorithm::Crc32Iscsi,
+            self.0.into(),
+            next.0.into(),
+            next_len,
+        );
+        Self(u32::try_from(combined).expect("CRC32C fits in 32 bits"))
+    }
+
+    /// Standard base64 of the four big-endian bytes
+    pub fn to_base64(self) -> String {
+        STANDARD.encode(self.0.to_be_bytes())
+    }
+
+    /// Parses a JSON or XML checksum
+    pub fn from_base64(text: &str) -> Result<Self> {
+        let bytes = STANDARD
+            .decode(text)
+            .map_err(|_| eyre!("invalid CRC32C base64"))?;
+        Ok(Self(u32::from_be_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| eyre!("CRC32C requires four bytes"))?,
+        )))
+    }
+
+    /// Reads all hash fields and rejects conflicting or incomplete CRC32C evidence
+    pub fn from_headers(headers: &HeaderMap) -> Result<Option<Self>> {
+        let mut found = None;
+        for raw in headers.get_all("x-goog-hash") {
+            for field in raw.to_str()?.split(',') {
+                let (name, value) = field.split_once('=').unwrap_or((field, ""));
+                if name.trim().eq_ignore_ascii_case("crc32c") {
+                    let crc = Self::from_base64(value.trim())?;
+                    if found.replace(crc).is_some_and(|old| old != crc) {
+                        bail!("conflicting CRC32C headers");
+                    }
+                } else if name
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("crc32c"))
+                {
+                    bail!("malformed CRC32C header");
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl FromStr for Crc32c {
+    type Err = eyre::Report;
+    fn from_str(text: &str) -> Result<Self> {
+        Self::from_base64(text)
+    }
+}
+
+impl TryFrom<String> for Crc32c {
+    type Error = eyre::Report;
+    fn try_from(text: String) -> Result<Self> {
+        text.parse()
+    }
+}
+
+impl From<Crc32c> for String {
+    fn from(value: Crc32c) -> Self {
+        value.to_base64()
+    }
+}
+
+impl fmt::Display for Crc32c {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_base64())
+    }
+}
 
 /// The header carrying a CRC-64/NVME on `PutObject`, `UploadPart`, `CompleteMultipartUpload`
 /// and checksum-mode `HeadObject`
@@ -105,6 +205,59 @@ impl fmt::Debug for Crc64Nvme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn castagnoli_vectors_and_spans() {
+        let crc = Crc32c::of(b"123456789");
+        assert_eq!(crc.value(), 0xe3069283);
+        assert_eq!(crc.to_base64(), "4waSgw==");
+        assert_eq!(Crc32c::of(b"").value(), 0);
+        let bytes = pseudo_random(10003);
+        for split in [0, 1, 3, 512, 9999, bytes.len()] {
+            let (left, right) = bytes.split_at(split);
+            assert_eq!(
+                Crc32c::of(left).combine(Crc32c::of(right), right.len() as u64),
+                Crc32c::of(&bytes)
+            );
+        }
+        let mut suffix = Crc32c::of(b"x");
+        for i in 0..31 {
+            suffix = suffix.combine(suffix, 1 << i);
+        }
+        let tail = suffix.combine(suffix, 1 << 31).combine(crc, 9);
+        assert_eq!(
+            crc.combine(tail, (1 << 32) + 9),
+            crc.combine(suffix, 1 << 31)
+                .combine(suffix, 1 << 31)
+                .combine(crc, 9)
+        );
+    }
+
+    #[test]
+    fn hash_headers_must_agree() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-goog-hash", "md5=AAAA".parse().unwrap());
+        assert_eq!(Crc32c::from_headers(&headers).unwrap(), None);
+        for field in ["md5=abc==, crc32c = 4waSgw== ", "crc32c=4waSgw=="] {
+            headers.append("x-goog-hash", field.parse().unwrap());
+        }
+        assert_eq!(
+            Crc32c::from_headers(&headers).unwrap(),
+            Some(Crc32c::of(b"123456789"))
+        );
+        for field in [
+            "crc32c",
+            "crc32c=",
+            "crc32c=**",
+            "crc32c=AAAA",
+            "crc32c=AAAAAA==",
+            "CRC32C extra=4waSgw==",
+        ] {
+            let mut bad = headers.clone();
+            bad.append("x-goog-hash", field.parse().unwrap());
+            assert!(Crc32c::from_headers(&bad).is_err(), "{field}");
+        }
+    }
 
     /// Bit-at-a-time CRC-64/NVME straight from the catalogue parameters (reflected poly
     /// `0x9a6c9329ac4bc9b5` = `0xad93d23594c93659` bit-reversed), sharing nothing with crc-fast

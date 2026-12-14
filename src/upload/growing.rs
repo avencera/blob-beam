@@ -10,13 +10,12 @@ use std::sync::{Arc, OnceLock};
 use eyre::{Result, WrapErr, bail, eyre};
 use tokio::sync::watch;
 
+use super::{PreparedKind, UploadChecksum, UploadTarget};
 use crate::cache::drop_page_cache;
 use crate::pool::PoolBuffer;
 use crate::upload::file::{FileIdentity, read_file_exact_at};
-use crate::upload::limits::{ChecksumMode, Overwrite};
 use crate::upload::metadata::ObjectMetadata;
 use crate::upload::streaming::{StreamDigest, StreamLayout};
-use crate::upload::target::S3ObjectTarget;
 
 /// How much of a [`GrowingFile`] its producer has written, sent on a
 /// [`tokio::sync::watch`] channel after each flush
@@ -47,10 +46,9 @@ pub enum GrowingLen {
 ///   renamed over it, or removed, fails the upload. Once `Final` is sent the file must stay
 ///   exactly as it is until the upload ends (the usual unchanged-file check applies from there).
 ///
-/// Producers known to meet it: append-only writers such as spark-store's `write_zblk`, and
-/// tar/zstd bundle writers. Tantivy's own segment files (`.store`, `.fast`, `.term`,
-/// `.fieldnorm`) are not written strictly append-only while open, so upload them only once
-/// closed, as ordinary files.
+/// Append-only writers such as tar or zstd bundle writers meet it. A file rewritten in place
+/// while open, such as a Tantivy segment file, does not; upload it once closed, as an ordinary
+/// file.
 ///
 /// # No resume
 ///
@@ -129,11 +127,9 @@ pub struct GrowingJob {
     /// The file and its producer's progress
     pub source: GrowingFile,
     /// The object to write
-    pub target: S3ObjectTarget,
+    pub target: UploadTarget,
     /// User metadata for the new object
     pub metadata: ObjectMetadata,
-    /// What the upload may replace
-    pub overwrite: Overwrite,
     /// Whether the upload also reports the object's BLAKE3
     pub digest: StreamDigest,
     /// The size the file is expected to reach: it picks the part size (grown so 10,000 parts
@@ -147,7 +143,7 @@ pub struct GrowingJob {
 pub struct PreparedGrowing {
     pub(crate) job: GrowingJob,
     pub(crate) layout: StreamLayout,
-    pub(crate) checksum: ChecksumMode,
+    pub(super) kind: PreparedKind,
     pub(crate) workers: usize,
 }
 
@@ -163,8 +159,8 @@ impl PreparedGrowing {
     }
 
     /// The checksum that will be sent
-    pub fn checksum(&self) -> ChecksumMode {
-        self.checksum
+    pub fn checksum(&self) -> UploadChecksum {
+        self.kind.checksum()
     }
 
     /// Parts read or sent at once when uploaded alone ([`crate::upload::Uploader::upload_growing`])
