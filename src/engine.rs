@@ -2436,8 +2436,8 @@ mod tests {
             paths.state.clone(),
             Duration::from_secs(10),
         ));
-        // consume the interval's immediate tick before any events arrive
-        tokio::time::advance(Duration::from_secs(1)).await;
+        // let the interval consume its immediate tick while the channel is empty
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
         let complete = |index, crc| ChunkEvent::Complete(index, ChunkDigest { hash: None, crc });
         tx.send(complete(0, Some(Crc32c::of(b"a")))).unwrap();
@@ -2447,11 +2447,11 @@ mod tests {
         tx.send(complete(3, None)).unwrap();
 
         // drain all queued events before the periodic tick fires
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!paths.state.exists());
 
         // a tick while the channel stays open can be the last save before a crash
-        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !paths.state.exists() {
             assert!(
