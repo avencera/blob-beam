@@ -425,9 +425,10 @@ pub struct ByteRange {
 }
 
 impl ByteRange {
-    /// The range `[start, end]`, or `None` when `start > end`
+    /// The range `[start, end]`, or `None` for an empty range or a length greater than `u64::MAX`
     pub fn new(start: u64, end: u64) -> Option<Self> {
-        (start <= end).then_some(Self { start, end })
+        end.checked_sub(start)?.checked_add(1)?;
+        Some(Self { start, end })
     }
 
     /// The first byte offset
@@ -711,6 +712,8 @@ mod tests {
             assert!(bad.parse::<ContentRange>().is_err(), "{bad}");
         }
         let range = ByteRange::new(5, 9).unwrap();
+        assert_eq!(ByteRange::new(0, u64::MAX), None);
+        assert_eq!(ByteRange::new(1, u64::MAX).unwrap().len(), u64::MAX);
         assert_eq!(range.len(), 5);
         assert_eq!(range.header_value(), "bytes=5-9");
     }

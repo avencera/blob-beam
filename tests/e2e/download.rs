@@ -528,11 +528,12 @@ async fn without_strong_etag_or_digest_one_whole_body_get_is_used() {
     // a weak ETag can not go in If-Match, and nothing hashes the result
     server.put("/weak.bin", body.clone(), Some("W/\"v1\""));
     server.put("/none.bin", body.clone(), None);
+    server.put("/wildcard.bin", body.clone(), Some("*"));
     server.fault("/weak.bin", None, Fault::DropAfter(3 * CHUNK as usize), 1);
     let dir = tempfile::tempdir().unwrap();
     let (fetcher, _) = fetcher(config());
 
-    for path in ["/weak.bin", "/none.bin"] {
+    for path in ["/weak.bin", "/none.bin", "/wildcard.bin"] {
         let dest = dir.path().join(path.trim_start_matches('/'));
         let report = fetcher
             .download(&job(&server.url(path), &dest, Verification::None))

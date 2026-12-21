@@ -1546,6 +1546,7 @@ impl Fetcher {
                 state,
                 flags,
                 hashes,
+                invalid: BTreeSet::new(),
             },
             paths.state.clone(),
             self.inner.config.checkpoint_interval,
@@ -2063,11 +2064,9 @@ struct Checkpoint {
     state: ResumeState,
     flags: Vec<bool>,
     hashes: Vec<Option<PartHash>>,
+    invalid: BTreeSet<usize>,
 }
 
-/// Records finished chunks: every `interval`, syncs the `.part` data and then atomically rewrites
-/// the state, so the state never lists a chunk whose bytes might not be on disk; a final
-/// checkpoint runs once every worker has stopped, and the chunk hashes come back
 /// The most reader threads one resumed download hashes its finished chunks with: enough to
 /// keep an NVMe queue busy, few enough that a bulk run resuming several files at once stays
 /// within a few hundred MiB of read buffers
@@ -2141,10 +2140,31 @@ enum ChunkEvent {
 }
 
 impl Checkpoint {
+    fn record(&mut self, plan: &ChunkPlan, event: ChunkEvent) {
+        match event {
+            ChunkEvent::Invalid(segment) => self.invalidate(plan, segment),
+            ChunkEvent::Complete(index, digest) => {
+                // another worker may finish after this segment lost its generation evidence
+                if self.invalid.contains(&plan.chunk(index).segment) {
+                    return;
+                }
+                self.flags[index as usize] = true;
+                self.hashes[index as usize] = digest.hash;
+                if let Some(crc) = digest.crc {
+                    self.state.chunk_crc32c.insert(index, crc);
+                }
+            }
+        }
+    }
+
     fn invalidate(&mut self, plan: &ChunkPlan, segment: usize) {
+        if !self.invalid.insert(segment) {
+            return;
+        }
         for (index, chunk) in plan.chunks.iter().enumerate() {
             if chunk.segment == segment {
                 self.flags[index] = false;
+                self.hashes[index] = None;
                 self.state.chunk_crc32c.remove(&(index as u64));
             }
         }
@@ -2177,6 +2197,7 @@ impl Checkpoint {
     }
 }
 
+/// Syncs the part before each periodic checkpoint and again after the last worker stops
 async fn checkpoint_loop(
     mut done: mpsc::UnboundedReceiver<ChunkEvent>,
     plan: ChunkPlan,
@@ -2185,22 +2206,14 @@ async fn checkpoint_loop(
     path: PathBuf,
     interval: Duration,
 ) -> Result<Checkpoint> {
-    let mut invalid = BTreeSet::new();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut dirty = false;
     loop {
         tokio::select! {
             finished = done.recv() => match finished {
-                Some(ChunkEvent::Invalid(segment)) => {
-                    invalid.insert(segment);
-                }
-                Some(ChunkEvent::Complete(index, digest)) => {
-                    checkpoint.flags[index as usize] = true;
-                    checkpoint.hashes[index as usize] = digest.hash;
-                    if let Some(crc) = digest.crc {
-                        checkpoint.state.chunk_crc32c.insert(index, crc);
-                    }
+                Some(event) => {
+                    checkpoint.record(&plan, event);
                     dirty = true;
                 }
                 None => break,
@@ -2212,9 +2225,6 @@ async fn checkpoint_loop(
                 }
             }
         }
-    }
-    for segment in invalid {
-        checkpoint.invalidate(&plan, segment);
     }
     persist(&part, &mut checkpoint, &path).await?;
     Ok(checkpoint)
@@ -2370,6 +2380,64 @@ mod tests {
                 .tree()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn joined_chunks_cover_each_source_byte_once() {
+        for a in 0..=6 {
+            for b in 0..=6 {
+                for size in [1, 2, 3, 4, u64::MAX] {
+                    let sources = segments(&[0, a, 0, b, 0]);
+                    let plan = ChunkPlan::new(&sources, size).unwrap();
+                    let mut next = 0;
+                    for chunk in plan.chunks.iter() {
+                        let source = &sources[chunk.segment];
+                        assert_eq!(chunk.range.start(), next);
+                        assert!(chunk.range.len() <= size);
+                        assert!(next >= source.offset);
+                        assert!(chunk.range.end() < source.offset + source.meta.total);
+                        next = chunk.range.end() + 1;
+                    }
+                    assert_eq!(next, a + b);
+                    assert_eq!(plan.count(), a.div_ceil(size) + b.div_ceil(size));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_checkpoint_excludes_invalid_segment_and_late_completions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PartPaths::for_dest(&dir.path().join("joined"));
+        std::fs::write(&paths.part, b"ab\0d").unwrap();
+        let part = Arc::new(PartFile::lock(&paths.part, BufferPool::new(4096), false).unwrap());
+        let sources = segments(&[3, 1]);
+        let mut plan = ChunkPlan::new(&sources, 1).unwrap();
+        let mut records: Vec<_> = sources.iter().map(Segment::record).collect();
+        records[0].version = SourceVersion::Gcs(crate::state::GcsRecord {
+            generation: 7.try_into().unwrap(),
+            crc32c: Crc32c::of(b"abc"),
+        });
+        for chunk in Arc::make_mut(&mut plan.chunks) {
+            chunk.gcs = chunk.segment == 0;
+        }
+        let mut checkpoint = Checkpoint {
+            state: ResumeState::new(records, 1),
+            flags: vec![false; 4],
+            hashes: vec![None; 4],
+            invalid: BTreeSet::new(),
+        };
+        let complete = |index, crc| ChunkEvent::Complete(index, ChunkDigest { hash: None, crc });
+        checkpoint.record(&plan, complete(0, Some(Crc32c::of(b"a"))));
+        // chunk 2 failed while chunk 1 was still in flight
+        checkpoint.record(&plan, ChunkEvent::Invalid(0));
+        checkpoint.record(&plan, complete(1, Some(Crc32c::of(b"b"))));
+        checkpoint.record(&plan, complete(3, None));
+        // a tick before the channel closes can be the last save before a crash
+        persist(&part, &mut checkpoint, &paths.state).await.unwrap();
+        let saved = ResumeState::load(&paths.state).unwrap();
+        assert_eq!(saved.completed, [[3, 3]]);
+        assert!(saved.chunk_crc32c.is_empty());
     }
 
     #[test]
