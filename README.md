@@ -176,7 +176,7 @@ module map.
 - [CLI reference](docs/cli.md): every command, flag and environment variable
 - [Library guide](docs/library.md): in-memory download, upload, plan, stream and retry examples
 - [How downloads work](docs/downloads.md): probing, ranges, resume state, joins, redirects
-- [Download verification](docs/formal/README.md) covers crash recovery and byte range proofs.
+- [Download verification](https://github.com/avencera/blob-beam/blob/master/docs/formal/README.md): crash recovery models and byte range proofs
 - [How uploads work](docs/uploads.md): multipart, journals, resume, skipping stored objects,
   streams
 - [Development](docs/development.md): `just` commands, benchmarks and what the tests cover

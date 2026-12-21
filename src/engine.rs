@@ -2405,7 +2405,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn periodic_checkpoint_excludes_invalid_segment_and_late_completions() {
         let dir = tempfile::tempdir().unwrap();
         let paths = PartPaths::for_dest(&dir.path().join("joined"));
@@ -2421,23 +2421,55 @@ mod tests {
         for chunk in Arc::make_mut(&mut plan.chunks) {
             chunk.gcs = chunk.segment == 0;
         }
-        let mut checkpoint = Checkpoint {
+        let checkpoint = Checkpoint {
             state: ResumeState::new(records, 1),
             flags: vec![false; 4],
             hashes: vec![None; 4],
             invalid: BTreeSet::new(),
         };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(checkpoint_loop(
+            rx,
+            plan,
+            part,
+            checkpoint,
+            paths.state.clone(),
+            Duration::from_secs(10),
+        ));
+        // consume the interval's immediate tick before any events arrive
+        tokio::time::advance(Duration::from_secs(1)).await;
+
         let complete = |index, crc| ChunkEvent::Complete(index, ChunkDigest { hash: None, crc });
-        checkpoint.record(&plan, complete(0, Some(Crc32c::of(b"a"))));
+        tx.send(complete(0, Some(Crc32c::of(b"a")))).unwrap();
         // chunk 2 failed while chunk 1 was still in flight
-        checkpoint.record(&plan, ChunkEvent::Invalid(0));
-        checkpoint.record(&plan, complete(1, Some(Crc32c::of(b"b"))));
-        checkpoint.record(&plan, complete(3, None));
-        // a tick before the channel closes can be the last save before a crash
-        persist(&part, &mut checkpoint, &paths.state).await.unwrap();
+        tx.send(ChunkEvent::Invalid(0)).unwrap();
+        tx.send(complete(1, Some(Crc32c::of(b"b")))).unwrap();
+        tx.send(complete(3, None)).unwrap();
+
+        // drain all queued events before the periodic tick fires
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!paths.state.exists());
+
+        // a tick while the channel stays open can be the last save before a crash
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !paths.state.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "periodic checkpoint did not save"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         let saved = ResumeState::load(&paths.state).unwrap();
         assert_eq!(saved.completed, [[3, 3]]);
         assert!(saved.chunk_crc32c.is_empty());
+
+        drop(tx);
+        let final_checkpoint = task.await.unwrap().unwrap();
+        assert_eq!(final_checkpoint.flags, [false, false, false, true]);
+        assert!(final_checkpoint.state.chunk_crc32c.is_empty());
     }
 
     #[test]

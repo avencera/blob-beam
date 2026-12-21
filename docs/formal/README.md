@@ -228,7 +228,7 @@ with the common namespace omitted.
 | GCS evidence and invalidation | [HTTP](../../src/gcs/http.rs#L314), [gRPC](../../src/gcs/grpc/read.rs#L49), [record](../../src/engine.rs#L2143), [invalidate](../../src/engine.rs#L2160), [verify](../../src/engine.rs#L2173) |
 | State encoding | [completed_flags](../../src/state.rs#L251), [set_completed](../../src/state.rs#L267), [set_chunk_hashes](../../src/state.rs#L286) |
 | Durability and rename | [checkpoint_loop](../../src/engine.rs#L2201), [persist](../../src/engine.rs#L2233), [sync](../../src/writer.rs#L486), [save_atomic](../../src/state.rs#L296), [write_atomic](../../src/state.rs#L314), [finalize](../../src/engine.rs#L1118) |
-| Regression tests | [joined coverage](../../src/engine.rs#L2386), [timer save](../../src/engine.rs#L2409), [write error](../../src/engine.rs#L2458), [runs](../../src/state.rs#L488), [validator fallback](../../tests/e2e/download.rs#L525), [range length](../../src/types.rs#L715) |
+| Regression tests | [joined coverage](../../src/engine.rs#L2386), [timer save](../../src/engine.rs#L2409), [write error](../../src/engine.rs#L2490), [runs](../../src/state.rs#L488), [validator fallback](../../tests/e2e/download.rs#L525), [range length](../../src/types.rs#L715) |
 
 ## Assumptions and limits
 
