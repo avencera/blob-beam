@@ -1,0 +1,5 @@
+name = "blob-beam-formal"
+defaultTargets = ["BlobBeamFormal"]
+
+[[lean_lib]]
+name = "BlobBeamFormal"

@@ -52,7 +52,13 @@ pub struct Validator {
 impl Validator {
     /// The `ETag` when it is strong (usable in `If-Match`)
     pub fn strong_etag(&self) -> Option<&str> {
-        self.etag.as_deref().filter(|etag| !etag.starts_with("W/"))
+        // If-Match also accepts a wildcard or a list, neither pins a single version
+        let tag = self.etag.as_deref()?;
+        let opaque = tag.strip_prefix('"')?.strip_suffix('"')?;
+        opaque
+            .bytes()
+            .all(|b| b == b'!' || (b'#'..=b'~').contains(&b) || b >= 0x80)
+            .then_some(tag)
     }
 
     /// Whether a saved validator identifies the same remote version; with neither an `ETag` nor
@@ -479,6 +485,30 @@ mod tests {
     }
 
     #[test]
+    fn completion_runs_round_trip_and_reject_invalid_indices() {
+        let mut state = ResumeState::new(Vec::new(), 1);
+        for count in 0..=8 {
+            for mask in 0..1u16 << count {
+                let flags: Vec<_> = (0..count).map(|i| mask & (1 << i) != 0).collect();
+                state.set_completed(&flags);
+                assert_eq!(state.completed_flags(count), Some(flags));
+                assert!(state.completed.windows(2).all(|w| w[0][1] + 1 < w[1][0]));
+            }
+        }
+        state.completed = vec![[0, 0], [1, 2]];
+        assert_eq!(state.completed_flags(3), Some(vec![true; 3]));
+        for bad in [
+            vec![[2, 1]],
+            vec![[0, 3]],
+            vec![[0, 1], [1, 2]],
+            vec![[2, 2], [0, 0]],
+        ] {
+            state.completed = bad;
+            assert_eq!(state.completed_flags(3), None);
+        }
+    }
+
+    #[test]
     fn validators_compare_by_etag_then_last_modified() {
         let etag = |value: &str| Validator {
             etag: Some(value.into()),
@@ -493,6 +523,10 @@ mod tests {
         assert!(modified.same_version(&modified));
         assert!(!Validator::default().same_version(&Validator::default()));
         assert_eq!(etag("W/\"a\"").strong_etag(), None);
+        assert_eq!(etag("\"a,b\"").strong_etag(), Some("\"a,b\""));
+        for malformed in ["*", "unquoted", "\"a\", \"b\"", "\"a b\"", "\""] {
+            assert_eq!(etag(malformed).strong_etag(), None);
+        }
     }
 
     #[test]

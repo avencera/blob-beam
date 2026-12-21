@@ -17,6 +17,12 @@ All notable changes to blob-beam are listed here. The format follows
 - Linux binaries now require glibc 2.28 or newer, down from 2.35.
 - Release archive names now include the version, as in `blob-beam-vX.Y.Z-<target>.tar.gz`.
 
+### Fixed
+
+- Periodic checkpoints discard invalid GCS segments even if other ranges finish late.
+- HTTP downloads no longer use malformed entity tags such as `*` to pin ranges.
+- `ByteRange::new` rejects the one inclusive range whose length exceeds `u64::MAX`.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added

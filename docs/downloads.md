@@ -39,9 +39,11 @@ range request. A retry of a whole file starts with a new checksum.
 The writer computes CRC32C while it writes each chunk. The engine combines these values
 in byte order for each object, including each source of a joined file. A checksum in a
 range response applies to the whole object. A generation change or CRC failure invalidates
-the affected object's saved chunks and prevents the rename. An authentication failure or
-a disk write error leaves completed chunks available for a retry. A user digest also checks
-the finished file.
+the affected object's saved chunks and prevents the rename. Once the checkpointer receives
+the failure, its next save excludes the object, even if another worker finishes a range
+for that object. A crash before that save can leave the previous checkpoint. An authentication
+failure or a disk write error leaves completed chunks available for a retry. A user digest
+also checks the finished file.
 
 ## Steps
 
@@ -59,7 +61,9 @@ the finished file.
    started meanwhile never keeps it.
 3. **Plan.** For sources without GCS generation checks, ranges are used only when bytes from separate requests can be checked against each
    other: the server accepts ranges, and there is a strong `ETag` (sent as `If-Match`) or a
-   digest. Without both, the file comes from one whole-body `GET` that starts over from byte 0
+   digest. Only a single quoted strong tag can select a version. A wildcard, a list or a
+   weak tag cannot. With neither a strong tag nor a digest, the file comes from one
+   whole-body `GET` that starts over from byte 0
    on any failure, and is never resumed across runs. Otherwise, files at or below
    `--min-parallel-size` (4 MiB) are one range. Larger files are `--chunk-size` ranges (16 MiB,
    rounded down to a power of two). A file smaller than `concurrency × chunk` uses smaller
@@ -70,8 +74,9 @@ the finished file.
    - Every request holds a permit from the global `--connections` budget, which defaults to
      `max(concurrency, 32)` and is shared across all files.
    - Every HTTP range response must be a `206` with the exact `Content-Range` and byte count. It
-     must also keep the probe's `ETag`, which is sent as `If-Match` when strong. A `412` or a
-     changed `ETag` fails the download, so bytes of two versions are never mixed.
+     must match the probe's `ETag` when both replies include one. The request sends a strong
+     tag as `If-Match`. A `412` or a changed `ETag` fails the download. If a reply omits the
+     tag, the server must have enforced `If-Match` or the final digest must catch a change.
    - Transient failures are retried with exponential backoff and jitter, up to
      `--max-retries` (8) without progress: `408`, `429`, `5xx`, resets, short bodies, and
      reads stalled past `--stall-timeout` (45 s). `Retry-After` is honored up to 30 s.
